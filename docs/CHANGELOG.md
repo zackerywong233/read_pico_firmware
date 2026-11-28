@@ -6,6 +6,8 @@
   Add an Open-Source Credits card to Settings with touch and 3-key focus navigation and orientation-aware layout; reconcile the reading stats, sentence excerpts, and 26-week heatmap specifications, with host regression coverage.
 - 完成核心排版、阅读数据存储、图书格式解析、字体/插图渲染及板级资源管理的本轮修整，并重新生成内置字库、无线管理台页面与上手手札资产。
   Refine core typesetting, reading-data storage, book parsing, font/image rendering, and board resource handling; regenerate the built-in font, Wi-Fi portal page, and welcome guide assets.
+- 修正 ESP-IDF 6.1 固件构建中因无符号 glyph 下标冗余下界判断触发的编译错误。
+  Fix the ESP-IDF 6.1 build error caused by a redundant lower-bound check on an unsigned glyph index.
 
 ## v2.1.1 · 墨简 (PicoPure) · 2026-11-29
 

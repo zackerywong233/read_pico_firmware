@@ -3180,7 +3180,7 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
                 ex.progress_pct = pp_book_progress_pct(s_app.doc);
                 ex.spine_index  = anc.spine_index;
                 ex.block_index  = s_app.cur_page.start_block_idx;
-                ex.offset       = (cur->glyph_start >= 0 && cur->glyph_start < (int)s_app.cur_page.glyph_count)
+                ex.offset       = (cur->glyph_start < s_app.cur_page.glyph_count)
                                       ? s_app.cur_page.glyphs[cur->glyph_start].byte_offset
                                       : anc.byte_offset;
                 ex.char_len     = (uint16_t)(cur->glyph_end > cur->glyph_start
