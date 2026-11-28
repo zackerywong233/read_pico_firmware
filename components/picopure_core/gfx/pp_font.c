@@ -26,6 +26,18 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "../vendor/stb_truetype.h"
 
+static void copy_cstr(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = strlen(src);
+    if (len >= cap) len = cap - 1;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
 /* ---- UTF-8 辅助解码 / UTF-8 Decoder ---- */
 
 uint32_t pp_utf8_next(const char **p) {
@@ -555,7 +567,7 @@ static void utf16be_to_utf8(const uint8_t *src, size_t byte_len, char *dst, size
 static void extract_face_names(FILE *f, uint8_t face_index, const char *fallback_stem,
                                char *out_display, size_t cap, bool *out_is_bold) {
     if (out_is_bold) *out_is_bold = false;
-    snprintf(out_display, cap, "%s", fallback_stem);
+    copy_cstr(out_display, cap, fallback_stem);
 
     sfnt_tbl_t name_t;
     if (!find_sfnt_tables(f, face_index, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &name_t) ||
@@ -602,11 +614,11 @@ static void extract_face_names(FILE *f, uint8_t face_index, const char *fallback
 
         bool is_zh = (pid == 3 && (lid == 0x0804U || lid == 0x0404U || lid == 0x0C04U));
         if (nid == 16 || (nid == 1 && (!is_zh ? !fam_en[0] : !fam_zh[0]))) {
-            if (is_zh) strncpy(fam_zh, decoded, sizeof(fam_zh) - 1);
-            else if (!fam_en[0] || nid == 16) strncpy(fam_en, decoded, sizeof(fam_en) - 1);
+            if (is_zh) copy_cstr(fam_zh, sizeof(fam_zh), decoded);
+            else if (!fam_en[0] || nid == 16) copy_cstr(fam_en, sizeof(fam_en), decoded);
         } else if (nid == 17 || nid == 2) {
-            if (is_zh) strncpy(sub_zh, decoded, sizeof(sub_zh) - 1);
-            else if (!sub_en[0] || nid == 17) strncpy(sub_en, decoded, sizeof(sub_en) - 1);
+            if (is_zh) copy_cstr(sub_zh, sizeof(sub_zh), decoded);
+            else if (!sub_en[0] || nid == 17) copy_cstr(sub_en, sizeof(sub_en), decoded);
         }
     }
 
@@ -619,9 +631,18 @@ static void extract_face_names(FILE *f, uint8_t face_index, const char *fallback
         }
     }
     if (sub[0] && strcasecmp(sub, "Regular") != 0 && strcmp(sub, "常规") != 0) {
-        snprintf(out_display, cap, "%s · %s", fam, sub);
+        const size_t fam_len = strlen(fam);
+        const size_t sub_len = strlen(sub);
+        static const char separator[] = " · ";
+        if (fam_len + sizeof(separator) - 1 + sub_len < cap) {
+            memcpy(out_display, fam, fam_len);
+            memcpy(out_display + fam_len, separator, sizeof(separator) - 1);
+            memcpy(out_display + fam_len + sizeof(separator) - 1, sub, sub_len + 1);
+        } else {
+            copy_cstr(out_display, cap, fam);
+        }
     } else {
-        snprintf(out_display, cap, "%s", fam);
+        copy_cstr(out_display, cap, fam);
     }
 }
 
@@ -694,7 +715,12 @@ int pp_font_scan_directory(const char *fonts_dir) {
             continue;
         }
         char full[PP_MAX_PATH];
-        snprintf(full, sizeof(full), "%s/%s", fonts_dir, ent->d_name);
+        const size_t dir_len = strlen(fonts_dir);
+        const size_t name_len = strlen(ent->d_name);
+        if (dir_len + 1 + name_len >= sizeof(full) || name_len >= sizeof(s_entries[0].file_name)) continue;
+        memcpy(full, fonts_dir, dir_len);
+        full[dir_len] = '/';
+        memcpy(full + dir_len + 1, ent->d_name, name_len + 1);
         FILE *f = fopen(full, "rb");
         if (!f) continue;
 
@@ -706,15 +732,18 @@ int pp_font_scan_directory(const char *fonts_dir) {
         }
 
         char stem[PP_MAX_NAME];
-        strncpy(stem, ent->d_name, sizeof(stem) - 1);
-        stem[sizeof(stem) - 1] = '\0';
+        if (name_len >= sizeof(stem)) {
+            fclose(f);
+            continue;
+        }
+        memcpy(stem, ent->d_name, name_len + 1);
         char *dot = strrchr(stem, '.');
         if (dot) *dot = '\0';
 
         for (uint32_t fi = 0; fi < faces && s_entry_count < PP_MAX_FONT_FACES; ++fi) {
             pp_font_entry_t *dst = &s_entries[s_entry_count];
             memset(dst, 0, sizeof(*dst));
-            strncpy(dst->file_name, ent->d_name, sizeof(dst->file_name) - 1);
+            copy_cstr(dst->file_name, sizeof(dst->file_name), ent->d_name);
             dst->face_index = (uint8_t)fi;
             extract_face_names(f, (uint8_t)fi, stem, dst->display_name,
                                sizeof(dst->display_name), &dst->is_bold_subfamily);
