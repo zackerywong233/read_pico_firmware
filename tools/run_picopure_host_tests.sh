@@ -13,8 +13,9 @@ mkdir -p "${OUT_DIR}"
 
 CC_BIN="${CC:-cc}"
 C_WARN_FLAGS=(-Wall -Wextra -Werror)
-if "${CC_BIN}" -dM -E -x c /dev/null | grep -q '__GNUC__' &&
-   ! "${CC_BIN}" -dM -E -x c /dev/null | grep -q '__clang__'; then
+CC_MACROS="$("${CC_BIN}" -dM -E -x c /dev/null)"
+if grep -q '__GNUC__' <<<"${CC_MACROS}" &&
+   ! grep -q '__clang__' <<<"${CC_MACROS}"; then
     # 保留 GCC 较新截断与忽略返回值诊断，但不让跨平台宿主机套件因此失败。
     # Keep GCC's newer truncation and ignored-result diagnostics visible without failing the cross-platform host suite.
     C_WARN_FLAGS+=(-Wno-error=format-truncation -Wno-error=stringop-truncation -Wno-error=unused-result)
