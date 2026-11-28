@@ -35,6 +35,8 @@
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "read_pico_board.h"
 #include "read_pico_epd_timing.h"
@@ -45,23 +47,43 @@ static const char *TAG = "pp_board";
 
 // 屏下三颗电容键物理感应坐标分界（实测中心 x=80/240/400, y≈1500）
 // Physical capacitive chin key strip below the 1216px display area.
-#define CAP_KEY_TOP_Y       1300
-#define CAP_KEY_PITCH_X     160
-#define KEY_HOLD_MS         500
-#define TOUCH_DICT_HOLD_MS  420
-#define SWIPE_THRESHOLD_PX  64
-#define TAP_SLOP_PX         28
+#define CAP_KEY_TOP_Y         1300
+#define CAP_KEY_PITCH_X       160
+#define KEY_HOLD_MS           500
+#define TOUCH_DICT_HOLD_MS    420
+#define SWIPE_THRESHOLD_PX    64
+#define TAP_SLOP_PX           44
+#define FAST_TAP_MAX_MS       350
+#define TOUCH_ACTIVE_POLL_MS  8
+#define TOUCH_IDLE_WAIT_MS    60
 
 RTC_NOINIT_ATTR uint32_t g_pp_boot_guard_magic;
 RTC_NOINIT_ATTR uint8_t  g_pp_opening_in_progress;
 
-static read_pico_handle_t *s_hw          = NULL;
-static uint8_t            *s_canvas_fb   = NULL;
-static epd_orientation_t   s_orient      = EPD_ORIENT_0_PORTRAIT;
-static int16_t             s_vcom_mv     = -1620;
-static int                 s_pclk_mhz    = 18;
-static bool                s_sd_mounted  = false;
-static bool                s_panel_cleared_since_boot = false;
+static read_pico_handle_t        *s_hw          = NULL;
+static uint8_t                   *s_canvas_fb   = NULL;
+static volatile epd_orientation_t s_orient      = EPD_ORIENT_0_PORTRAIT;
+static int16_t                    s_vcom_mv     = -1620;
+static int                        s_pclk_mhz    = 18;
+static bool                       s_sd_mounted  = false;
+static bool                       s_panel_cleared_since_boot = false;
+
+static SemaphoreHandle_t          s_i2c_lock        = NULL;
+static QueueHandle_t              s_input_queue     = NULL;
+static TaskHandle_t               s_input_task      = NULL;
+static volatile bool              s_input_paused    = false;
+static bool                       s_touch_irq_ready = false;
+static gpio_num_t                 s_touch_irq_gpio  = GPIO_NUM_NC;
+
+static void start_input_subsystem(void);
+
+static inline void board_i2c_lock(void) {
+    if (s_i2c_lock) (void)xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
+}
+
+static inline void board_i2c_unlock(void) {
+    if (s_i2c_lock) (void)xSemaphoreGive(s_i2c_lock);
+}
 
 typedef struct {
     bool     has_dirty;
@@ -178,6 +200,7 @@ bool pp_board_bind_hardware(read_pico_handle_t *hw, int16_t calibrated_vcom_mv) 
         return false;
     }
 
+    start_input_subsystem();
     return true;
 }
 
@@ -326,11 +349,13 @@ void hal_display_commit_frame(epd_refresh_mode_t mode) {
 
     read_pico_epd_use_scan(READ_PICO_EPD_SCAN_FULL);
     epd_lcd_set_prefill_lines(32);
-    epd_poweron();
 
-    // 读取 SY7636A 热敏电阻实时环境摄氏度并钳位至波形有效温区 [0, 50]°C。
-    // Sample SY7636A ambient temperature (°C) and clamp to valid [0, 50]°C LUT range.
+    // 仅在 SY7636A I2C 上电与读温瞬间持锁，随后放锁让触控任务在 DMA 刷屏期间继续响应快点！
+    // Lock I2C only during SY7636A power-on & temp read so touch capture stays live during EPD DMA scan!
+    board_i2c_lock();
+    epd_poweron();
     int temp_c = (int)epd_ambient_temperature();
+    board_i2c_unlock();
     if (temp_c < 0)  temp_c = 0;
     if (temp_c > 50) temp_c = 50;
 
@@ -359,7 +384,34 @@ void hal_display_commit_frame(epd_refresh_mode_t mode) {
 
     // 红线 2：每次刷屏完成后立即拉低 SY7636A 高压供电，杜绝电泳极化损伤与静态漏电！
     // Hardware Red Line 2: Immediately shut down SY7636A HV rails right after scan!
+    board_i2c_lock();
     epd_poweroff();
+    board_i2c_unlock();
+    s_dirty.has_dirty = false;
+}
+
+void hal_display_commit_wake_hint(void) {
+    if (!s_hw || !s_canvas_fb || !s_dirty.has_dirty) return;
+
+    epd_set_rotation(EPD_ROT_LANDSCAPE);
+    uint8_t *epd_fb = epd_hl_get_framebuffer(&s_hw->hl);
+    EpdRect phys_area = sync_dirty_to_epdiy_fb(epd_fb);
+
+    read_pico_epd_use_scan(READ_PICO_EPD_SCAN_FULL);
+    epd_lcd_set_prefill_lines(32);
+    board_i2c_lock();
+    epd_poweron();
+    int temp_c = (int)epd_ambient_temperature();
+    board_i2c_unlock();
+    if (temp_c < 0)  temp_c = 0;
+    if (temp_c > 50) temp_c = 50;
+
+    // 仅刷局部唤醒提示，不置位 s_panel_cleared_since_boot，确保紧随其后的正文页仍走完整清屏 GC16。
+    // Fast partial DU for wake hint without marking cold clear done so main content still runs clean GC16.
+    (void)epd_hl_update_area(&s_hw->hl, MODE_DU, temp_c, phys_area);
+    board_i2c_lock();
+    epd_poweroff();
+    board_i2c_unlock();
     s_dirty.has_dirty = false;
 }
 
@@ -402,140 +454,249 @@ static uint8_t hit_chin_cap_key(uint16_t raw_x, uint16_t raw_y) {
     return HAL_KEY_NONE;
 }
 
-bool hal_input_wait_event(hal_input_event_t *out_evt, uint32_t timeout_ms) {
-    if (!out_evt) return false;
-    memset(out_evt, 0, sizeof(*out_evt));
-    if (!s_hw || !s_hw->touch_ready) {
-        vTaskDelay(pdMS_TO_TICKS(timeout_ms > 0 ? timeout_ms : 50));
-        return false;
+static void IRAM_ATTR touch_int_isr_handler(void *arg) {
+    (void)arg;
+    if (!s_input_task || s_input_paused) return;
+    BaseType_t hp_woken = pdFALSE;
+    vTaskNotifyGiveFromISR(s_input_task, &hp_woken);
+    if (hp_woken) {
+        portYIELD_FROM_ISR();
     }
+}
 
-    static bool     s_down            = false;
-    static uint8_t  s_down_key        = HAL_KEY_NONE;
-    static uint16_t s_start_raw_x     = 0;
-    static uint16_t s_start_raw_y     = 0;
-    static uint16_t s_last_raw_x      = 0;
-    static uint16_t s_last_raw_y      = 0;
-    static uint64_t s_down_since_ms   = 0;
-    static bool     s_long_emitted    = false;
-    static uint8_t  s_release_streak  = 0;
-    static uint64_t s_key_lockout_ms  = 0;
-    static uint64_t s_last_pmu_ms     = 0;
+static bool is_high_priority_evt(const hal_input_event_t *evt) {
+    return evt && ((evt->type == INPUT_EVT_KEY_SHORT && evt->key_id == HAL_KEY_POWER) ||
+                   evt->type == INPUT_EVT_KEY_LONG);
+}
 
-    const uint64_t deadline = hal_uptime_ms() + timeout_ms;
+static void push_input_event(const hal_input_event_t *evt) {
+    if (!s_input_queue || !evt) return;
+    hal_input_event_t existing = { 0 };
+    if (xQueuePeek(s_input_queue, &existing, 0) == pdTRUE) {
+        // 保护队列中尚未消费的电源键/长按逃生事件不被普通轻触覆盖。
+        // Preserve pending Power-key or Long-press escape events against normal tap overwrite.
+        if (is_high_priority_evt(&existing) &&
+            !(evt->type == INPUT_EVT_KEY_SHORT && evt->key_id == HAL_KEY_POWER)) {
+            return;
+        }
+    }
+    (void)xQueueOverwrite(s_input_queue, evt);
+}
+
+static void input_monitor_task(void *arg) {
+    (void)arg;
+    bool     s_down            = false;
+    uint8_t  s_down_key        = HAL_KEY_NONE;
+    uint16_t s_start_raw_x     = 0;
+    uint16_t s_start_raw_y     = 0;
+    uint16_t s_last_raw_x      = 0;
+    uint16_t s_last_raw_y      = 0;
+    uint64_t s_down_since_ms   = 0;
+    bool     s_long_emitted    = false;
+    uint8_t  s_release_streak  = 0;
+    uint64_t s_key_lockout_ms  = 0;
+    uint64_t s_last_release_ms = 0;
+    uint64_t s_last_pmu_ms     = 0;
 
     for (;;) {
+        if (s_input_paused || !s_hw) {
+            s_down           = false;
+            s_release_streak = 0;
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
+        // 手指按下追踪期 8ms 高速采样；静止期通过 GPIO43 INT 中断 <1ms 零延迟唤醒，仅每 60ms 巡检电源键。
+        // Track active touch at 8ms; while idle, wake in <1ms on GPIO43 INT and poll Power key every 60ms.
+        uint32_t wait_ms = s_down ? TOUCH_ACTIVE_POLL_MS : (s_touch_irq_ready ? TOUCH_IDLE_WAIT_MS : 15U);
+        uint32_t notif = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
+        if (s_input_paused) continue;
+
+        bool woke_by_irq = (notif > 0U);
         uint64_t now = hal_uptime_ms();
 
         // 1. 轮询右侧边框中部实体电源键事件（开机前 1.5s 防抖忽略烧录残留）
         if (s_hw->pmu_ready && now > 1500ULL && (now - s_last_pmu_ms >= 60ULL)) {
             s_last_pmu_ms = now;
-            if (read_pico_pmu_take_key_short()) {
-                out_evt->type   = INPUT_EVT_KEY_SHORT;
-                out_evt->key_id = HAL_KEY_POWER;
-                return true;
+            board_i2c_lock();
+            bool pwr_short = read_pico_pmu_take_key_short();
+            board_i2c_unlock();
+            if (pwr_short) {
+                hal_input_event_t pe = { 0 };
+                pe.type   = INPUT_EVT_KEY_SHORT;
+                pe.key_id = HAL_KEY_POWER;
+                push_input_event(&pe);
             }
         }
 
-        // 2. 读取 CST836U 电容触控与屏下三键（带抬手消抖与长按后防二次误触锁定期）
+        // 2. 读取 CST836U 电容触控与屏下三键（空闲且无 INT 信号时零 I2C 访问，触控瞬间即刻读点）
+        if (!s_hw->touch_ready || !s_hw->touch) continue;
+        bool need_read = s_down || woke_by_irq || !s_touch_irq_ready || cst836u_int_asserted(s_hw->touch);
+        if (!need_read) continue;
+
         cst836u_touch_t tp = { 0 };
-        if (cst836u_read(s_hw->touch, &tp) == ESP_OK) {
-            if (tp.touched && tp.count == 1) {
-                s_release_streak = 0;
-                if (!s_down) {
-                    uint8_t cand_key = hit_chin_cap_key(tp.x, tp.y);
-                    // 刚触发长按返回并完成 GC16 整屏刷新后，忽略抬指回弹产生的 260 ms 瞬时电容键抖动。
-                    // Ignore post-long-press capacitive key bounce for 260 ms after clean release.
-                    if (cand_key != HAL_KEY_NONE && now < s_key_lockout_ms) {
-                        // 等待锁定期结束
-                    } else {
-                        s_down          = true;
-                        s_down_key      = cand_key;
-                        s_start_raw_x   = tp.x;
-                        s_start_raw_y   = tp.y;
-                        s_last_raw_x    = tp.x;
-                        s_last_raw_y    = tp.y;
-                        s_down_since_ms = now;
-                        s_long_emitted  = false;
-                    }
+        board_i2c_lock();
+        esp_err_t terr = cst836u_read(s_hw->touch, &tp);
+        board_i2c_unlock();
+        if (terr != ESP_OK) continue;
+
+        if (tp.touched) {
+            s_release_streak = 0;
+            if (!s_down) {
+                uint8_t cand_key = hit_chin_cap_key(tp.x, tp.y);
+                // 仅在长按返回触发后的 260ms 内屏蔽抬指回弹，不影响连续短按翻页。
+                // Block capacitive bounce for 260ms only after long-press, keeping rapid taps unrestricted.
+                if (cand_key != HAL_KEY_NONE && now < s_key_lockout_ms) {
+                    // 等待长按回弹锁定期结束
                 } else {
-                    s_last_raw_x = tp.x;
-                    s_last_raw_y = tp.y;
-                    if (!s_long_emitted) {
-                        if (s_down_key != HAL_KEY_NONE) {
-                            if (hit_chin_cap_key(tp.x, tp.y) != s_down_key) {
-                                s_long_emitted = true; // 滑出电容键区取消
-                            } else if (now - s_down_since_ms >= KEY_HOLD_MS) {
-                                s_long_emitted   = true;
-                                s_key_lockout_ms = now + 260ULL;
-                                out_evt->type    = INPUT_EVT_KEY_LONG;
-                                out_evt->key_id  = s_down_key;
-                                return true;
-                            }
-                        } else if (tp.y < EPD_PORTRAIT_HEIGHT) {
-                            int dx = abs((int)tp.x - (int)s_start_raw_x);
-                            int dy = abs((int)tp.y - (int)s_start_raw_y);
-                            if (dx <= TAP_SLOP_PX && dy <= TAP_SLOP_PX &&
-                                now - s_down_since_ms >= TOUCH_DICT_HOLD_MS) {
-                                s_long_emitted = true;
-                                out_evt->type  = INPUT_EVT_TOUCH_LONG;
-                                map_raw_touch_to_logical(s_start_raw_x, s_start_raw_y,
-                                                         &out_evt->x, &out_evt->y);
-                                return true;
-                            }
-                        }
-                    }
+                    s_down          = true;
+                    s_down_key      = cand_key;
+                    s_start_raw_x   = tp.x;
+                    s_start_raw_y   = tp.y;
+                    s_last_raw_x    = tp.x;
+                    s_last_raw_y    = tp.y;
+                    s_down_since_ms = now;
+                    s_long_emitted  = false;
                 }
-            } else if (!tp.touched && s_down) {
-                // 屏下电容键需连续两次确认离手，防止长按途中单帧 I2C 掉点误判为抬起再按下！
-                // Require 2 consecutive non-touched polls for chin keys to filter single-frame drop glitches.
-                s_release_streak++;
-                if (s_down_key != HAL_KEY_NONE && s_release_streak < 2U) {
-                    // 等待下一次轮询确认真正离手
-                } else {
-                    s_down           = false;
-                    s_release_streak = 0;
-                    if (s_long_emitted) {
-                        if (s_down_key != HAL_KEY_NONE) {
+            } else {
+                s_last_raw_x = tp.x;
+                s_last_raw_y = tp.y;
+                if (!s_long_emitted) {
+                    if (s_down_key != HAL_KEY_NONE) {
+                        if (hit_chin_cap_key(tp.x, tp.y) != s_down_key) {
+                            s_long_emitted = true; // 滑出电容键区取消长按
+                        } else if (now - s_down_since_ms >= KEY_HOLD_MS) {
+                            s_long_emitted   = true;
                             s_key_lockout_ms = now + 260ULL;
+                            hal_input_event_t ev = { 0 };
+                            ev.type   = INPUT_EVT_KEY_LONG;
+                            ev.key_id = s_down_key;
+                            push_input_event(&ev);
                         }
-                    } else {
-                        if (s_down_key != HAL_KEY_NONE) {
-                            out_evt->type   = INPUT_EVT_KEY_SHORT;
-                            out_evt->key_id = s_down_key;
-                            return true;
-                        }
-                        if (s_start_raw_y < EPD_PORTRAIT_HEIGHT) {
-                            uint16_t lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
-                            map_raw_touch_to_logical(s_start_raw_x, s_start_raw_y, &lx0, &ly0);
-                            map_raw_touch_to_logical(s_last_raw_x, s_last_raw_y, &lx1, &ly1);
-                            int dx = (int)lx1 - (int)lx0;
-                            int dy = (int)ly1 - (int)ly0;
-                            if (abs(dx) >= SWIPE_THRESHOLD_PX && abs(dx) > abs(dy)) {
-                                out_evt->type = (dx < 0) ? INPUT_EVT_TOUCH_SWIPE_L : INPUT_EVT_TOUCH_SWIPE_R;
-                                out_evt->x    = lx1;
-                                out_evt->y    = ly1;
-                                return true;
-                            }
-                            if (abs(dx) <= TAP_SLOP_PX && abs(dy) <= TAP_SLOP_PX) {
-                                out_evt->type = INPUT_EVT_TOUCH_TAP;
-                                out_evt->x    = lx0;
-                                out_evt->y    = ly0;
-                                return true;
-                            }
+                    } else if (tp.y < EPD_PORTRAIT_HEIGHT) {
+                        int dx = abs((int)tp.x - (int)s_start_raw_x);
+                        int dy = abs((int)tp.y - (int)s_start_raw_y);
+                        if (dx <= TAP_SLOP_PX && dy <= TAP_SLOP_PX &&
+                            now - s_down_since_ms >= TOUCH_DICT_HOLD_MS) {
+                            s_long_emitted = true;
+                            hal_input_event_t ev = { 0 };
+                            ev.type = INPUT_EVT_TOUCH_LONG;
+                            map_raw_touch_to_logical(s_start_raw_x, s_start_raw_y, &ev.x, &ev.y);
+                            push_input_event(&ev);
                         }
                     }
                 }
             }
-        }
+        } else if (s_down) {
+            // 仅在持续按住 >=120ms 的电容键长按过程中做两帧防掉点保护；短快点零延迟立即上报！
+            // Apply 2-frame drop filter only during chin-key holds >=120ms; report fast taps immediately!
+            s_release_streak++;
+            uint64_t hold_dur = (now >= s_down_since_ms) ? (now - s_down_since_ms) : 0ULL;
+            if (s_down_key != HAL_KEY_NONE && hold_dur >= 120ULL && s_release_streak < 2U) {
+                continue;
+            }
+            s_down            = false;
+            s_release_streak  = 0;
+            s_last_release_ms = now;
 
-        if (now >= deadline) {
-            return false;
+            if (s_long_emitted) {
+                if (s_down_key != HAL_KEY_NONE) {
+                    s_key_lockout_ms = now + 260ULL;
+                }
+            } else if (s_down_key != HAL_KEY_NONE) {
+                hal_input_event_t ev = { 0 };
+                ev.type   = INPUT_EVT_KEY_SHORT;
+                ev.key_id = s_down_key;
+                push_input_event(&ev);
+            } else if (s_start_raw_y < EPD_PORTRAIT_HEIGHT) {
+                uint16_t lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
+                map_raw_touch_to_logical(s_start_raw_x, s_start_raw_y, &lx0, &ly0);
+                map_raw_touch_to_logical(s_last_raw_x, s_last_raw_y, &lx1, &ly1);
+                int dx = (int)lx1 - (int)lx0;
+                int dy = (int)ly1 - (int)ly0;
+                hal_input_event_t ev = { 0 };
+                if (abs(dx) >= SWIPE_THRESHOLD_PX && abs(dx) > abs(dy)) {
+                    ev.type = (dx < 0) ? INPUT_EVT_TOUCH_SWIPE_L : INPUT_EVT_TOUCH_SWIPE_R;
+                    ev.x    = lx1;
+                    ev.y    = ly1;
+                    push_input_event(&ev);
+                } else if ((abs(dx) <= TAP_SLOP_PX && abs(dy) <= TAP_SLOP_PX) ||
+                           hold_dur <= FAST_TAP_MAX_MS) {
+                    // 消除 29..63px 吞点死区：短快点未达滑动阈值一律按落点坐标识别为有效点击。
+                    // Eliminate tap/swipe dead zone: short touches below swipe threshold count as taps.
+                    ev.type = INPUT_EVT_TOUCH_TAP;
+                    ev.x    = lx0;
+                    ev.y    = ly0;
+                    push_input_event(&ev);
+                }
+            }
+        } else if (woke_by_irq &&
+                   tp.points[0].event == 1 &&
+                   tp.points[0].id <= 1 &&
+                   (tp.x != 0 || tp.y != 0) &&
+                   (now - s_last_release_ms) >= 80ULL) {
+            // 极快轻触补录：若手指在首帧 I2C 读取完成前已抬起（event==1），直接按抬手点合成有效点击/按键。
+            // Ultra-fast tap recovery when finger lifted (event==1) before the first I2C read finished.
+            s_last_release_ms = now;
+            uint8_t cand_key = hit_chin_cap_key(tp.x, tp.y);
+            if (cand_key != HAL_KEY_NONE) {
+                if (now >= s_key_lockout_ms) {
+                    hal_input_event_t ev = { 0 };
+                    ev.type   = INPUT_EVT_KEY_SHORT;
+                    ev.key_id = cand_key;
+                    push_input_event(&ev);
+                }
+            } else if (tp.y < EPD_PORTRAIT_HEIGHT) {
+                hal_input_event_t ev = { 0 };
+                ev.type = INPUT_EVT_TOUCH_TAP;
+                map_raw_touch_to_logical(tp.x, tp.y, &ev.x, &ev.y);
+                push_input_event(&ev);
+            }
         }
-        // 手指按下追踪期 12ms 高速轮询；静止阅读期放宽至 35ms 让 FreeRTOS Tickless Idle 自动降频浅睡！
-        // Poll every 12ms during active touch, and relax to 35ms when idle so Tickless Idle saves power.
-        vTaskDelay(pdMS_TO_TICKS(s_down ? 12 : 35));
     }
+}
+
+static void start_input_subsystem(void) {
+    if (!s_i2c_lock) {
+        s_i2c_lock = xSemaphoreCreateMutex();
+    }
+    if (!s_input_queue) {
+        s_input_queue = xQueueCreate(1, sizeof(hal_input_event_t));
+    }
+    if (!s_hw || !s_hw->touch_ready || !s_hw->touch) return;
+
+    // 冷启动显式启用动态报点模式（0xFE00），防止模组自动进低频扫描导致首次轻触漏点。
+    // Explicitly enable dynamic report mode (0xFE00) at cold boot to prevent missed first taps.
+    board_i2c_lock();
+    (void)cst836u_set_mode(s_hw->touch, CST836U_MODE_NORMAL);
+    board_i2c_unlock();
+
+    if (!s_input_task) {
+        (void)xTaskCreate(input_monitor_task, "pp_input", 3072, NULL, 6, &s_input_task);
+    }
+
+    s_touch_irq_gpio = cst836u_int_gpio(s_hw->touch);
+    if (s_touch_irq_gpio != GPIO_NUM_NC && !s_touch_irq_ready) {
+        (void)gpio_set_intr_type(s_touch_irq_gpio, GPIO_INTR_NEGEDGE);
+        esp_err_t isr_err = gpio_install_isr_service(0);
+        if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
+            if (gpio_isr_handler_add(s_touch_irq_gpio, touch_int_isr_handler, NULL) == ESP_OK) {
+                (void)gpio_intr_enable(s_touch_irq_gpio);
+                s_touch_irq_ready = true;
+                ESP_LOGI(TAG, "CST836U INT IRQ enabled on GPIO%d", (int)s_touch_irq_gpio);
+            }
+        }
+    }
+}
+
+bool hal_input_wait_event(hal_input_event_t *out_evt, uint32_t timeout_ms) {
+    if (!out_evt) return false;
+    memset(out_evt, 0, sizeof(*out_evt));
+    if (!s_input_queue) {
+        vTaskDelay(pdMS_TO_TICKS(timeout_ms > 0 ? timeout_ms : 50));
+        return false;
+    }
+    return xQueueReceive(s_input_queue, out_evt, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
 }
 
 /* ---- 存储、USB U盘、无线管理台与离线 OTA 桥接 ---- */
@@ -660,9 +821,15 @@ bool hal_pmu_get_status(hal_pmu_status_t *out_status) {
         return false;
     }
 
+    board_i2c_lock();
     (void)read_pico_pmu_poll();
     const pmu_snapshot_t *snap = read_pico_pmu_get();
-    if (!snap) return false;
+    pmu_snapshot_t snap_copy = { 0 };
+    bool have_snap = (snap != NULL);
+    if (have_snap) snap_copy = *snap;
+    board_i2c_unlock();
+    if (!have_snap) return false;
+    snap = &snap_copy;
 
     uint16_t bmv = 0;
     if (snap->status_ok && (snap->flags & PMU_STATUS_BATTERY_VALID) && snap->battery_mv > 0) {
@@ -731,9 +898,16 @@ static void wait_power_key_released(int timeout_ms) {
 void hal_pmu_enter_deep_sleep(void) {
     if (!s_hw) return;
 
+    // 0. 暂停后台触控采集任务与 GPIO43 中断，确保深睡/浅睡切换期间 I2C 零并发竞争。
+    // Pause background touch task & disable GPIO43 IRQ so I2C stays quiet across sleep transitions.
+    s_input_paused = true;
+    if (s_touch_irq_ready && s_touch_irq_gpio != GPIO_NUM_NC) {
+        (void)gpio_intr_disable(s_touch_irq_gpio);
+    }
+
     // 1. 彻底关闭高压轨、卸载 SD 卡并停掉加速度计。
+    board_i2c_lock();
     epd_poweroff();
-    hal_storage_unmount();
     if (s_hw->sensor) read_pico_sensor_sleep(s_hw->sensor);
 
     // 2. 将 CST836U 电容触控芯片置入 DEEPSLEEP (Hibernate)，彻底杜绝放入口袋/背包误触唤醒！
@@ -741,6 +915,8 @@ void hal_pmu_enter_deep_sleep(void) {
     if (s_hw->touch) {
         (void)cst836u_set_mode(s_hw->touch, CST836U_MODE_DEEPSLEEP);
     }
+    board_i2c_unlock();
+    hal_storage_unmount();
 
     wait_power_key_released(600);
 
@@ -779,23 +955,55 @@ void hal_pmu_enter_deep_sleep(void) {
 
     gpio_wakeup_disable((gpio_num_t)READ_PICO_IOE_INT_GPIO);
     (void)read_pico_ioe_wake();
+    hal_pmu_set_wake_led(true);
+    board_i2c_lock();
     if (s_hw->touch) {
         (void)cst836u_wake(s_hw->touch);
     }
     read_pico_pmu_drain_events();
+    board_i2c_unlock();
+
+    if (s_input_queue) {
+        xQueueReset(s_input_queue);
+    }
+    s_input_paused = false;
+    if (s_touch_irq_ready && s_touch_irq_gpio != GPIO_NUM_NC) {
+        (void)gpio_intr_enable(s_touch_irq_gpio);
+    }
+    if (s_input_task) {
+        xTaskNotifyGive(s_input_task);
+    }
     (void)hal_storage_mount("/sdcard");
 }
 
 void hal_pmu_power_off(void) {
+    s_input_paused = true;
+    if (s_touch_irq_ready && s_touch_irq_gpio != GPIO_NUM_NC) {
+        (void)gpio_intr_disable(s_touch_irq_gpio);
+    }
+    board_i2c_lock();
     epd_poweroff();
-    hal_storage_unmount();
     if (s_hw && s_hw->touch) {
         (void)cst836u_set_mode(s_hw->touch, CST836U_MODE_DEEPSLEEP);
     }
+    board_i2c_unlock();
+    hal_storage_unmount();
     (void)read_pico_ioe_sleep(true);
     if (s_hw && s_hw->pmu_ready) {
         (void)read_pico_pmu_power_off();
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
     esp_deep_sleep_start();
+}
+
+void hal_pmu_set_wake_led(bool active) {
+    if (!s_hw || !s_hw->pmu_ready) return;
+    board_i2c_lock();
+    if (active) {
+        const uint8_t payload[4] = { 2, 180, 60, 0 }; // WHITE(2), brightness=180, fade=60ms
+        (void)read_pico_pmu_cmd(PMU_CMD_LED_SET, payload, sizeof(payload));
+    } else {
+        (void)read_pico_pmu_cmd(PMU_CMD_LED_OVERRIDE_CLEAR, NULL, 0);
+    }
+    board_i2c_unlock();
 }

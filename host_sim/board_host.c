@@ -253,6 +253,14 @@ void hal_display_commit_frame(epd_refresh_mode_t mode) {
 #endif
 }
 
+void hal_display_commit_wake_hint(void) {
+    if (!s_has_dirty) return;
+    s_has_dirty = false;
+#ifdef PP_USE_SDL2
+    if (!s_headless) sdl_present_eink(EPD_REFRESH_FAST_DU);
+#endif
+}
+
 /* ---- 2. 内存与时钟接口 / PSRAM & Clock ---- */
 
 void *hal_psram_alloc(size_t bytes) {
@@ -542,6 +550,10 @@ void hal_pmu_power_off(void) {
         pp_app_shutdown();
         exit(0);
     }
+}
+
+void hal_pmu_set_wake_led(bool active) {
+    (void)active;
 }
 
 /* ---- 命令行脚本解析与主函数 / CLI Parser & Entry ---- */

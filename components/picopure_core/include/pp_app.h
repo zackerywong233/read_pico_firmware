@@ -36,6 +36,7 @@ typedef enum {
     PP_VIEW_FOOTNOTE_POPOVER,          ///< 半屏卡：EPUB 页内免跳转注释预览 / Inline footnote popover
     PP_VIEW_DICT_POPOVER,              ///< 半屏卡：离线词典释义与缩扩词卡片 / Offline dictionary popover
     PP_VIEW_EXCERPT_POPOVER,           ///< 半屏卡：智能选句/前后扩句摘录浮层 / Smart sentence excerpt popover
+    PP_VIEW_BOOK_FINISHED_POPOVER,     ///< 半屏卡：全文已读完收官与返回书架入口 / End-of-book return-to-library sheet
     PP_VIEW_READING_STATS,             ///< 双签专页：阅读记录、26周热力图与金句摘录簿 / Reading stats & heatmap
     PP_VIEW_IMAGE_LIGHTBOX,            ///< 灯箱态：1216×684 横向全屏高清看图 (1x/2x) / Landscape image lightbox
     PP_VIEW_TOC,                       ///< 目录态：整页翻页章节目录 / Paginated chapter TOC

@@ -90,20 +90,40 @@ pre{background:#f2f1ec;padding:10px;border-radius:5px;font-size:12.5px;white-spa
     <pre id="clipBox">加载中...</pre>
   </div>
   <div class="card">
-    <strong style="display:block;margin-bottom:8px">📶 保存家庭局域网 Wi-Fi（下次免切热点直连）</strong>
-    <input type="text" id="ssid" placeholder="家庭 Wi-Fi 名称 (2.4 GHz SSID)">
-    <input type="password" id="pwd" placeholder="Wi-Fi 密码">
-    <button class="on" style="width:100%" onclick="saveWifi()">保存凭证至设备</button>
-    <div class="sub" id="wifiMsg" style="margin-top:6px"></div>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+      <strong>📶 多 Wi-Fi 自动连接（仅支持 2.4 GHz）</strong>
+      <span class="sub" id="wifiModeBadge">读取中...</span>
+    </div>
+    <div class="sub" style="margin-bottom:8px">最多保存 10 组 Wi-Fi，下次打开扫码传书自动扫描并优先直连信号最强的可用网络；凭证同步以本机硬件密钥 AES-256-GCM 加密备份至 TF 卡 /.picopure/wifi.enc（绝不回显密码）。</div>
+
+    <div style="margin-bottom:10px">
+      <div class="sub" style="font-weight:600;margin-bottom:4px">已保存 Wi-Fi 列表</div>
+      <div id="wifiSavedBox" class="sub">加载中...</div>
+    </div>
+
+    <div style="border-top:1px solid #eceae3;padding-top:10px;margin-bottom:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <span class="sub" style="font-weight:600">附近可用 2.4 GHz Wi-Fi（点选填入）</span>
+        <button id="scanBtn" onclick="loadWifiScan(true)" style="padding:4px 9px;font-size:12px">🔍 重新扫描 2.4G</button>
+      </div>
+      <div id="wifiScanBox" class="sub">加载扫描缓存...</div>
+    </div>
+
+    <div style="border-top:1px solid #eceae3;padding-top:10px">
+      <input type="text" id="ssid" maxlength="32" placeholder="2.4 GHz Wi-Fi 名称 (SSID)">
+      <input type="password" id="pwd" maxlength="64" placeholder="Wi-Fi 密码（开放网络可留空）">
+      <button class="on" style="width:100%" onclick="saveWifi()">保存凭证至设备（不中断当前传书）</button>
+      <div class="sub" id="wifiMsg" style="margin-top:6px"></div>
+    </div>
   </div>
 </div>
 
 <script>
 let cur='/Books',rootDir='/Books';
 function fmtSize(b){if(b<1024)return b+' B';if(b<1048576)return(b/1024).toFixed(1)+' KB';return(b/1048576).toFixed(2)+' MB';}
-function setTab(btn){document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));btn.classList.add('on');}
+function setTab(btn){document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));btn.classList.remove('on');btn.classList.add('on');}
 function switchRoot(r,btn){setTab(btn);rootDir=r;cur=r;document.getElementById('filesPanel').style.display='';document.getElementById('morePanel').style.display='none';loadList();}
-function showPanel(p,btn){setTab(btn);document.getElementById('filesPanel').style.display='none';document.getElementById('morePanel').style.display='';loadClippings();}
+function showPanel(p,btn){setTab(btn);document.getElementById('filesPanel').style.display='none';document.getElementById('morePanel').style.display='';loadClippings();loadWifiList();loadWifiScan(false);}
 async function loadList(){
   document.getElementById('curDir').textContent=cur;
   const r=await fetch('/api/list?dir='+encodeURIComponent(cur));
@@ -155,11 +175,62 @@ async function loadClippings(){
   const r=await fetch('/api/clippings');
   document.getElementById('clipBox').textContent=r.ok?(await r.text()||'暂无读书摘录'):'暂无读书摘录';
 }
+function pickSsid(s){
+  document.getElementById('ssid').value=s;
+  const p=document.getElementById('pwd');p.value='';p.focus();
+  document.getElementById('wifiMsg').textContent='已选择「'+s+'」，请输入密码后点击保存。';
+}
+function sigBars(rssi){return rssi>=-55?'▂▄▆█':rssi>=-67?'▂▄▆_':rssi>=-78?'▂▄__':'▂___';}
+async function loadWifiList(){
+  const box=document.getElementById('wifiSavedBox'),badge=document.getElementById('wifiModeBadge');
+  try{
+    const r=await fetch('/api/wifi_list');
+    if(!r.ok)throw 0;
+    const d=await r.json();
+    badge.textContent=(d.mode==='sta'?'局域网直连: ':'本地热点: ')+(d.active_ssid||'');
+    if(!d.saved||!d.saved.length){box.innerHTML='<div class="sub">尚未保存局域网 Wi-Fi，可从下方扫描点选或手动添加</div>';return;}
+    box.innerHTML=d.saved.map(s=>{
+      const act=(d.mode==='sta'&&d.active_ssid===s)?' <span class="meta">[当前已连]</span>':'';
+      const js=JSON.stringify(s).replace(/"/g,'&quot;');
+      return `<div class="row"><div class="name">📶 ${esc(s)}${act}</div><div class="acts"><button onclick="pickSsid(${js})">改密</button><button onclick="delWifi(${js})">删除</button></div></div>`;
+    }).join('');
+  }catch(e){box.textContent='无法读取已保存列表';}
+}
+async function loadWifiScan(refresh){
+  const box=document.getElementById('wifiScanBox'),btn=document.getElementById('scanBtn');
+  if(refresh){btn.disabled=true;btn.textContent='扫描中...';box.textContent='正在扫描附近 2.4 GHz Wi-Fi（约 2 秒）...';}
+  try{
+    const r=await fetch('/api/wifi_scan'+(refresh?'?refresh=1':''));
+    if(!r.ok)throw 0;
+    const d=await r.json();
+    if(!d.aps||!d.aps.length){box.innerHTML='<div class="sub">暂未发现附近 2.4 GHz Wi-Fi，可点击右上角重新扫描</div>';}
+    else{
+      box.innerHTML=d.aps.map(a=>{
+        const js=JSON.stringify(a.ssid).replace(/"/g,'&quot;');
+        return `<div class="row" style="cursor:pointer" onclick="pickSsid(${js})"><div class="name">${a.auth?'🔒':'🔓'} ${esc(a.ssid)}</div><div class="meta">${sigBars(a.rssi)} ${a.rssi}dBm · CH${a.ch}</div></div>`;
+      }).join('');
+    }
+  }catch(e){box.textContent='扫描失败，请稍后重试';}
+  finally{if(refresh){btn.disabled=false;btn.textContent='🔍 重新扫描 2.4G';}}
+}
+async function delWifi(ssid){
+  if(!confirm('确定删除已保存的 Wi-Fi「'+ssid+'」吗？'))return;
+  const r=await fetch('/api/wifi_delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid})});
+  document.getElementById('wifiMsg').textContent=r.ok?'✓ 已删除「'+ssid+'」':'删除失败';
+  loadWifiList();
+}
 async function saveWifi(){
   const ssid=document.getElementById('ssid').value.trim(),pwd=document.getElementById('pwd').value;
-  if(!ssid)return;
+  if(!ssid){document.getElementById('wifiMsg').textContent='请输入 2.4 GHz Wi-Fi 名称';return;}
   const r=await fetch('/api/wifi_config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid,password:pwd})});
-  document.getElementById('wifiMsg').textContent=r.ok?'✓ 已保存！下次进入扫码传书将优先自动连接该 Wi-Fi。':'保存失败';
+  if(r.ok){
+    const d=await r.json().catch(()=>({}));
+    document.getElementById('pwd').value='';
+    document.getElementById('wifiMsg').textContent='✓ 已保存（共 '+(d.count||1)+' 组'+(d.sd_backed?'，已加密备份至 TF 卡':'')+'）。当前传书不断开，下次打开扫码传书将自动直连可用 Wi-Fi。';
+    loadWifiList();
+  }else{
+    document.getElementById('wifiMsg').textContent='保存失败，请检查名称/密码长度或存储状态';
+  }
 }
 loadList();
 </script>

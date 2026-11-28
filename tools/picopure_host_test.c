@@ -31,6 +31,7 @@
 #include "pp_store.h"
 #include "pp_types.h"
 #include "pp_typeset.h"
+#include "pp_wifi_vault.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -61,6 +62,9 @@ static uint8_t            s_mock_fb[EPD_FB_SIZE_BYTES];
 static epd_orientation_t  s_mock_orient       = EPD_ORIENT_0_PORTRAIT;
 static epd_refresh_mode_t s_last_refresh_mode = EPD_REFRESH_FAST_DU;
 static uint32_t           s_commit_counter    = 0;
+static uint32_t           s_wake_hint_counter = 0;
+static uint32_t           s_wake_led_on_cnt   = 0;
+static bool               s_wake_led_active   = false;
 static bool               s_mock_dirty        = false;
 static uint64_t           s_mock_now_ms       = 1000ULL;
 static bool               s_mock_opening_flag = false;
@@ -115,6 +119,12 @@ void hal_display_commit_frame(epd_refresh_mode_t mode) {
     if (!s_mock_dirty) return;
     s_last_refresh_mode = mode;
     s_commit_counter++;
+    s_mock_dirty = false;
+}
+
+void hal_display_commit_wake_hint(void) {
+    if (!s_mock_dirty) return;
+    s_wake_hint_counter++;
     s_mock_dirty = false;
 }
 
@@ -205,6 +215,10 @@ bool hal_pmu_get_status(hal_pmu_status_t *out) {
 
 void hal_pmu_enter_deep_sleep(void) { s_mock_deep_slept = true; }
 void hal_pmu_power_off(void)        { s_mock_powered_off = true; }
+void hal_pmu_set_wake_led(bool active) {
+    s_wake_led_active = active;
+    if (active) s_wake_led_on_cnt++;
+}
 
 /* ---- 辅助工具函数 / Helpers ---- */
 
@@ -907,8 +921,14 @@ static bool write_stored_zip(const char *zip_path, const char **names,
                              const uint8_t **datas, const size_t *lens, size_t count) {
     FILE *f = fopen(zip_path, "wb");
     if (!f) return false;
-    uint32_t offsets[16] = { 0 };
-    uint32_t crcs[16]    = { 0 };
+    uint32_t *offsets = (uint32_t *)calloc(count ? count : 1, sizeof(uint32_t));
+    uint32_t *crcs    = (uint32_t *)calloc(count ? count : 1, sizeof(uint32_t));
+    if (!offsets || !crcs) {
+        free(offsets);
+        free(crcs);
+        fclose(f);
+        return false;
+    }
 
     for (size_t i = 0; i < count; ++i) {
         offsets[i] = (uint32_t)ftell(f);
@@ -949,6 +969,8 @@ static bool write_stored_zip(const char *zip_path, const char **names,
     put_le32(eocd + 12, cd_size);
     put_le32(eocd + 16, cd_start);
     fwrite(eocd, 1, sizeof(eocd), f);
+    free(offsets);
+    free(crcs);
     fclose(f);
     return true;
 }
@@ -1175,7 +1197,11 @@ static bool test_extended_ebook_formats(void) {
     fclose(fr);
 
     pp_book_doc_t *hdoc = pp_book_open(html_path, &cfg, NULL);
-    T_ASSERT(hdoc != NULL && strcmp(pp_book_title(hdoc), "兰亭集序") == 0, "open .html & extract <title>");
+    T_ASSERT(hdoc != NULL && strcmp(pp_book_title(hdoc), "lanting") == 0,
+             "open .html uses clean filename without extension as title");
+    char html_meta_t[64] = { 0 };
+    T_ASSERT(pp_book_peek_metadata(html_path, html_meta_t, sizeof(html_meta_t), NULL, 0) &&
+             strcmp(html_meta_t, "兰亭集序") == 0, "pp_book_peek_metadata still extracts HTML <title>");
     T_ASSERT(pp_book_layout_current(hdoc, 684, 1216, &cfg, &pg) && pg.glyph_count >= 10, ".html page layout");
     pp_book_close(hdoc);
 
@@ -1538,6 +1564,393 @@ static bool test_hardware_ux_regressions(void) {
     return true;
 }
 
+/* ---- 12. 唤醒反馈、读完回书架、电池内闪电、大 EPUB / 图片修复与内嵌锁屏书封 ---- */
+
+static uint8_t *make_test_bmp(int w, int h, size_t *out_len) {
+    // 构造 24-bit 无压缩 BMP，零外部依赖即可测试大尺寸图像解码与 2x 灯箱缩放。
+    int row_stride = (w * 3 + 3) & ~3;
+    size_t pix_bytes = (size_t)row_stride * (size_t)h;
+    size_t total = 54U + pix_bytes;
+    uint8_t *buf = (uint8_t *)calloc(1, total);
+    if (!buf) return NULL;
+    buf[0] = 'B'; buf[1] = 'M';
+    put_le32(buf + 2, (uint32_t)total);
+    put_le32(buf + 10, 54);
+    put_le32(buf + 14, 40);
+    put_le32(buf + 18, (uint32_t)w);
+    put_le32(buf + 22, (uint32_t)h);
+    put_le16(buf + 26, 1);
+    put_le16(buf + 28, 24);
+    put_le32(buf + 34, (uint32_t)pix_bytes);
+    for (int y = 0; y < h; ++y) {
+        uint8_t *row = buf + 54 + (size_t)y * (size_t)row_stride;
+        for (int x = 0; x < w; ++x) {
+            uint8_t v = (uint8_t)(((x + y) & 31) < 16 ? 40 : 210);
+            row[x * 3 + 0] = v;
+            row[x * 3 + 1] = v;
+            row[x * 3 + 2] = v;
+        }
+    }
+    *out_len = total;
+    return buf;
+}
+
+static bool test_wake_eof_battery_large_epub_and_cover(void) {
+    printf("[12/12] Testing wake hint, EOF return sheet, in-battery charging bolt, large EPUB, 2x lightbox & cover lockscreen...\n");
+
+    char books_dir[320];
+    snprintf(books_dir, sizeof(books_dir), "%s/Books", s_sdcard_root);
+    char clear_cmd[600];
+    snprintf(clear_cmd, sizeof(clear_cmd), "rm -rf '%s'/* '%s'/* '%s'/.picopure",
+             s_state_root, s_sdcard_root, s_sdcard_root);
+    (void)system(clear_cmd);
+    mkdir_p(books_dir);
+
+    // 1. 构造含 2200+ ZIP 条目（突破旧 2048 上限）、营销书名 <dc:title>、EPUB2 封面与 %XX 中文图路径的大 EPUB
+    size_t bmp_len = 0;
+    uint8_t *cov_bmp = make_test_bmp(600, 800, &bmp_len);
+    T_ASSERT(cov_bmp != NULL && bmp_len > 100000, "generated 600x800 test BMP cover/figure");
+
+    const char *container_xml =
+        "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+        "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+    const char *ch_xhtml =
+        "<html><body><h1>第一章</h1><p>正文测试：大体积 EPUB 应秒开且正确显示插图。</p>"
+        "<figure><img src=\"images/%E6%8F%92%E5%9B%BE.bmp\" alt=\"测试插图\"/><figcaption>图1</figcaption></figure>"
+        "</body></html>";
+
+    const size_t extra_entries = 2150;
+    const size_t total_entries = 5 + extra_entries;
+    const char **znames = (const char **)calloc(total_entries, sizeof(char *));
+    const uint8_t **zdatas = (const uint8_t **)calloc(total_entries, sizeof(uint8_t *));
+    size_t *zlens = (size_t *)calloc(total_entries, sizeof(size_t));
+    char **dyn_names = (char **)calloc(extra_entries, sizeof(char *));
+
+    // 构造含 1200+ manifest 条目与 <meta name="cover"> 的大 OPF（>100KB）
+    size_t opf_cap = 256 * 1024;
+    char *opf_xml = (char *)calloc(1, opf_cap);
+    size_t opf_pos = (size_t)snprintf(
+        opf_xml, opf_cap,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><package version=\"2.0\">"
+        "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+        "<dc:title>《三体全集》（超级畅销限时特惠版·营销副标题）</dc:title>"
+        "<meta name=\"cover\" content=\"cov_id\"/></metadata><manifest>"
+        "<item id=\"cov_id\" href=\"images/cover.bmp\" media-type=\"image/bmp\"/>"
+        "<item id=\"fig1\" href=\"images/插图.bmp\" media-type=\"image/bmp\"/>"
+        "<item id=\"ch1\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>");
+    const uint8_t dummy_css[] = "body{}";
+    for (size_t i = 0; i < extra_entries; ++i) {
+        dyn_names[i] = (char *)malloc(48);
+        snprintf(dyn_names[i], 48, "OEBPS/extra/e_%04zu.css", i);
+        if (i < 1200 && opf_pos + 128 < opf_cap) {
+            opf_pos += (size_t)snprintf(opf_xml + opf_pos, opf_cap - opf_pos,
+                                        "<item id=\"css_%zu\" href=\"extra/e_%04zu.css\" media-type=\"text/css\"/>", i, i);
+        }
+        znames[5 + i] = dyn_names[i];
+        zdatas[5 + i] = dummy_css;
+        zlens[5 + i]  = sizeof(dummy_css) - 1;
+    }
+    opf_pos += (size_t)snprintf(opf_xml + opf_pos, opf_cap - opf_pos,
+                                "</manifest><spine><itemref idref=\"ch1\"/></spine></package>");
+
+    znames[0] = "META-INF/container.xml"; zdatas[0] = (const uint8_t *)container_xml; zlens[0] = strlen(container_xml);
+    znames[1] = "OEBPS/content.opf";      zdatas[1] = (const uint8_t *)opf_xml;       zlens[1] = opf_pos;
+    znames[2] = "OEBPS/ch1.xhtml";        zdatas[2] = (const uint8_t *)ch_xhtml;      zlens[2] = strlen(ch_xhtml);
+    znames[3] = "OEBPS/images/cover.bmp"; zdatas[3] = cov_bmp;                        zlens[3] = bmp_len;
+    znames[4] = "OEBPS/images/插图.bmp";  zdatas[4] = cov_bmp;                        zlens[4] = bmp_len;
+
+    char big_epub[384];
+    snprintf(big_epub, sizeof(big_epub), "%s/三体.epub", books_dir);
+    T_ASSERT(write_stored_zip(big_epub, znames, zdatas, zlens, total_entries),
+             "built 2155-entry large EPUB with embedded cover & percent-encoded CJK image");
+    for (size_t i = 0; i < extra_entries; ++i) free(dyn_names[i]);
+    free(dyn_names); free(znames); free(zdatas); free(zlens); free(opf_xml); free(cov_bmp);
+
+    // 2. 启动应用：验证唤醒提示与 LED 开关（开机亮起、首屏完成自动释放）
+    s_mock_sd_mounted   = true;
+    s_mock_charging     = true;
+    s_mock_batt_pct     = 100;
+    s_mock_deep_slept   = false;
+    s_wake_hint_counter = 0;
+    s_wake_led_on_cnt   = 0;
+    s_wake_led_active   = false;
+
+    pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
+    T_ASSERT(pp_app_init(&opts), "pp_app_init succeeds with large EPUB");
+    T_ASSERT(s_wake_hint_counter >= 1, "cold boot fires fast DU wake hint badge before SD mount");
+    T_ASSERT(s_wake_led_on_cnt >= 1 && !s_wake_led_active,
+             "cold boot turns on PMU wake LED and releases it once first frame commits");
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "boots to Library when SD has books");
+
+    // 3. 验证充电态 100% 电池图标内含闪电且绝不向左重叠 [设置] 按钮 (btn_settings = 452..540)
+    // 检查 [设置] 按钮右外侧 8px 留白 (x=541..548, y=24..48) 保持纯白无字符侵占！
+    {
+        uint32_t overlap_ink = 0;
+        for (int y = 24; y < 48; ++y) {
+            for (int x = 541; x <= 548; ++x) {
+                uint8_t b = s_mock_fb[(size_t)y * (EPD_PORTRAIT_WIDTH / 2) + (size_t)(x >> 1)];
+                uint8_t g = (x & 1) == 0 ? (uint8_t)(b >> 4) : (uint8_t)(b & 0x0FU);
+                if (g < 14) overlap_ink++;
+            }
+        }
+        T_ASSERT(overlap_ink == 0, "100% charging battery with internal bolt does NOT overlap [设置] button");
+    }
+
+    // 4. 打开 2155-entry 大 EPUB：验证干净文件名（无营销副标题）、插图自动加载、2x 灯箱不空白、内嵌真实封面！
+    pp_config_t cfg = *pp_app_config();
+    pp_book_doc_t *bdoc = pp_book_open(big_epub, &cfg, NULL);
+    T_ASSERT(bdoc != NULL, "pp_book_open succeeds on 2155-entry large EPUB");
+    T_ASSERT(strcmp(pp_book_title(bdoc), "三体") == 0,
+             "EPUB display title uses clean filename '三体' without marketing <dc:title>");
+    T_ASSERT(pp_book_has_cover(bdoc), "detected EPUB <meta name='cover'> embedded cover image");
+    pp_decoded_image_t cov_dec;
+    T_ASSERT(pp_book_fetch_cover(bdoc, 636, 1068, &cov_dec) && cov_dec.pixels_4bpp != NULL,
+             "pp_book_fetch_cover decodes embedded cover to 4bpp");
+    pp_typeset_page_t bpg;
+    T_ASSERT(pp_book_layout_current(bdoc, 684, 1216, &cfg, &bpg) && bpg.image_count >= 1,
+             "resolved %E6%8F%92%E5%9B%BE.bmp percent-encoded image path cleanly");
+    pp_decoded_image_t lb_2x;
+    T_ASSERT(pp_book_fetch_image(bdoc, bpg.images[0].zip_entry_idx, 1304, 2152, false, &lb_2x) &&
+             lb_2x.pixels_4bpp != NULL,
+             "2x Lightbox decode auto-clamps to static arena and never fails blank");
+    pp_book_close(bdoc);
+
+    // 5. 从书架点击打开 三体.epub -> 验证末页再翻页弹出「全书已读完」浮层并一键返回书架！
+    // row 0 为 三体.epub (y=78..210)
+    send_tap(200, 120);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "tapped 三体.epub into Reader");
+    // 若首启导览蒙版打开，先关闭一次
+    send_tap(340, 600);
+    if (pp_app_current_view() == PP_VIEW_READER_MENU) send_key(HAL_KEY_2, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "active in Reader on 三体.epub");
+
+    // 连续向后翻页直至末页再触发「全书已读完」浮层
+    for (int step = 0; step < 8 && pp_app_current_view() == PP_VIEW_READER; ++step) {
+        send_key(HAL_KEY_3, false);
+    }
+    T_ASSERT(pp_app_current_view() == PP_VIEW_BOOK_FINISHED_POPOVER,
+             "turning past last page opens PP_VIEW_BOOK_FINISHED_POPOVER");
+
+    // 按 KEY1 留在末页
+    send_key(HAL_KEY_1, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "KEY1 dismisses finished sheet back to last page");
+
+    // 轻触正文插图区域 (340, 600) 验证灯箱 1x 与 2x 均真实绘制图像像素（绝不空白！）
+    send_tap(340, 600);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_IMAGE_LIGHTBOX, "tapping inline figure opens PP_VIEW_IMAGE_LIGHTBOX");
+    T_ASSERT(count_dark_pixels(s_mock_fb, sizeof(s_mock_fb), NULL) > 50000,
+             "Lightbox 1x renders real image pixels (not blank)");
+    send_key(HAL_KEY_3, false); // 切换 2x 放大
+    T_ASSERT(pp_app_current_view() == PP_VIEW_IMAGE_LIGHTBOX &&
+             count_dark_pixels(s_mock_fb, sizeof(s_mock_fb), NULL) > 50000,
+             "Lightbox 2x zoom renders real image pixels (not blank)");
+    send_key(HAL_KEY_2, false); // 返回正文页
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "KEY2 exits Lightbox back to Reader");
+
+    // 再次右区边缘触控向后翻页呼出「全书已读完」浮层，然后按 KEY2 返回书架
+    send_tap(668, 120);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_BOOK_FINISHED_POPOVER,
+             "right-zone tap past last page reopens PP_VIEW_BOOK_FINISHED_POPOVER");
+    send_key(HAL_KEY_2, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY,
+             "KEY2 on finished sheet returns cleanly to PP_VIEW_LIBRARY");
+
+    // 6. 切至书封锁屏模式并按电源键休眠 -> 渲染内嵌真实封面；再次短按电源键唤醒 -> 验证热唤醒提示与 LED 释放
+    send_tap(526, 36); // 顶栏 [设置]
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "opened Settings to set PP_SLEEP_BOOK_COVER");
+    // 切换休眠画面样式 1 次：默认 0 (定格阅读页) -> 1 (书封锁屏)
+    // 设置页 Row 4 (休眠画面) y 约 750..880
+    for (int k = 0; k < 5 && pp_app_config()->sleep_screen_style != PP_SLEEP_BOOK_COVER; ++k) {
+        send_key(HAL_KEY_3, false);
+    }
+    send_key(HAL_KEY_2, false); // 焦点在 Row 4 切换
+    // 若焦点不在 Row 4，通过循环定位 Row 4
+    while (pp_app_config()->sleep_screen_style != PP_SLEEP_BOOK_COVER) {
+        send_tap(340, 820);
+        if (pp_app_config()->sleep_screen_style == PP_SLEEP_BOOK_COVER) break;
+        static int guard_cnt = 0;
+        if (++guard_cnt > 12) break;
+    }
+    T_ASSERT(pp_app_config()->sleep_screen_style == PP_SLEEP_BOOK_COVER,
+             "switched sleep_screen_style to PP_SLEEP_BOOK_COVER");
+
+    uint32_t wake_before = s_wake_hint_counter;
+    send_key(HAL_KEY_POWER, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SLEEP, "entered PP_VIEW_SLEEP with embedded EPUB cover");
+    T_ASSERT(count_dark_pixels(s_mock_fb, sizeof(s_mock_fb), NULL) > 50000,
+             "embedded EPUB cover rendered substantial grayscale image pixels on lockscreen");
+
+    send_key(HAL_KEY_POWER, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "short Power key wakes cleanly from sleep");
+    T_ASSERT(s_wake_hint_counter > wake_before && !s_wake_led_active,
+             "warm wake emits fast DU wake hint badge and releases wake LED after full redraw");
+
+    s_mock_charging = false;
+    pp_app_shutdown();
+    return true;
+}
+
+/* ---- 测试 13：NIST AES-256-GCM / SHA-256、多 Wi-Fi 匹配排序与硬件绑定密文保险库 ---- */
+
+static bool test_multi_wifi_vault_and_crypto(void) {
+    printf("[13/13] Multi-Wi-Fi store, 2.4GHz ranking & hardware-bound AES-256-GCM vault...\n");
+
+    // 1. NIST FIPS 180-4 SHA-256("abc") 标准向量校验
+    const uint8_t sha_in[3] = { 'a', 'b', 'c' };
+    const uint8_t sha_expect[32] = {
+        0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+        0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+    };
+    uint8_t sha_got[32] = { 0 };
+    pp_sha256(sha_in, sizeof(sha_in), sha_got);
+    T_ASSERT(memcmp(sha_got, sha_expect, 32U) == 0, "SHA-256 matches official NIST FIPS 180-4 vector");
+
+    // 2. NIST SP 800-38D AES-256-GCM Test Case 15 标准向量校验
+    const uint8_t gcm_key[32] = {
+        0xfe,0xff,0xe9,0x92,0x86,0x65,0x73,0x1c,0x6d,0x6a,0x8f,0x94,0x67,0x30,0x83,0x08,
+        0xfe,0xff,0xe9,0x92,0x86,0x65,0x73,0x1c,0x6d,0x6a,0x8f,0x94,0x67,0x30,0x83,0x08
+    };
+    const uint8_t gcm_iv[12] = {
+        0xca,0xfe,0xba,0xbe,0xfa,0xce,0xdb,0xad,0xde,0xca,0xf8,0x88
+    };
+    const uint8_t gcm_pt[64] = {
+        0xd9,0x31,0x32,0x25,0xf8,0x84,0x06,0xe5,0xa5,0x59,0x09,0xc5,0xaf,0xf5,0x26,0x9a,
+        0x86,0xa7,0xa9,0x53,0x15,0x34,0xf7,0xda,0x2e,0x4c,0x30,0x3d,0x8a,0x31,0x8a,0x72,
+        0x1c,0x3c,0x0c,0x95,0x95,0x68,0x09,0x53,0x2f,0xcf,0x0e,0x24,0x49,0xa6,0xb5,0x25,
+        0xb1,0x6a,0xed,0xf5,0xaa,0x0d,0xe6,0x57,0xba,0x63,0x7b,0x39,0x1a,0xaf,0xd2,0x55
+    };
+    const uint8_t gcm_ct_expect[64] = {
+        0x52,0x2d,0xc1,0xf0,0x99,0x56,0x7d,0x07,0xf4,0x7f,0x37,0xa3,0x2a,0x84,0x42,0x7d,
+        0x64,0x3a,0x8c,0xdc,0xbf,0xe5,0xc0,0xc9,0x75,0x98,0xa2,0xbd,0x25,0x55,0xd1,0xaa,
+        0x8c,0xb0,0x8e,0x48,0x59,0x0d,0xbb,0x3d,0xa7,0xb0,0x8b,0x10,0x56,0x82,0x88,0x38,
+        0xc5,0xf6,0x1e,0x63,0x93,0xba,0x7a,0x0a,0xbc,0xc9,0xf6,0x62,0x89,0x80,0x15,0xad
+    };
+    const uint8_t gcm_tag_expect[16] = {
+        0xb0,0x94,0xda,0xc5,0xd9,0x34,0x71,0xbd,0xec,0x1a,0x50,0x22,0x70,0xe3,0xcc,0x6c
+    };
+    uint8_t gcm_ct[64] = { 0 }, gcm_dec[64] = { 0 }, gcm_tag[16] = { 0 };
+    T_ASSERT(pp_aes256_gcm_crypt(true, gcm_key, gcm_iv, NULL, 0, gcm_pt, sizeof(gcm_pt), gcm_ct, gcm_tag),
+             "AES-256-GCM encrypt succeeds");
+    T_ASSERT(memcmp(gcm_ct, gcm_ct_expect, sizeof(gcm_ct)) == 0,
+             "AES-256-GCM ciphertext matches NIST SP 800-38D Test Case 15");
+    T_ASSERT(memcmp(gcm_tag, gcm_tag_expect, sizeof(gcm_tag)) == 0,
+             "AES-256-GCM tag matches NIST SP 800-38D Test Case 15");
+    T_ASSERT(pp_aes256_gcm_crypt(false, gcm_key, gcm_iv, NULL, 0, gcm_ct, sizeof(gcm_ct), gcm_dec, gcm_tag) &&
+             memcmp(gcm_dec, gcm_pt, sizeof(gcm_pt)) == 0,
+             "AES-256-GCM decrypt round-trip matches plaintext");
+    gcm_ct[17] ^= 0x01U;
+    T_ASSERT(!pp_aes256_gcm_crypt(false, gcm_key, gcm_iv, NULL, 0, gcm_ct, sizeof(gcm_ct), gcm_dec, gcm_tag),
+             "AES-256-GCM rejects 1-bit tampered ciphertext");
+
+    // 3. 多 Wi-Fi 增改删与满 10 条 LRU 淘汰验证
+    pp_wifi_store_t st;
+    pp_wifi_store_init(&st);
+    T_ASSERT(!pp_wifi_store_upsert(&st, "", "12345678"), "reject empty SSID");
+    T_ASSERT(pp_wifi_store_upsert(&st, "书房-2.4G", "MyP@ss\"\\123"), "insert UTF-8 SSID with symbol password");
+    T_ASSERT(pp_wifi_store_upsert(&st, "CafeOpen", ""), "insert open network with empty password");
+    for (int i = 2; i < (int)PP_WIFI_MAX_SAVED; ++i) {
+        char s[24];
+        snprintf(s, sizeof(s), "Net_%02d", i);
+        T_ASSERT(pp_wifi_store_upsert(&st, s, "secret1234"), "fill multi-Wi-Fi slots");
+    }
+    T_ASSERT(st.count == PP_WIFI_MAX_SAVED, "store reaches 10 saved networks");
+
+    // 标记第一条已连接并更新密码，再插入第 11 条 -> 应淘汰最久未用的 CafeOpen 而保留 书房-2.4G
+    pp_wifi_store_mark_connected(&st, "书房-2.4G");
+    T_ASSERT(pp_wifi_store_upsert(&st, "书房-2.4G", "Updated#999"), "upsert updates existing password");
+    T_ASSERT(st.count == PP_WIFI_MAX_SAVED, "upsert existing does not duplicate");
+    T_ASSERT(pp_wifi_store_upsert(&st, "Office_24G", "office_pwd"), "11th network triggers LRU eviction");
+    T_ASSERT(st.count == PP_WIFI_MAX_SAVED, "count remains capped at 10 after LRU eviction");
+    T_ASSERT(pp_wifi_store_find(&st, "CafeOpen") < 0, "LRU network CafeOpen was evicted");
+    T_ASSERT(pp_wifi_store_find(&st, "书房-2.4G") >= 0 &&
+             strcmp(st.items[pp_wifi_store_find(&st, "书房-2.4G")].password, "Updated#999") == 0,
+             "recently used network survived with updated password");
+    T_ASSERT(pp_wifi_store_delete(&st, "Net_05") && pp_wifi_store_find(&st, "Net_05") < 0,
+             "delete removes specified SSID");
+
+    // 4. 2.4GHz 扫描去重 + 信号优先择优排序（同信号按最近成功优先）
+    pp_wifi_scan_ap_t raw_scans[6] = {
+        { .ssid = "",           .bssid = {0},                .channel = 1,  .rssi = -30, .has_auth = true  },
+        { .ssid = "UnknownAP",  .bssid = {1,1,1,1,1,1},      .channel = 11, .rssi = -40, .has_auth = true  },
+        { .ssid = "Office_24G", .bssid = {2,2,2,2,2,1},      .channel = 6,  .rssi = -76, .has_auth = true  },
+        { .ssid = "Office_24G", .bssid = {2,2,2,2,2,2},      .channel = 1,  .rssi = -48, .has_auth = true  },
+        { .ssid = "书房-2.4G",  .bssid = {3,3,3,3,3,3},      .channel = 11, .rssi = -48, .has_auth = true  },
+        { .ssid = "Net_02",     .bssid = {4,4,4,4,4,4},      .channel = 3,  .rssi = -65, .has_auth = true  },
+    };
+    pp_wifi_scan_ap_t dedup[8];
+    int dn = pp_wifi_dedup_scan_list(raw_scans, 6, dedup, 8);
+    T_ASSERT(dn == 4, "dedup skips hidden empty SSID and merges Mesh duplicate Office_24G");
+    T_ASSERT(strcmp(dedup[0].ssid, "UnknownAP") == 0 && dedup[0].rssi == -40,
+             "dedup sorts strongest RSSI first");
+
+    // Office_24G 比 书房-2.4G 更晚保存（seq 更高），在相同 -48 dBm 时优先，且携带强信号 BSSID {2,2,2,2,2,2} CH1
+    pp_wifi_candidate_t cands[PP_WIFI_MAX_SAVED];
+    int cn = pp_wifi_match_and_rank(&st, dedup, dn, cands, (int)PP_WIFI_MAX_SAVED);
+    T_ASSERT(cn == 3, "match_and_rank returns exactly the 3 visible saved Wi-Fi networks");
+    T_ASSERT(strcmp(st.items[cands[0].cred_index].ssid, "Office_24G") == 0 &&
+             cands[0].channel == 1 && cands[0].bssid[5] == 2,
+             "strongest Mesh BSSID + tie-break recency ranked #1");
+    T_ASSERT(strcmp(st.items[cands[1].cred_index].ssid, "书房-2.4G") == 0 && cands[1].rssi == -48,
+             "second matched network ranked #2");
+    T_ASSERT(strcmp(st.items[cands[2].cred_index].ssid, "Net_02") == 0 && cands[2].rssi == -65,
+             "weaker matched network ranked #3");
+
+    pp_wifi_scan_ap_t stranger[1] = {
+        { .ssid = "TrainWiFi", .bssid = {9,9,9,9,9,9}, .channel = 6, .rssi = -50, .has_auth = false }
+    };
+    T_ASSERT(pp_wifi_match_and_rank(&st, stranger, 1, cands, (int)PP_WIFI_MAX_SAVED) == 0,
+             "zero matching networks yields 0 candidates for instant SoftAP fallback");
+
+    // 5. 硬件 UID 绑定 /sdcard/.picopure/wifi.enc 加解密与防明文/防换机验证
+    char pico_dir[256], vault_path[280];
+    snprintf(pico_dir, sizeof(pico_dir), "%s/.picopure", s_sdcard_root);
+    mkdir_p(pico_dir);
+    snprintf(vault_path, sizeof(vault_path), "%s/wifi.enc", pico_dir);
+
+    const uint8_t uid_dev_a[6] = { 0xAC, 0x15, 0x18, 0x3A, 0x7F, 0x01 };
+    const uint8_t uid_dev_b[6] = { 0xAC, 0x15, 0x18, 0x3A, 0x7F, 0x02 };
+    const uint8_t nonce[12]    = { 1,2,3,4,5,6,7,8,9,10,11,12 };
+    T_ASSERT(pp_wifi_vault_save_file(vault_path, &st, uid_dev_a, nonce),
+             "atomic save of hardware-bound wifi.enc succeeds");
+
+    // 验证密文文件绝不包含明文 SSID 或密码
+    FILE *vf = fopen(vault_path, "rb");
+    T_ASSERT(vf != NULL, "wifi.enc created on SD");
+    uint8_t raw_file[PP_WIFI_VAULT_MAX_BLOB] = { 0 };
+    size_t vlen = fread(raw_file, 1, sizeof(raw_file), vf);
+    fclose(vf);
+    T_ASSERT(vlen > PP_WIFI_VAULT_HDR_LEN + PP_WIFI_VAULT_TAG_LEN &&
+             memcmp(raw_file, "PPW1", 4) == 0,
+             "wifi.enc starts with PPW1 header");
+    bool found_plain = false;
+    for (size_t i = 0; i + 10 < vlen; ++i) {
+        if (memcmp(raw_file + i, "Office_24G", 10) == 0 ||
+            memcmp(raw_file + i, "Updated#99", 10) == 0) {
+            found_plain = true;
+        }
+    }
+    T_ASSERT(!found_plain, "wifi.enc contains ZERO plaintext SSID or password bytes");
+
+    pp_wifi_store_t loaded;
+    T_ASSERT(pp_wifi_vault_load_file(vault_path, uid_dev_a, &loaded),
+             "same device hardware UID decrypts and authenticates wifi.enc");
+    T_ASSERT(loaded.count == st.count &&
+             pp_wifi_store_find(&loaded, "Office_24G") >= 0 &&
+             strcmp(loaded.items[pp_wifi_store_find(&loaded, "书房-2.4G")].password, "Updated#999") == 0,
+             "decrypted multi-Wi-Fi store matches saved credentials exactly");
+
+    pp_wifi_store_t wrong_dev;
+    T_ASSERT(!pp_wifi_vault_load_file(vault_path, uid_dev_b, &wrong_dev) && wrong_dev.count == 0,
+             "different Read Pico hardware UID fails GCM auth and yields empty store");
+
+    // 篡改密文后必须验签失败
+    raw_file[PP_WIFI_VAULT_HDR_LEN + 3] ^= 0x80U;
+    T_ASSERT(!pp_wifi_vault_open(raw_file, vlen, uid_dev_a, &wrong_dev) && wrong_dev.count == 0,
+             "tampered wifi.enc fails GCM authentication");
+
+    return true;
+}
+
 int main(void) {
     char tmp_tpl[] = "/tmp/picopure_test_XXXXXX";
     char *base = mkdtemp(tmp_tpl);
@@ -1563,6 +1976,8 @@ int main(void) {
     ok = ok && test_ord1_cross_firmware_and_heatmap();
     ok = ok && test_smart_excerpt_and_stats_views();
     ok = ok && test_hardware_ux_regressions();
+    ok = ok && test_wake_eof_battery_large_epub_and_cover();
+    ok = ok && test_multi_wifi_vault_and_crypto();
 
     char cleanup[320];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", base);

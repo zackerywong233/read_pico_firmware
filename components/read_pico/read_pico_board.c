@@ -271,10 +271,10 @@ static esp_err_t fca9555_selftest(void) {
     uint8_t regs[IOE_REG_COUNT] = { 0 };
 
     ESP_LOGI(TAG, "FCA9555 self-test start, addr=0x%02X (A2=1 A1=0 A0=0)", FCA9555_ADDR_DEFAULT);
-    i2c_scan_bus();
 
     esp_err_t err = i2c_probe(FCA9555_ADDR_DEFAULT);
     if (err != ESP_OK) {
+        i2c_scan_bus();
         ESP_LOGE(TAG, "FCA9555 NACK at 0x%02X: %s", FCA9555_ADDR_DEFAULT, esp_err_to_name(err));
         for (uint8_t addr = 0x20; addr <= 0x27; ++addr) {
             if (addr == FCA9555_ADDR_DEFAULT) continue;

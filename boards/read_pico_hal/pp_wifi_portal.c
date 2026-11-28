@@ -3,16 +3,22 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * 中文：按需启停的手机扫码无线传书/传字体/文件管理服务（平时 0mA 彻底断电，5 分钟闲置自动关闭）。
+ *       支持最多 10 组 2.4GHz Wi-Fi 自动扫描择优直连、手机端扫描/管理列表，以及机身 NVS +
+ *       TF 卡硬件绑定 AES-256-GCM 加密备份（/sdcard/.picopure/wifi.enc）。
  *
  * English: On-demand QR-code wireless book/font/dict transfer and file management
- * portal (0mA when inactive; 3s STA reconnect or SoftAP fallback; 300s idle auto-off).
+ * portal (0mA when inactive; multi-Wi-Fi 2.4GHz scan-then-connect with APSTA fallback;
+ * NVS + hardware-bound AES-256-GCM SD backup; 300s idle auto-off).
  *
- * 冻结：仅在进入 VIEW_WIFI_TRANSFER 时初始化 esp_wifi，退出或满 300s 无请求立即 deinit 释放射频。
+ * 冻结：仅在进入 VIEW_WIFI_TRANSFER 时初始化 esp_wifi，退出或满 300s 无请求立即 deinit 释放射频；
+ *       绝不将 Wi-Fi 凭证写入 /ReadingData/ (ORD-1)，且网页端绝不回显明文密码。
  * Frozen: Initialize esp_wifi strictly inside VIEW_WIFI_TRANSFER and deinitialize
- * immediately upon exit or 300s inactivity timeout.
+ * immediately upon exit or 300s inactivity timeout; never write credentials into ORD-1
+ * or expose plaintext passwords over HTTP.
  */
 
 #include "pp_board_read_pico.h"
+#include "pp_wifi_vault.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -28,6 +34,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -37,19 +44,35 @@
 
 static const char *TAG = "pp_portal";
 
-#define PORTAL_IDLE_TIMEOUT_SEC 300U
-#define WIFI_STA_CONNECTED_BIT  BIT0
-#define WIFI_STA_FAIL_BIT       BIT1
+#define PORTAL_IDLE_TIMEOUT_SEC   300U
+#define WIFI_CONNECT_BUDGET_MS    7000U
+#define WIFI_SCAN_TIMEOUT_MS      4000U
+#define WIFI_MAX_CACHED_SCANS     20
+#define WIFI_VAULT_SD_DIR         "/sdcard/.picopure"
+#define WIFI_VAULT_SD_PATH        "/sdcard/.picopure/wifi.enc"
 
-static bool                s_netif_inited = false;
-static esp_netif_t        *s_sta_netif    = NULL;
-static esp_netif_t        *s_ap_netif     = NULL;
-static EventGroupHandle_t  s_wifi_evg     = NULL;
-static httpd_handle_t      s_httpd        = NULL;
-static bool                s_portal_up    = false;
-static uint64_t            s_last_req_ms  = 0;
-static char                s_sta_ip[32]   = { 0 };
-static char                s_status_msg[128] = { 0 };
+#define WIFI_STA_STARTED_BIT      BIT0
+#define WIFI_STA_CONNECTED_BIT    BIT1
+#define WIFI_STA_DISCONN_BIT      BIT2
+#define WIFI_SCAN_DONE_BIT        BIT3
+
+static bool                s_netif_inited     = false;
+static esp_netif_t        *s_sta_netif        = NULL;
+static esp_netif_t        *s_ap_netif         = NULL;
+static EventGroupHandle_t  s_wifi_evg         = NULL;
+static httpd_handle_t      s_httpd            = NULL;
+static bool                s_portal_up        = false;
+static bool                s_portal_is_sta    = false;
+static bool                s_scan_busy        = false;
+static uint64_t            s_last_req_ms      = 0;
+static volatile uint8_t    s_last_disconn_rsn = 0;
+static char                s_sta_ip[32]       = { 0 };
+static char                s_active_ssid[36]  = { 0 };
+static char                s_status_msg[128]  = { 0 };
+
+static pp_wifi_store_t     s_wifi_store;
+static pp_wifi_scan_ap_t   s_cached_scans[WIFI_MAX_CACHED_SCANS];
+static int                 s_cached_scan_cnt  = 0;
 
 static void touch_activity(const char *msg) {
     s_last_req_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
@@ -58,7 +81,7 @@ static void touch_activity(const char *msg) {
     }
 }
 
-/* ---- URL 解码与安全路径沙箱护栏 / URL Decode & Safe /sdcard Sandbox ---- */
+/* ---- URL 解码、JSON 转义与安全路径沙箱 / URL, JSON & Sandbox Helpers ---- */
 
 static void url_decode(const char *src, char *dst, size_t cap) {
     size_t o = 0;
@@ -76,6 +99,23 @@ static void url_decode(const char *src, char *dst, size_t cap) {
     dst[o] = '\0';
 }
 
+static void json_escape(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    size_t o = 0;
+    for (size_t i = 0; src && src[i] && o + 2 < cap; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') {
+            dst[o++] = '\\';
+            dst[o++] = (char)c;
+        } else if (c < 0x20U) {
+            dst[o++] = ' ';
+        } else {
+            dst[o++] = (char)c;
+        }
+    }
+    dst[o] = '\0';
+}
+
 static bool sanitize_sd_subpath(const char *rel, char *out_full, size_t cap) {
     if (!rel || !rel[0] || strstr(rel, "..") != NULL) return false;
     while (*rel == '/') rel++;
@@ -88,22 +128,199 @@ static bool sanitize_sd_subpath(const char *rel, char *out_full, size_t cap) {
 }
 
 static void extract_json_field(const char *json, const char *key, char *out, size_t cap) {
+    if (!out || cap == 0) return;
     out[0] = '\0';
+    if (!json || !key) return;
     char pat[48];
     snprintf(pat, sizeof(pat), "\"%s\"", key);
     const char *p = strstr(json, pat);
     if (!p) return;
     p = strchr(p + strlen(pat), ':');
     if (!p) return;
-    p = strchr(p + 1, '"');
-    if (!p) return;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return;
     p++;
     size_t i = 0;
     while (*p && *p != '"' && i + 1 < cap) {
-        if (*p == '\\' && p[1]) p++;
-        out[i++] = *p++;
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n')      out[i++] = '\n';
+            else if (*p == 'r') out[i++] = '\r';
+            else if (*p == 't') out[i++] = '\t';
+            else                out[i++] = *p;
+            p++;
+        } else {
+            out[i++] = *p++;
+        }
     }
     out[i] = '\0';
+}
+
+/* ---- 方案 B：NVS 主存 + TF 卡硬件绑定加密双写 / Dual NVS + Encrypted SD Vault ---- */
+
+static void get_device_hw_uid(uint8_t out_uid[6]) {
+    memset(out_uid, 0, 6U);
+    if (esp_efuse_mac_get_default(out_uid) != ESP_OK) {
+        (void)esp_read_mac(out_uid, ESP_MAC_WIFI_STA);
+    }
+}
+
+static bool save_store_to_nvs(const pp_wifi_store_t *store) {
+    uint8_t raw[1200];
+    size_t len = pp_wifi_store_serialize(store, raw, sizeof(raw));
+    if (len == 0U) return false;
+
+    nvs_handle_t h;
+    if (nvs_open("pp_wifi", NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t e1 = nvs_set_blob(h, "list_v1", raw, len);
+    // 清理旧版单 Wi-Fi 键值，避免删除全部网络后回退复活。
+    // Erase legacy single-network keys so deleting all profiles cannot resurrect stale entries.
+    (void)nvs_erase_key(h, "ssid");
+    (void)nvs_erase_key(h, "pwd");
+    esp_err_t e2 = (e1 == ESP_OK) ? nvs_commit(h) : e1;
+    nvs_close(h);
+    return e2 == ESP_OK;
+}
+
+static bool save_store_to_sd_vault(const pp_wifi_store_t *store) {
+    if (!hal_storage_is_mounted()) return false;
+    (void)mkdir(WIFI_VAULT_SD_DIR, 0777);
+    uint8_t uid[6];
+    uint8_t nonce[PP_WIFI_VAULT_NONCE_LEN];
+    get_device_hw_uid(uid);
+    esp_fill_random(nonce, sizeof(nonce));
+    return pp_wifi_vault_save_file(WIFI_VAULT_SD_PATH, store, uid, nonce);
+}
+
+static bool save_wifi_credentials(const pp_wifi_store_t *store, bool *out_sd_ok) {
+    bool nvs_ok = save_store_to_nvs(store);
+    bool sd_ok  = save_store_to_sd_vault(store);
+    if (out_sd_ok) *out_sd_ok = sd_ok;
+    return nvs_ok || sd_ok;
+}
+
+static void load_wifi_credentials(pp_wifi_store_t *store) {
+    pp_wifi_store_init(store);
+    bool loaded_nvs = false;
+    bool migrated   = false;
+
+    nvs_handle_t h;
+    if (nvs_open("pp_wifi", NVS_READONLY, &h) == ESP_OK) {
+        size_t blen = 0;
+        if (nvs_get_blob(h, "list_v1", NULL, &blen) == ESP_OK && blen >= 5U && blen <= 1200U) {
+            uint8_t raw[1200];
+            if (nvs_get_blob(h, "list_v1", raw, &blen) == ESP_OK &&
+                pp_wifi_store_deserialize(raw, blen, store)) {
+                loaded_nvs = true;
+            }
+        }
+        // 兼容旧版单条 ssid / pwd 键并自动迁移。
+        // Migrate legacy single ssid/pwd keys seamlessly.
+        if (!loaded_nvs) {
+            char old_ssid[33] = { 0 }, old_pwd[65] = { 0 };
+            size_t l1 = sizeof(old_ssid), l2 = sizeof(old_pwd);
+            if (nvs_get_str(h, "ssid", old_ssid, &l1) == ESP_OK && old_ssid[0]) {
+                (void)nvs_get_str(h, "pwd", old_pwd, &l2);
+                if (pp_wifi_store_upsert(store, old_ssid, old_pwd)) {
+                    loaded_nvs = true;
+                    migrated   = true;
+                }
+            }
+        }
+        nvs_close(h);
+    }
+
+    // 若 NVS 无凭证（例如刚执行整片擦除重刷固件），自动尝试用本机硬件 UID 从 TF 卡密文恢复！
+    // When NVS is empty (e.g. after clean flash), recover from hardware-bound SD vault automatically!
+    if ((!loaded_nvs || store->count == 0U) && hal_storage_is_mounted()) {
+        uint8_t uid[6];
+        get_device_hw_uid(uid);
+        pp_wifi_store_t sd_store;
+        if (pp_wifi_vault_load_file(WIFI_VAULT_SD_PATH, uid, &sd_store) && sd_store.count > 0U) {
+            *store = sd_store;
+            (void)save_store_to_nvs(store);
+            ESP_LOGI(TAG, "Recovered %u Wi-Fi profile(s) from encrypted SD vault", (unsigned)store->count);
+            return;
+        }
+    }
+
+    if (migrated) {
+        (void)save_wifi_credentials(store, NULL);
+    } else if (store->count > 0U && hal_storage_is_mounted()) {
+        struct stat st;
+        if (stat(WIFI_VAULT_SD_PATH, &st) != 0) {
+            (void)save_store_to_sd_vault(store);
+        }
+    }
+}
+
+/* ---- 2.4GHz 主动扫描与结果缓存 / Active 2.4GHz Scan & Cache ---- */
+
+static bool run_24g_scan_and_cache(void) {
+    if (!s_wifi_evg || s_scan_busy) return false;
+    s_scan_busy = true;
+
+    xEventGroupClearBits(s_wifi_evg, WIFI_SCAN_DONE_BIT);
+    wifi_scan_config_t scfg = { 0 };
+    scfg.show_hidden          = false;
+    scfg.scan_type            = WIFI_SCAN_TYPE_ACTIVE;
+    scfg.scan_time.active.min = 70;
+    scfg.scan_time.active.max = 150;
+
+    esp_err_t err = esp_wifi_scan_start(&scfg, false);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Wi-Fi scan start failed: %s", esp_err_to_name(err));
+        s_scan_busy = false;
+        return false;
+    }
+
+    EventBits_t bits = xEventGroupWaitBits(s_wifi_evg, WIFI_SCAN_DONE_BIT,
+                                           pdTRUE, pdFALSE, pdMS_TO_TICKS(WIFI_SCAN_TIMEOUT_MS));
+    if (!(bits & WIFI_SCAN_DONE_BIT)) {
+        (void)esp_wifi_scan_stop();
+        s_scan_busy = false;
+        return false;
+    }
+
+    uint16_t ap_total = 0;
+    if (esp_wifi_scan_get_ap_num(&ap_total) != ESP_OK || ap_total == 0U) {
+        s_cached_scan_cnt = 0;
+        s_scan_busy = false;
+        return true;
+    }
+
+    uint16_t fetch_n = ap_total > 32U ? 32U : ap_total;
+    wifi_ap_record_t *recs = (wifi_ap_record_t *)hal_psram_alloc(sizeof(wifi_ap_record_t) * fetch_n);
+    pp_wifi_scan_ap_t *raw = (pp_wifi_scan_ap_t *)hal_psram_alloc(sizeof(pp_wifi_scan_ap_t) * fetch_n);
+    if (!recs || !raw) {
+        hal_psram_free(recs);
+        hal_psram_free(raw);
+        s_scan_busy = false;
+        return false;
+    }
+
+    if (esp_wifi_scan_get_ap_records(&fetch_n, recs) == ESP_OK) {
+        for (uint16_t i = 0; i < fetch_n; ++i) {
+            memset(&raw[i], 0, sizeof(raw[i]));
+            size_t slen = 0;
+            while (slen < PP_WIFI_SSID_MAX_LEN && recs[i].ssid[slen] != '\0') slen++;
+            memcpy(raw[i].ssid, recs[i].ssid, slen);
+            raw[i].ssid[slen] = '\0';
+            memcpy(raw[i].bssid, recs[i].bssid, 6U);
+            raw[i].channel  = recs[i].primary;
+            raw[i].rssi     = recs[i].rssi;
+            raw[i].has_auth = (recs[i].authmode != WIFI_AUTH_OPEN);
+        }
+        s_cached_scan_cnt = pp_wifi_dedup_scan_list(raw, (int)fetch_n,
+                                                    s_cached_scans, WIFI_MAX_CACHED_SCANS);
+    }
+
+    hal_psram_free(recs);
+    hal_psram_free(raw);
+    s_scan_busy = false;
+    ESP_LOGI(TAG, "2.4GHz scan complete: %d unique AP(s)", s_cached_scan_cnt);
+    return true;
 }
 
 /* ---- HTTP REST 路由处理器 / HTTP REST Handlers ---- */
@@ -161,14 +378,8 @@ static esp_err_t handle_api_list(httpd_req_t *req) {
             struct stat st;
             if (stat(item_p, &st) != 0) continue;
 
-            // Escape quotes in filename
             char safe_name[192];
-            size_t si = 0;
-            for (size_t k = 0; ent->d_name[k] && si + 2 < sizeof(safe_name); ++k) {
-                if (ent->d_name[k] == '"' || ent->d_name[k] == '\\') safe_name[si++] = '\\';
-                safe_name[si++] = ent->d_name[k];
-            }
-            safe_name[si] = '\0';
+            json_escape(ent->d_name, safe_name, sizeof(safe_name));
 
             char row[280];
             snprintf(row, sizeof(row), "%s{\"name\":\"%s\",\"is_dir\":%s,\"size\":%lu}",
@@ -352,13 +563,95 @@ static esp_err_t handle_api_clippings(httpd_req_t *req) {
     return ESP_OK;
 }
 
-static esp_err_t handle_api_wifi_config(httpd_req_t *req) {
-    char body[256] = { 0 };
-    int n = httpd_req_recv(req, body, sizeof(body) - 1);
-    if (n <= 0) return ESP_FAIL;
-    body[n] = '\0';
+static esp_err_t handle_api_wifi_list(httpd_req_t *req) {
+    touch_activity(NULL);
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
 
-    char ssid[33] = { 0 }, pwd[65] = { 0 };
+    // 按 last_ok_seq 降序展示已保存 SSID（绝不返回密码）。
+    // List saved SSIDs ordered by most recent use/save (passwords are NEVER returned).
+    int order[PP_WIFI_MAX_SAVED];
+    int n = s_wifi_store.count > PP_WIFI_MAX_SAVED ? (int)PP_WIFI_MAX_SAVED : (int)s_wifi_store.count;
+    for (int i = 0; i < n; ++i) order[i] = i;
+    for (int i = 0; i < n; ++i) {
+        for (int j = i + 1; j < n; ++j) {
+            if (s_wifi_store.items[order[j]].last_ok_seq > s_wifi_store.items[order[i]].last_ok_seq) {
+                int tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+            }
+        }
+    }
+
+    char esc_active[96];
+    json_escape(s_active_ssid, esc_active, sizeof(esc_active));
+    char hdr[192];
+    snprintf(hdr, sizeof(hdr), "{\"mode\":\"%s\",\"active_ssid\":\"%s\",\"max\":%u,\"saved\":[",
+             s_portal_is_sta ? "sta" : "ap", esc_active, (unsigned)PP_WIFI_MAX_SAVED);
+    httpd_resp_sendstr_chunk(req, hdr);
+
+    for (int i = 0; i < n; ++i) {
+        char esc_ssid[96], row[128];
+        json_escape(s_wifi_store.items[order[i]].ssid, esc_ssid, sizeof(esc_ssid));
+        snprintf(row, sizeof(row), "%s\"%s\"", i == 0 ? "" : ",", esc_ssid);
+        httpd_resp_sendstr_chunk(req, row);
+    }
+    httpd_resp_sendstr_chunk(req, "]}");
+    httpd_resp_sendstr_chunk(req, NULL);
+    return ESP_OK;
+}
+
+static esp_err_t handle_api_wifi_scan(httpd_req_t *req) {
+    touch_activity(NULL);
+    char qbuf[64] = { 0 }, ref[16] = { 0 };
+    bool do_refresh = false;
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK &&
+        httpd_query_key_value(qbuf, "refresh", ref, sizeof(ref)) == ESP_OK) {
+        do_refresh = (ref[0] == '1');
+    }
+    if (do_refresh) {
+        (void)run_24g_scan_and_cache();
+    }
+
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_sendstr_chunk(req, "{\"aps\":[");
+    for (int i = 0; i < s_cached_scan_cnt; ++i) {
+        char esc_ssid[96], row[192];
+        json_escape(s_cached_scans[i].ssid, esc_ssid, sizeof(esc_ssid));
+        snprintf(row, sizeof(row), "%s{\"ssid\":\"%s\",\"rssi\":%d,\"ch\":%u,\"auth\":%s}",
+                 i == 0 ? "" : ",", esc_ssid, (int)s_cached_scans[i].rssi,
+                 (unsigned)s_cached_scans[i].channel,
+                 s_cached_scans[i].has_auth ? "true" : "false");
+        httpd_resp_sendstr_chunk(req, row);
+    }
+    httpd_resp_sendstr_chunk(req, "]}");
+    httpd_resp_sendstr_chunk(req, NULL);
+    return ESP_OK;
+}
+
+static int recv_small_body(httpd_req_t *req, char *buf, size_t cap) {
+    if (!req || !buf || cap < 2U) return -1;
+    size_t want = req->content_len;
+    if (want == 0U || want >= cap) return -1;
+    size_t got = 0;
+    while (got < want) {
+        int r = httpd_req_recv(req, buf + got, want - got);
+        if (r <= 0) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            return -1;
+        }
+        got += (size_t)r;
+    }
+    buf[got] = '\0';
+    return (int)got;
+}
+
+static esp_err_t handle_api_wifi_config(httpd_req_t *req) {
+    char body[512] = { 0 };
+    if (recv_small_body(req, body, sizeof(body)) <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
+        return ESP_FAIL;
+    }
+
+    char ssid[PP_WIFI_SSID_MAX_LEN + 1U] = { 0 };
+    char pwd[PP_WIFI_PWD_MAX_LEN + 1U]   = { 0 };
     extract_json_field(body, "ssid", ssid, sizeof(ssid));
     extract_json_field(body, "password", pwd, sizeof(pwd));
     if (!ssid[0]) {
@@ -366,15 +659,52 @@ static esp_err_t handle_api_wifi_config(httpd_req_t *req) {
         return ESP_FAIL;
     }
 
-    nvs_handle_t h;
-    if (nvs_open("pp_wifi", NVS_READWRITE, &h) == ESP_OK) {
-        (void)nvs_set_str(h, "ssid", ssid);
-        (void)nvs_set_str(h, "pwd", pwd);
-        (void)nvs_commit(h);
-        nvs_close(h);
+    if (!pp_wifi_store_upsert(&s_wifi_store, ssid, pwd)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid SSID or password length");
+        return ESP_FAIL;
     }
-    touch_activity("✓ 已保存家庭 Wi-Fi 凭证");
-    httpd_resp_sendstr(req, "{\"ok\":true}");
+
+    bool sd_ok = false;
+    if (!save_wifi_credentials(&s_wifi_store, &sd_ok)) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to persist Wi-Fi");
+        return ESP_FAIL;
+    }
+
+    touch_activity("✓ 已保存 Wi-Fi 凭证");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"count\":%u,\"sd_backed\":%s}",
+             (unsigned)s_wifi_store.count, sd_ok ? "true" : "false");
+    httpd_resp_sendstr(req, resp);
+    return ESP_OK;
+}
+
+static esp_err_t handle_api_wifi_delete(httpd_req_t *req) {
+    char body[256] = { 0 };
+    if (recv_small_body(req, body, sizeof(body)) <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
+        return ESP_FAIL;
+    }
+
+    char ssid[PP_WIFI_SSID_MAX_LEN + 1U] = { 0 };
+    extract_json_field(body, "ssid", ssid, sizeof(ssid));
+    if (!ssid[0] || !pp_wifi_store_delete(&s_wifi_store, ssid)) {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "SSID not found");
+        return ESP_FAIL;
+    }
+
+    bool sd_ok = false;
+    if (!save_wifi_credentials(&s_wifi_store, &sd_ok)) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to persist delete");
+        return ESP_FAIL;
+    }
+
+    touch_activity("✓ 已删除指定项目");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"count\":%u,\"sd_backed\":%s}",
+             (unsigned)s_wifi_store.count, sd_ok ? "true" : "false");
+    httpd_resp_sendstr(req, resp);
     return ESP_OK;
 }
 
@@ -382,13 +712,80 @@ static esp_err_t handle_api_wifi_config(httpd_req_t *req) {
 
 static void wifi_event_cb(void *arg, esp_event_base_t base, int32_t id, void *data) {
     (void)arg;
-    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        if (s_wifi_evg) xEventGroupSetBits(s_wifi_evg, WIFI_STA_FAIL_BIT);
+    if (!s_wifi_evg) return;
+    if (base == WIFI_EVENT) {
+        if (id == WIFI_EVENT_STA_START) {
+            xEventGroupSetBits(s_wifi_evg, WIFI_STA_STARTED_BIT);
+        } else if (id == WIFI_EVENT_SCAN_DONE) {
+            xEventGroupSetBits(s_wifi_evg, WIFI_SCAN_DONE_BIT);
+        } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
+            const wifi_event_sta_disconnected_t *ev = (const wifi_event_sta_disconnected_t *)data;
+            s_last_disconn_rsn = ev ? ev->reason : 0U;
+            xEventGroupSetBits(s_wifi_evg, WIFI_STA_DISCONN_BIT);
+        }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
-        ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
+        const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)data;
         snprintf(s_sta_ip, sizeof(s_sta_ip), IPSTR, IP2STR(&ev->ip_info.ip));
-        if (s_wifi_evg) xEventGroupSetBits(s_wifi_evg, WIFI_STA_CONNECTED_BIT);
+        xEventGroupSetBits(s_wifi_evg, WIFI_STA_CONNECTED_BIT);
     }
+}
+
+static bool is_auth_reject_reason(uint8_t reason) {
+    return reason == WIFI_REASON_AUTH_FAIL ||
+           reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+           reason == WIFI_REASON_HANDSHAKE_TIMEOUT ||
+           reason == WIFI_REASON_MIC_FAILURE;
+}
+
+static bool try_connect_candidate(const pp_wifi_cred_t *cred, const pp_wifi_candidate_t *cand) {
+    if (!cred || !cand || !cred->ssid[0]) return false;
+
+    const uint64_t deadline = (uint64_t)(esp_timer_get_time() / 1000LL) + WIFI_CONNECT_BUDGET_MS;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        uint64_t now = (uint64_t)(esp_timer_get_time() / 1000LL);
+        if (now >= deadline) break;
+
+        wifi_config_t sta_cfg = { 0 };
+        strncpy((char *)sta_cfg.sta.ssid, cred->ssid, sizeof(sta_cfg.sta.ssid) - 1);
+        strncpy((char *)sta_cfg.sta.password, cred->password, sizeof(sta_cfg.sta.password) - 1);
+        sta_cfg.sta.scan_method        = WIFI_ALL_CHANNEL_SCAN;
+        sta_cfg.sta.sort_method        = WIFI_CONNECT_AP_BY_SIGNAL;
+        sta_cfg.sta.threshold.authmode = cred->password[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
+        sta_cfg.sta.pmf_cfg.capable    = true;
+        sta_cfg.sta.pmf_cfg.required   = false;
+
+        // 首次尝试锁定扫描到的信道与 BSSID 提速直连；若需二次重试则放开 BSSID 兼容 Mesh 路由器。
+        // Pin scanned channel & BSSID on first attempt for fast join; relax on retry for Mesh APs.
+        if (attempt == 0 && cand->channel >= 1U && cand->channel <= 14U) {
+            sta_cfg.sta.channel   = cand->channel;
+            sta_cfg.sta.bssid_set = true;
+            memcpy(sta_cfg.sta.bssid, cand->bssid, 6U);
+        }
+
+        s_last_disconn_rsn = 0U;
+        xEventGroupClearBits(s_wifi_evg, WIFI_STA_CONNECTED_BIT | WIFI_STA_DISCONN_BIT);
+        if (esp_wifi_set_config(WIFI_IF_STA, &sta_cfg) != ESP_OK ||
+            esp_wifi_connect() != ESP_OK) {
+            (void)esp_wifi_disconnect();
+            continue;
+        }
+
+        uint32_t wait_ms = (uint32_t)(deadline - now);
+        EventBits_t bits = xEventGroupWaitBits(s_wifi_evg,
+                                               WIFI_STA_CONNECTED_BIT | WIFI_STA_DISCONN_BIT,
+                                               pdTRUE, pdFALSE, pdMS_TO_TICKS(wait_ms));
+        if (bits & WIFI_STA_CONNECTED_BIT) {
+            return true;
+        }
+        (void)esp_wifi_disconnect();
+        if ((bits & WIFI_STA_DISCONN_BIT) && is_auth_reject_reason(s_last_disconn_rsn)) {
+            ESP_LOGW(TAG, "STA auth rejected for '%s' (reason=%u)", cred->ssid, (unsigned)s_last_disconn_rsn);
+            break;
+        }
+        ESP_LOGW(TAG, "STA attempt %d failed for '%s' (reason=%u)",
+                 attempt + 1, cred->ssid, (unsigned)s_last_disconn_rsn);
+    }
+    return false;
 }
 
 static esp_err_t handle_api_reading_data(httpd_req_t *req) {
@@ -431,7 +828,7 @@ static esp_err_t handle_api_reading_data(httpd_req_t *req) {
 
 static bool start_http_server(void) {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 12;
+    cfg.max_uri_handlers = 16;
     cfg.stack_size       = 12288;
     cfg.lru_purge_enable = true;
     if (httpd_start(&s_httpd, &cfg) != ESP_OK) return false;
@@ -445,7 +842,10 @@ static bool start_http_server(void) {
         { .uri = "/api/delete",       .method = HTTP_POST, .handler = handle_api_delete },
         { .uri = "/api/clippings",    .method = HTTP_GET,  .handler = handle_api_clippings },
         { .uri = "/api/reading_data", .method = HTTP_GET,  .handler = handle_api_reading_data },
+        { .uri = "/api/wifi_list",    .method = HTTP_GET,  .handler = handle_api_wifi_list },
+        { .uri = "/api/wifi_scan",    .method = HTTP_GET,  .handler = handle_api_wifi_scan },
         { .uri = "/api/wifi_config",  .method = HTTP_POST, .handler = handle_api_wifi_config },
+        { .uri = "/api/wifi_delete",  .method = HTTP_POST, .handler = handle_api_wifi_delete },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); ++i) {
         (void)httpd_register_uri_handler(s_httpd, &uris[i]);
@@ -470,47 +870,57 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
     if (!s_sta_netif) s_sta_netif = esp_netif_create_default_wifi_sta();
     if (!s_ap_netif)  s_ap_netif  = esp_netif_create_default_wifi_ap();
 
+    s_cached_scan_cnt = 0;
+    s_active_ssid[0]  = '\0';
+    s_sta_ip[0]       = '\0';
+    s_portal_is_sta   = false;
+    load_wifi_credentials(&s_wifi_store);
+
     wifi_init_config_t wcfg = WIFI_INIT_CONFIG_DEFAULT();
     if (esp_wifi_init(&wcfg) != ESP_OK) return false;
 
     (void)esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_cb, NULL);
     (void)esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_cb, NULL);
 
-    // 1. 若 NVS 已保存家庭 Wi-Fi 凭证，优先尝试 3 秒重连同一局域网！
-    // 1. Try 3-second fast STA reconnect if home Wi-Fi credentials exist in NVS.
-    char saved_ssid[33] = { 0 }, saved_pwd[65] = { 0 };
-    nvs_handle_t nh;
-    if (nvs_open("pp_wifi", NVS_READONLY, &nh) == ESP_OK) {
-        size_t l1 = sizeof(saved_ssid), l2 = sizeof(saved_pwd);
-        (void)nvs_get_str(nh, "ssid", saved_ssid, &l1);
-        (void)nvs_get_str(nh, "pwd", saved_pwd, &l2);
-        nvs_close(nh);
-    }
-
+    // 1. 先按规范等待 WIFI_EVENT_STA_START，再执行一次 2.4GHz 主动扫描（缓存给网页点选，并按信号择优直连）！
+    // 1. Wait for WIFI_EVENT_STA_START, run one 2.4GHz active scan (cached for portal UI), then join best match.
     bool connected_sta = false;
-    if (saved_ssid[0]) {
-        xEventGroupClearBits(s_wifi_evg, WIFI_STA_CONNECTED_BIT | WIFI_STA_FAIL_BIT);
-        wifi_config_t sta_cfg = { 0 };
-        strncpy((char *)sta_cfg.sta.ssid, saved_ssid, sizeof(sta_cfg.sta.ssid) - 1);
-        strncpy((char *)sta_cfg.sta.password, saved_pwd, sizeof(sta_cfg.sta.password) - 1);
-        (void)esp_wifi_set_mode(WIFI_MODE_STA);
-        (void)esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
-        if (esp_wifi_start() == ESP_OK && esp_wifi_connect() == ESP_OK) {
-            EventBits_t bits = xEventGroupWaitBits(s_wifi_evg,
-                                                   WIFI_STA_CONNECTED_BIT | WIFI_STA_FAIL_BIT,
-                                                   pdTRUE, pdFALSE, pdMS_TO_TICKS(3000));
-            if (bits & WIFI_STA_CONNECTED_BIT) {
-                connected_sta = true;
-            } else {
-                (void)esp_wifi_stop();
+    int  cand_count    = 0;
+    xEventGroupClearBits(s_wifi_evg, WIFI_STA_STARTED_BIT | WIFI_STA_CONNECTED_BIT |
+                                     WIFI_STA_DISCONN_BIT | WIFI_SCAN_DONE_BIT);
+    (void)esp_wifi_set_mode(WIFI_MODE_STA);
+    if (esp_wifi_start() == ESP_OK) {
+        EventBits_t st = xEventGroupWaitBits(s_wifi_evg, WIFI_STA_STARTED_BIT,
+                                             pdTRUE, pdFALSE, pdMS_TO_TICKS(2000));
+        if (st & WIFI_STA_STARTED_BIT) {
+            (void)run_24g_scan_and_cache();
+            if (s_wifi_store.count > 0U && s_cached_scan_cnt > 0) {
+                pp_wifi_candidate_t cands[PP_WIFI_MAX_SAVED];
+                cand_count = pp_wifi_match_and_rank(&s_wifi_store,
+                                                    s_cached_scans, s_cached_scan_cnt,
+                                                    cands, (int)PP_WIFI_MAX_SAVED);
+                for (int i = 0; i < cand_count; ++i) {
+                    const pp_wifi_cred_t *cred = &s_wifi_store.items[cands[i].cred_index];
+                    if (try_connect_candidate(cred, &cands[i])) {
+                        connected_sta = true;
+                        snprintf(s_active_ssid, sizeof(s_active_ssid), "%s", cred->ssid);
+                        pp_wifi_store_mark_connected(&s_wifi_store, cred->ssid);
+                        (void)save_wifi_credentials(&s_wifi_store, NULL);
+                        break;
+                    }
+                }
             }
+        }
+        if (!connected_sta) {
+            (void)esp_wifi_stop();
         }
     }
 
-    // 2. 未配网或家庭 Wi-Fi 不在身边：自动建立本地轻量热点 PicoPure-XXXX！
-    // 2. Fallback: Bring up local SoftAP PicoPure-XXXX at 192.168.4.1.
+    // 2. 无已知 2.4GHz Wi-Fi 或连接失败：切换 APSTA 模式开启本地热点 PicoPure-XXXX（保留网页扫描能力）！
+    // 2. Fallback: Bring up local SoftAP in APSTA mode so the portal can still scan nearby 2.4GHz Wi-Fi.
     if (connected_sta) {
-        if (out_ssid) snprintf(out_ssid, ssid_cap, "%s", saved_ssid);
+        s_portal_is_sta = true;
+        if (out_ssid) snprintf(out_ssid, ssid_cap, "%s", s_active_ssid);
         if (out_pwd)  out_pwd[0] = '\0';
         if (out_url)  snprintf(out_url, url_cap, "http://%s", s_sta_ip);
         if (out_is_sta) *out_is_sta = true;
@@ -529,7 +939,7 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
         ap_cfg.ap.max_connection = 2;
         ap_cfg.ap.authmode       = WIFI_AUTH_WPA_WPA2_PSK;
 
-        (void)esp_wifi_set_mode(WIFI_MODE_AP);
+        (void)esp_wifi_set_mode(WIFI_MODE_APSTA);
         (void)esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
         if (esp_wifi_start() != ESP_OK) {
             (void)esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_cb);
@@ -537,6 +947,8 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
             (void)esp_wifi_deinit();
             return false;
         }
+        s_portal_is_sta = false;
+        snprintf(s_active_ssid, sizeof(s_active_ssid), "%s", ap_ssid);
         if (out_ssid) snprintf(out_ssid, ssid_cap, "%s", ap_ssid);
         if (out_pwd)  snprintf(out_pwd, pwd_cap, "%s", ap_pwd);
         if (out_url)  snprintf(out_url, url_cap, "http://192.168.4.1");
@@ -552,8 +964,19 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
     }
 
     s_portal_up = true;
-    touch_activity("等待手机扫码连接...");
-    ESP_LOGI(TAG, "Portal started (%s)", connected_sta ? "STA" : "AP");
+    if (connected_sta) {
+        char ok_msg[128];
+        snprintf(ok_msg, sizeof(ok_msg), "已连 %s，等待手机打开网页...", s_active_ssid);
+        touch_activity(ok_msg);
+    } else if (s_wifi_store.count == 0U) {
+        touch_activity("等待手机扫码连接...");
+    } else if (cand_count == 0) {
+        touch_activity("附近无已存 2.4G Wi-Fi，已启本地热点");
+    } else {
+        touch_activity("已存 Wi-Fi 连接失败，已启本地热点");
+    }
+    ESP_LOGI(TAG, "Portal started (%s, saved=%u, cached_scans=%d)",
+             connected_sta ? "STA" : "APSTA", (unsigned)s_wifi_store.count, s_cached_scan_cnt);
     return true;
 }
 
@@ -583,6 +1006,9 @@ void pp_portal_impl_stop(void) {
     (void)esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_cb);
     (void)esp_wifi_stop();
     (void)esp_wifi_deinit();
-    s_portal_up = false;
+    s_portal_up       = false;
+    s_portal_is_sta   = false;
+    s_scan_busy       = false;
+    s_cached_scan_cnt = 0;
     ESP_LOGI(TAG, "Portal stopped; Wi-Fi RF powered down and memory reclaimed");
 }

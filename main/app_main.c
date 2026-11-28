@@ -100,11 +100,15 @@ void app_main(void) {
         return;
     }
 
-    // 同步 PMU 运行就绪态并排空上电前残留按键事件
+    // 同步 PMU 运行就绪态并排空上电前残留按键事件，随后立即点亮白灯提示已响应唤醒
     if (s_hw.pmu_ready) {
         (void)read_pico_pmu_report_ready();
         (void)read_pico_pmu_refresh();
         read_pico_pmu_drain_events();
+        // 立刻点亮 CW32L010 板载白灯作为开机/唤醒即时硬件响应（首屏刷出后自动释放）
+        // Immediately illuminate CW32L010 onboard white LED as instant wake feedback.
+        const uint8_t led_on[4] = { 2, 180, 60, 0 }; // color=WHITE(2), brightness=180, fade=60ms
+        (void)read_pico_pmu_cmd(PMU_CMD_LED_SET, led_on, sizeof(led_on));
     }
 
     int16_t factory_vcom_mv = -1620;

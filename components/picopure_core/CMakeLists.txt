@@ -12,6 +12,7 @@ idf_component_register(
         "cjk/pp_typeset.c"
         "dict/pp_dict.c"
         "storage/pp_store.c"
+        "storage/pp_wifi_vault.c"
         "formats/pp_book.c"
         "ui/pp_app.c"
         "vendor/tjpgd.c"

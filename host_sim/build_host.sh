@@ -48,6 +48,7 @@ fi
     "${ROOT_DIR}/components/picopure_core/cjk/pp_typeset.c" \
     "${ROOT_DIR}/components/picopure_core/dict/pp_dict.c" \
     "${ROOT_DIR}/components/picopure_core/storage/pp_store.c" \
+    "${ROOT_DIR}/components/picopure_core/storage/pp_wifi_vault.c" \
     "${ROOT_DIR}/components/picopure_core/formats/pp_book.c" \
     "${ROOT_DIR}/components/picopure_core/ui/pp_app.c" \
     "${ROOT_DIR}/components/picopure_core/vendor/tjpgd.c" \

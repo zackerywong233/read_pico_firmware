@@ -20,7 +20,7 @@
 
 #include "../vendor/tjpgd.h"
 
-#define PP_STBI_HEAP_LIMIT (2U * 1024U * 1024U)
+#define PP_STBI_HEAP_LIMIT (4U * 1024U * 1024U)
 static size_t s_stbi_used = 0;
 
 typedef union {
@@ -29,7 +29,10 @@ typedef union {
 } img_hdr_t;
 
 static void *pp_stbi_malloc(size_t n) {
-    if (n > PP_STBI_HEAP_LIMIT - s_stbi_used - sizeof(img_hdr_t)) return NULL;
+    if (s_stbi_used + sizeof(img_hdr_t) >= PP_STBI_HEAP_LIMIT ||
+        n > PP_STBI_HEAP_LIMIT - s_stbi_used - sizeof(img_hdr_t)) {
+        return NULL;
+    }
     img_hdr_t *h = (img_hdr_t *)hal_psram_alloc(sizeof(img_hdr_t) + n);
     if (!h) return NULL;
     h->sz = n;
@@ -132,7 +135,9 @@ bool pp_image_probe_header(const uint8_t *hdr, size_t len, uint16_t *out_w, uint
             uint16_t seg_len = (uint16_t)((hdr[pos] << 8) | hdr[pos + 1]);
             if (seg_len < 2) break;
             if ((marker >= 0xC0U && marker <= 0xC3U) ||
-                (marker >= 0xC5U && marker <= 0xC7U)) {
+                (marker >= 0xC5U && marker <= 0xC7U) ||
+                (marker >= 0xC9U && marker <= 0xCBU) ||
+                (marker >= 0xCDU && marker <= 0xCFU)) {
                 if (pos + 7 <= len) {
                     uint16_t h = (uint16_t)((hdr[pos + 3] << 8) | hdr[pos + 4]);
                     uint16_t w = (uint16_t)((hdr[pos + 5] << 8) | hdr[pos + 6]);
@@ -332,6 +337,22 @@ static void dither_gray8_to_4bpp(const uint8_t *gray, uint16_t w, uint16_t h,
     hal_psram_free(err_rows);
 }
 
+static void clamp_fit_arena(uint16_t *io_w, uint16_t *io_h, size_t cap_4bpp) {
+    if (!io_w || !io_h || cap_4bpp < 64) return;
+    while (*io_w > 8 && *io_h > 8) {
+        size_t stride = ((size_t)(*io_w) + 1U) / 2U;
+        if (stride * (size_t)(*io_h) <= cap_4bpp) break;
+        // 按比例微缩至安全落入 4bpp 静态池，绝不因 2x 放大或半量池而解码失败返回空白。
+        // Proportionally scale down so the 4bpp output always fits inside the static arena.
+        uint32_t nw = ((uint32_t)(*io_w) * 9U) / 10U;
+        uint32_t nh = ((uint32_t)(*io_h) * 9U) / 10U;
+        if (nw == *io_w) nw--;
+        if (nh == *io_h) nh--;
+        *io_w = (uint16_t)(nw < 8 ? 8 : nw);
+        *io_h = (uint16_t)(nh < 8 ? 8 : nh);
+    }
+}
+
 bool pp_image_decode_to_4bpp(const uint8_t *encoded, size_t encoded_len,
                              uint16_t max_w, uint16_t max_h,
                              bool binary_halftone_only,
@@ -342,11 +363,12 @@ bool pp_image_decode_to_4bpp(const uint8_t *encoded, size_t encoded_len,
     uint16_t dst_w = 0, dst_h = 0;
     uint8_t *gray_buf = NULL;
     bool decoded_ok = false;
+    const bool is_jpeg = (encoded[0] == 0xFFU && encoded[1] == 0xD8U);
 
-    // 优先使用 tjpgd 的 1/1、1/2、1/4、1/8 硬件式 DCT 缩放解码基线 JPEG。
-    // Fast path: baseline JPEG via tjpgd with 1/1..1/8 DCT block downscaling.
-    if (encoded[0] == 0xFFU && encoded[1] == 0xD8U) {
-        const size_t work_sz = 3800U;
+    // 优先使用 tjpgd 的 1/1、1/2、1/4、1/8 硬件式 DCT 缩放解码基线 JPEG（8KB 工作池杜绝 JDR_MEM1）。
+    // Fast path: baseline JPEG via tjpgd with 1/1..1/8 DCT downscaling and an 8KB workspace.
+    if (is_jpeg) {
+        const size_t work_sz = 8192U;
         uint8_t *work = (uint8_t *)hal_psram_alloc(work_sz);
         if (work) {
             JDEC jd;
@@ -354,6 +376,7 @@ bool pp_image_decode_to_4bpp(const uint8_t *encoded, size_t encoded_len,
             if (jd_prepare(&jd, tjpgd_in_func, work, (size_t)work_sz, &ctx) == JDR_OK &&
                 jd.width > 0 && jd.height > 0) {
                 compute_aspect_fit(jd.width, jd.height, max_w, max_h, &dst_w, &dst_h);
+                clamp_fit_arena(&dst_w, &dst_h, s_img_cap);
                 uint8_t scale = 0;
                 while (scale < 3 && (jd.width >> (scale + 1)) >= dst_w &&
                        (jd.height >> (scale + 1)) >= dst_h) {
@@ -382,35 +405,41 @@ bool pp_image_decode_to_4bpp(const uint8_t *encoded, size_t encoded_len,
         }
     }
 
-    // 回退路径：渐进式 JPEG (SOF2)、PNG（含 RGBA 透明白底预乘）、GIF 首帧、BMP。
-    // Fallback path: progressive JPEG, PNG (with white-paper alpha blend), GIF 1st frame, BMP.
+    // 回退路径：渐进式 JPEG 用 1 通道灰度（省 75% 内存），PNG/GIF/BMP 用 2 通道灰+透明（省 50% 内存且完美融合白底）。
+    // Fallback path: 1-ch grey for progressive JPEG (4x less RAM) and 2-ch grey+alpha for PNG/GIF/BMP (2x less RAM).
     if (!decoded_ok) {
         int sw = 0, sh = 0, comp = 0;
-        stbi_uc *rgba = stbi_load_from_memory(encoded, (int)encoded_len, &sw, &sh, &comp, 4);
-        if (!rgba || sw <= 0 || sh <= 0) {
-            if (rgba) stbi_image_free(rgba);
+        const int req_ch = is_jpeg ? 1 : 2;
+        stbi_uc *pix = stbi_load_from_memory(encoded, (int)encoded_len, &sw, &sh, &comp, req_ch);
+        if (!pix || sw <= 0 || sh <= 0) {
+            if (pix) stbi_image_free(pix);
             return false;
         }
         compute_aspect_fit((uint16_t)sw, (uint16_t)sh, max_w, max_h, &dst_w, &dst_h);
+        clamp_fit_arena(&dst_w, &dst_h, s_img_cap);
         gray_buf = (uint8_t *)hal_psram_alloc((size_t)dst_w * dst_h);
         if (!gray_buf) {
-            stbi_image_free(rgba);
+            stbi_image_free(pix);
             return false;
         }
         for (uint16_t dy = 0; dy < dst_h; ++dy) {
             uint32_t sy = ((uint32_t)dy * (uint32_t)sh) / dst_h;
             for (uint16_t dx = 0; dx < dst_w; ++dx) {
                 uint32_t sx = ((uint32_t)dx * (uint32_t)sw) / dst_w;
-                const uint8_t *p = &rgba[((size_t)sy * (size_t)sw + sx) * 4U];
-                uint32_t lum   = (77U * p[0] + 150U * p[1] + 29U * p[2]) >> 8;
-                uint32_t alpha = p[3];
-                // 透明像素与纯白纸底 255 融合，杜绝透明图标变黑块！
-                // Composite RGBA alpha over pure white paper (255).
-                gray_buf[(size_t)dy * dst_w + dx] =
-                    (uint8_t)((lum * alpha + 255U * (255U - alpha) + 127U) / 255U);
+                if (req_ch == 1) {
+                    gray_buf[(size_t)dy * dst_w + dx] = pix[(size_t)sy * (size_t)sw + sx];
+                } else {
+                    const uint8_t *p = &pix[((size_t)sy * (size_t)sw + sx) * 2U];
+                    uint32_t lum   = p[0];
+                    uint32_t alpha = p[1];
+                    // 透明像素与纯白纸底 255 融合，杜绝透明图标变黑块！
+                    // Composite grey+alpha over pure white paper (255).
+                    gray_buf[(size_t)dy * dst_w + dx] =
+                        (uint8_t)((lum * alpha + 255U * (255U - alpha) + 127U) / 255U);
+                }
             }
         }
-        stbi_image_free(rgba);
+        stbi_image_free(pix);
         decoded_ok = true;
     }
 

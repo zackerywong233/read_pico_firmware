@@ -162,6 +162,24 @@ bool pp_book_fetch_image(void *doc_ptr, uint16_t zip_entry_idx,
                          uint16_t target_w, uint16_t target_h,
                          bool binary_only, pp_decoded_image_t *out_img);
 
+/// 从文件路径或文件名提取去除扩展名后的干净展示书名（内置手札返回"墨简·上手手札"）。
+/// Extract clean display title from filename without extension (maps welcome_guide.epub cleanly).
+void pp_book_clean_filename_title(const char *path_or_name, char *out, size_t cap);
+
+/// 查询当前已打开书籍是否包含内嵌封面图（EPUB / CBZ / FB2）。
+/// Return true if the open document embeds a cover image (EPUB / CBZ / FB2).
+bool pp_book_has_cover(const pp_book_doc_t *doc);
+
+/// 解码当前已打开书籍的内嵌封面图为 4bpp 灰阶位图（用于锁屏书封展示）。
+/// Decode the open document's embedded cover image to 4bpp grayscale for lockscreen display.
+bool pp_book_fetch_cover(pp_book_doc_t *doc, uint16_t target_w, uint16_t target_h,
+                         pp_decoded_image_t *out_img);
+
+/// 轻量按路径探取并解码书籍内嵌封面图（用于书架直接休眠时展示最近阅读书籍封面）。
+/// Lightweight path-based embedded cover fetch for lockscreen display when no book is open.
+bool pp_book_fetch_cover_from_path(const char *path, uint16_t target_w, uint16_t target_h,
+                                   pp_decoded_image_t *out_img);
+
 #ifdef __cplusplus
 }
 #endif

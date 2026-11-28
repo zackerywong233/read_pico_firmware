@@ -1,5 +1,27 @@
 # 版本变更 / Changelog
 
+## v2.1.3 · 墨简 (PicoPure) · 2026-11-29
+
+- **触控中断响应与刷屏期缓冲优化**：将 CST836U 触控采集升级为 `GPIO43 (INT)` 下降沿硬件中断驱动的独立任务（静止零 I2C 轮询，按下 8ms 高速追踪，刷屏 DMA 期间可缓冲最新 1 次有效点击/按键并自动保护电源键与长按逃生事件），冷启动显式开启 `0xFE00` 动态报点，放宽 `TAP_SLOP_PX` 至 44px 并消除 `29..63px` 短快点吞点死区与屏下三键短按额外抬手延迟，同时对 SY7636A / PMU / CST836U 共享 I2C 事务加互斥锁并严格遵守深睡禁触控红线。
+  Upgrade CST836U touch & capacitive chin-key responsiveness: move input capture to a `GPIO43 (INT)` falling-edge interrupt-driven FreeRTOS task (zero idle touch I2C polls, 8ms active tracking, 1-event latest-tap buffering during EPD DMA refresh with Power/Long-press protection), explicitly set `0xFE00` dynamic report mode at cold boot, widen `TAP_SLOP_PX` to 44px while eliminating the `29..63px` fast-tap dead zone and extra short-press chin-key release lag, and guard shared I2C transactions with a mutex while keeping pocket-safe sleep hibernation intact.
+- **多 Wi-Fi 扫描择优直连与硬件绑定加密备份（方案 B）**：修复无线传书 STA 连接未等待 `WIFI_EVENT_STA_START`、首次断开即放弃及 3 秒超时过短导致总是回退热点的问题；新增纯 C 零依赖 `pp_wifi_vault` 模块，支持保存最多 10 组 2.4GHz Wi-Fi（LRU 淘汰）、启动主动扫描并按信号强度/近期使用自动择优直连（零命中秒切 `APSTA` 本地热点），并在机身 NVS 主存外以本机 ESP32-S3 eFuse MAC 派生的 AES-256-GCM 密文原子备份至 `/sdcard/.picopure/wifi.enc`（与 `ORD-1` `/ReadingData/` 彻底隔离，全盘擦除重刷后自动恢复且防拔卡明文泄露）；升级传书网页端支持查看/管理已保存 Wi-Fi 列表（不回显密码）与扫描点选附近 2.4GHz Wi-Fi，补充 NIST SHA-256 / AES-256-GCM 向量与多 Wi-Fi 宿主回归测试。
+  Multi-Wi-Fi scan-then-connect & hardware-bound encrypted SD vault: fix STA auto-connect failures by waiting for `WIFI_EVENT_STA_START`, adding retry + 7s connect/DHCP budget, and running a 2.4GHz scan before joining the strongest matching saved network (falling back immediately to `APSTA` SoftAP when none match); add pure-C `pp_wifi_vault` supporting up to 10 credentials with LRU eviction, dual NVS + hardware-UID-bound AES-256-GCM backup at `/sdcard/.picopure/wifi.enc` (isolated from `ORD-1` `/ReadingData/` for post-clean-flash recovery without plaintext exposure); upgrade `portal_ui.html.gz` with saved SSID management and nearby 2.4GHz scan picker, verified by NIST FIPS 180-4 / SP 800-38D and multi-Wi-Fi host tests.
+
+- **休眠唤醒即时反馈与提速**：开机及浅睡唤醒阶段立即点亮 CW32L010 板载白灯（`hal_pmu_set_wake_led`），先读取片上 LittleFS 方向配置并在挂载 TF 卡前通过快速局部 DU 提交单步「正在唤醒 · 加载中…」提示（不消耗冷启清屏基准，首屏正文完成即释放白灯）；同步省去正常开机时的全总线 112 地址 I2C 盲扫，且冷启直达上次阅读页时跳过全量书架目录扫描。
+  Add instant sleep-wake feedback and boot speedup: drive the CW32L010 onboard white LED immediately on wake (`hal_pmu_set_wake_led`), paint a single fast-DU "Waking..." badge after reading internal LittleFS orientation before SD mount (preserving the cold-boot GC16 baseline and clearing the LED once the first full frame commits), skip unconditional 112-address I2C bus scans when FCA9555 responds, and bypass full bookshelf scanning on direct cold resume.
+- **全文读完收官浮层**：阅读页到达全书末页后再次向后翻页（按键 / 右侧点按 / 左滑），底部弹出轻量半屏「全书已读完」收官卡片（`PP_VIEW_BOOK_FINISHED_POPOVER`），提供「返回书架」与「留在末页」快捷入口。
+  Add an end-of-book return sheet (`PP_VIEW_BOOK_FINISHED_POPOVER`): turning past the final page of any book opens a lightweight half-screen completion popover with direct "Return to Bookshelf" and "Stay on Last Page" actions.
+- **电池内嵌充电闪电符号**：移除充电时百分比前的 `+` 前缀，改为在矢量电池图标内部居中绘制高对比度反差闪电符号，并拓宽顶栏右侧电量预留区，彻底消除充电态与顶栏按钮的重叠。
+  Move the charging indicator inside the vector battery icon as a high-contrast internal lightning bolt (dropping the extra `+` prefix) and widen the top-right battery reserve so charging never overlaps adjacent topbar buttons.
+- **大体积 EPUB 加载加速、插图/灯箱修复、干净文件名与内嵌真书封锁屏**：
+  1. 扩容 EPUB 解析上限（ZIP 条目至 8192、Spine 与文本块至 2048、路径至 192B），新增末尾 1 KB 快速 EOCD 定位、FNV-1a 哈希查表、`zip_idx→spine` 反向索引、超大 OPF/NCX/章节弹性 PSRAM 提取、完整 `%XX` URL 解码及 EPUB 3 `nav.xhtml` 目录支持；
+  2. 修复正文插图占位与灯箱空白问题：恢复 `512 KB` 图像/解压静态池、将 `tjpgd` 工作池提至 `8 KB`、把 `stb_image` 内存上限提至 `4 MB` 并按格式改用 1 通道灰度（JPEG）/ 2 通道灰+透明（PNG/GIF/BMP）降耗 50%–75%，并在解码前按静态池容量自动等比限幅（彻底解决 2x 灯箱解码失败空白）；
+  3. 书籍展示名统一使用去除扩展名后的干净文件名（避免营销长标题与书名号，同时消除书架翻页时的 EPUB 拆包卡顿）；锁屏「书封」样式升级为优先展示 EPUB / CBZ / FB2 内嵌真实封面图，无封面书籍回退极简中式线装书封。
+  Overhaul large EPUB loading, inline/lightbox image decoding, clean filename titles, and embedded lockscreen covers:
+  1. Raise EPUB limits (8192 ZIP entries, 2048 spine/blocks, 192B paths) with fast 1 KB EOCD probing, FNV-1a hashed lookups, O(1) TOC-to-spine mapping, bounded PSRAM fallback for oversized OPF/NCX/chapters, full `%XX` percent-decoding, and EPUB 3 `nav.xhtml` TOC support;
+  2. Fix inline figure placeholders and blank Lightbox screens by restoring `512 KB` inflate/image arenas, expanding `tjpgd` workspace to `8 KB`, switching `stb_image` fallback to 1-ch grey (JPEG) / 2-ch grey+alpha (PNG/GIF/BMP) with a `4 MB` cap, and auto-clamping decoded dimensions to the 4bpp arena (fixing 2x Lightbox);
+  3. Display clean extension-stripped filenames across bookshelf, reader, and lockscreen (avoiding marketing blurbs and eliminating bookshelf EPUB peeks), and upgrade Book Cover lockscreen to display embedded EPUB/CBZ/FB2 cover art with minimalist thread-bound fallback.
+
 ## v2.1.2 · 墨简 (PicoPure) · 2026-11-29
 
 - 设置页新增「开源致谢」引用项目卡片，支持触控与三键焦点操作，并按横竖屏自适应排版；同步修正阅读统计、句子摘录与 26 周热力图的规格描述，补充宿主回归覆盖。

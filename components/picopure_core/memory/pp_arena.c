@@ -20,8 +20,8 @@
 #define PP_FONT_STREAM_BYTES   KB(1536)
 #define PP_GLYPH_LRU_BYTES     KB(1024)
 #define PP_CHAPTER_TEXT_BYTES  KB(768)
-#define PP_EPUB_INFLATE_BYTES  KB(384)
-#define PP_IMAGE_DECODE_BYTES  KB(384)
+#define PP_EPUB_INFLATE_BYTES  KB(512)
+#define PP_IMAGE_DECODE_BYTES  KB(512)
 
 static uint8_t *s_backing_block = NULL;
 

@@ -122,6 +122,10 @@ void hal_display_mark_dirty(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
 /// Commit the coalesced dirty region in a single panel scan with thermal LUT and drop HV rails.
 void hal_display_commit_frame(epd_refresh_mode_t mode);
 
+/// 提交唤醒加载期单步轻量局部提示（走快速 DU 且不标记冷启清屏已完成，结束后立即断高压）。
+/// Commit a single fast DU wake-in-progress hint without consuming the cold-boot clear baseline.
+void hal_display_commit_wake_hint(void);
+
 /* ---- 2. 内存与系统时钟接口 / PSRAM & Monotonic Clock ---- */
 
 /// 在 8MB Octal PSRAM（或宿主堆）一次性分配清零大块缓冲区。
@@ -217,6 +221,10 @@ void hal_pmu_enter_deep_sleep(void);
 /// 通知 CW32L010 彻底切断整机主电源轨（3% 临界低电保护或长按关机）。
 /// Request CW32L010 to cut main system power rails completely.
 void hal_pmu_power_off(void);
+
+/// 控制 CW32L010 板载白灯作为唤醒/加载期即时硬件指示（active=false 释放主机覆盖恢复充电指示）。
+/// Drive CW32L010 onboard white LED for instant wake/load feedback (false clears host override).
+void hal_pmu_set_wake_led(bool active);
 
 #ifdef __cplusplus
 }

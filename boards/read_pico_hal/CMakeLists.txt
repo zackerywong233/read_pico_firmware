@@ -11,6 +11,7 @@ idf_component_register(
     INCLUDE_DIRS "include"
     REQUIRES board_hal read_pico read_pico_pmu epdiy e0470_epaper_waveform cst836u
     PRIV_REQUIRES
+        picopure_core
         esp_wifi
         esp_netif
         esp_event
