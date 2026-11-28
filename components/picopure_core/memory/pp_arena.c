@@ -17,11 +17,11 @@
 
 #define KB(n) ((size_t)(n) * 1024U)
 
-#define PP_FONT_STREAM_BYTES   KB(2048)
-#define PP_GLYPH_LRU_BYTES     KB(2048)
-#define PP_CHAPTER_TEXT_BYTES  KB(1024)
-#define PP_EPUB_INFLATE_BYTES  KB(512)
-#define PP_IMAGE_DECODE_BYTES  KB(512)
+#define PP_FONT_STREAM_BYTES   KB(1536)
+#define PP_GLYPH_LRU_BYTES     KB(1024)
+#define PP_CHAPTER_TEXT_BYTES  KB(768)
+#define PP_EPUB_INFLATE_BYTES  KB(384)
+#define PP_IMAGE_DECODE_BYTES  KB(384)
 
 static uint8_t *s_backing_block = NULL;
 
@@ -86,47 +86,47 @@ void pp_config_set_defaults(pp_config_t *cfg) {
 
     cfg->style.font_file[0]          = '\0';
     cfg->style.face_index            = 0;
-    cfg->style.font_size_px          = 30;
+    cfg->style.font_size_px          = PP_BODY_FONT_DEF_PX;
     cfg->style.weight_level          = 1;
     cfg->style.contrast_mode         = 1;
     cfg->style.letter_spacing_px     = 0;
-    cfg->style.line_height_x100      = 170;
+    cfg->style.line_height_x100      = 165;
     cfg->style.para_spacing_x100     = 40;
     cfg->style.first_line_indent_2em = true;
     cfg->style.cjk_kinsoku           = true;
     cfg->style.yakumono_squeeze      = true;
     cfg->style.pangu_auto_space      = true;
     cfg->style.txt_unwrap_hard_breaks= true;
-    cfg->style.margin_h_px           = 44;
-    cfg->style.margin_v_px           = 40;
+    cfg->style.margin_h_px           = 36;
+    cfg->style.margin_v_px           = 36;
     cfg->style.show_footer           = true;
 
-    // 三套内置版式预设：雅宋精读 / 网文速读 / 护眼大字。
-    // Three built-in typography presets: Serif Study / Fast Web-Novel / Large Eye-Care.
+    // 三套内置版式预设：雅宋精读 / 网文速读 / 护眼大字（围绕 44 px 297 PPI 黄金字号标定）。
+    // Three built-in typography presets calibrated around 44 px on the 4.7" 297 PPI display.
     strncpy(cfg->presets[0].name, "雅宋精读", sizeof(cfg->presets[0].name) - 1);
-    cfg->presets[0].font_size_px      = 28;
+    cfg->presets[0].font_size_px      = 42;
     cfg->presets[0].weight_level      = 1;
     cfg->presets[0].contrast_mode     = 1;
     cfg->presets[0].letter_spacing_px = 0;
-    cfg->presets[0].line_height_x100  = 175;
+    cfg->presets[0].line_height_x100  = 170;
     cfg->presets[0].para_spacing_x100 = 45;
-    cfg->presets[0].margin_h_px       = 52;
+    cfg->presets[0].margin_h_px       = 44;
 
     strncpy(cfg->presets[1].name, "网文速读", sizeof(cfg->presets[1].name) - 1);
-    cfg->presets[1].font_size_px      = 30;
+    cfg->presets[1].font_size_px      = 44;
     cfg->presets[1].weight_level      = 1;
     cfg->presets[1].contrast_mode     = 3;
     cfg->presets[1].letter_spacing_px = 0;
     cfg->presets[1].line_height_x100  = 155;
     cfg->presets[1].para_spacing_x100 = 30;
-    cfg->presets[1].margin_h_px       = 32;
+    cfg->presets[1].margin_h_px       = 28;
 
     strncpy(cfg->presets[2].name, "护眼大字", sizeof(cfg->presets[2].name) - 1);
-    cfg->presets[2].font_size_px      = 38;
+    cfg->presets[2].font_size_px      = 54;
     cfg->presets[2].weight_level      = 2;
     cfg->presets[2].contrast_mode     = 2;
     cfg->presets[2].letter_spacing_px = 1;
-    cfg->presets[2].line_height_x100  = 185;
+    cfg->presets[2].line_height_x100  = 175;
     cfg->presets[2].para_spacing_x100 = 50;
-    cfg->presets[2].margin_h_px       = 36;
+    cfg->presets[2].margin_h_px       = 28;
 }

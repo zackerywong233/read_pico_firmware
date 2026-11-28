@@ -33,6 +33,7 @@
 #include "esp_log.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
+#include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "read_pico_board.h"
@@ -409,15 +410,17 @@ bool hal_input_wait_event(hal_input_event_t *out_evt, uint32_t timeout_ms) {
         return false;
     }
 
-    static bool     s_down          = false;
-    static uint8_t  s_down_key      = HAL_KEY_NONE;
-    static uint16_t s_start_raw_x   = 0;
-    static uint16_t s_start_raw_y   = 0;
-    static uint16_t s_last_raw_x    = 0;
-    static uint16_t s_last_raw_y    = 0;
-    static uint64_t s_down_since_ms = 0;
-    static bool     s_long_emitted  = false;
-    static uint64_t s_last_pmu_ms   = 0;
+    static bool     s_down            = false;
+    static uint8_t  s_down_key        = HAL_KEY_NONE;
+    static uint16_t s_start_raw_x     = 0;
+    static uint16_t s_start_raw_y     = 0;
+    static uint16_t s_last_raw_x      = 0;
+    static uint16_t s_last_raw_y      = 0;
+    static uint64_t s_down_since_ms   = 0;
+    static bool     s_long_emitted    = false;
+    static uint8_t  s_release_streak  = 0;
+    static uint64_t s_key_lockout_ms  = 0;
+    static uint64_t s_last_pmu_ms     = 0;
 
     const uint64_t deadline = hal_uptime_ms() + timeout_ms;
 
@@ -434,19 +437,27 @@ bool hal_input_wait_event(hal_input_event_t *out_evt, uint32_t timeout_ms) {
             }
         }
 
-        // 2. 读取 CST836U 电容触控与屏下三键
+        // 2. 读取 CST836U 电容触控与屏下三键（带抬手消抖与长按后防二次误触锁定期）
         cst836u_touch_t tp = { 0 };
         if (cst836u_read(s_hw->touch, &tp) == ESP_OK) {
             if (tp.touched && tp.count == 1) {
+                s_release_streak = 0;
                 if (!s_down) {
-                    s_down          = true;
-                    s_down_key      = hit_chin_cap_key(tp.x, tp.y);
-                    s_start_raw_x   = tp.x;
-                    s_start_raw_y   = tp.y;
-                    s_last_raw_x    = tp.x;
-                    s_last_raw_y    = tp.y;
-                    s_down_since_ms = now;
-                    s_long_emitted  = false;
+                    uint8_t cand_key = hit_chin_cap_key(tp.x, tp.y);
+                    // 刚触发长按返回并完成 GC16 整屏刷新后，忽略抬指回弹产生的 260 ms 瞬时电容键抖动。
+                    // Ignore post-long-press capacitive key bounce for 260 ms after clean release.
+                    if (cand_key != HAL_KEY_NONE && now < s_key_lockout_ms) {
+                        // 等待锁定期结束
+                    } else {
+                        s_down          = true;
+                        s_down_key      = cand_key;
+                        s_start_raw_x   = tp.x;
+                        s_start_raw_y   = tp.y;
+                        s_last_raw_x    = tp.x;
+                        s_last_raw_y    = tp.y;
+                        s_down_since_ms = now;
+                        s_long_emitted  = false;
+                    }
                 } else {
                     s_last_raw_x = tp.x;
                     s_last_raw_y = tp.y;
@@ -455,9 +466,10 @@ bool hal_input_wait_event(hal_input_event_t *out_evt, uint32_t timeout_ms) {
                             if (hit_chin_cap_key(tp.x, tp.y) != s_down_key) {
                                 s_long_emitted = true; // 滑出电容键区取消
                             } else if (now - s_down_since_ms >= KEY_HOLD_MS) {
-                                s_long_emitted  = true;
-                                out_evt->type   = INPUT_EVT_KEY_LONG;
-                                out_evt->key_id = s_down_key;
+                                s_long_emitted   = true;
+                                s_key_lockout_ms = now + 260ULL;
+                                out_evt->type    = INPUT_EVT_KEY_LONG;
+                                out_evt->key_id  = s_down_key;
                                 return true;
                             }
                         } else if (tp.y < EPD_PORTRAIT_HEIGHT) {
@@ -475,30 +487,42 @@ bool hal_input_wait_event(hal_input_event_t *out_evt, uint32_t timeout_ms) {
                     }
                 }
             } else if (!tp.touched && s_down) {
-                s_down = false;
-                if (!s_long_emitted) {
-                    if (s_down_key != HAL_KEY_NONE) {
-                        out_evt->type   = INPUT_EVT_KEY_SHORT;
-                        out_evt->key_id = s_down_key;
-                        return true;
-                    }
-                    if (s_start_raw_y < EPD_PORTRAIT_HEIGHT) {
-                        uint16_t lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
-                        map_raw_touch_to_logical(s_start_raw_x, s_start_raw_y, &lx0, &ly0);
-                        map_raw_touch_to_logical(s_last_raw_x, s_last_raw_y, &lx1, &ly1);
-                        int dx = (int)lx1 - (int)lx0;
-                        int dy = (int)ly1 - (int)ly0;
-                        if (abs(dx) >= SWIPE_THRESHOLD_PX && abs(dx) > abs(dy)) {
-                            out_evt->type = (dx < 0) ? INPUT_EVT_TOUCH_SWIPE_L : INPUT_EVT_TOUCH_SWIPE_R;
-                            out_evt->x    = lx1;
-                            out_evt->y    = ly1;
+                // 屏下电容键需连续两次确认离手，防止长按途中单帧 I2C 掉点误判为抬起再按下！
+                // Require 2 consecutive non-touched polls for chin keys to filter single-frame drop glitches.
+                s_release_streak++;
+                if (s_down_key != HAL_KEY_NONE && s_release_streak < 2U) {
+                    // 等待下一次轮询确认真正离手
+                } else {
+                    s_down           = false;
+                    s_release_streak = 0;
+                    if (s_long_emitted) {
+                        if (s_down_key != HAL_KEY_NONE) {
+                            s_key_lockout_ms = now + 260ULL;
+                        }
+                    } else {
+                        if (s_down_key != HAL_KEY_NONE) {
+                            out_evt->type   = INPUT_EVT_KEY_SHORT;
+                            out_evt->key_id = s_down_key;
                             return true;
                         }
-                        if (abs(dx) <= TAP_SLOP_PX && abs(dy) <= TAP_SLOP_PX) {
-                            out_evt->type = INPUT_EVT_TOUCH_TAP;
-                            out_evt->x    = lx0;
-                            out_evt->y    = ly0;
-                            return true;
+                        if (s_start_raw_y < EPD_PORTRAIT_HEIGHT) {
+                            uint16_t lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
+                            map_raw_touch_to_logical(s_start_raw_x, s_start_raw_y, &lx0, &ly0);
+                            map_raw_touch_to_logical(s_last_raw_x, s_last_raw_y, &lx1, &ly1);
+                            int dx = (int)lx1 - (int)lx0;
+                            int dy = (int)ly1 - (int)ly0;
+                            if (abs(dx) >= SWIPE_THRESHOLD_PX && abs(dx) > abs(dy)) {
+                                out_evt->type = (dx < 0) ? INPUT_EVT_TOUCH_SWIPE_L : INPUT_EVT_TOUCH_SWIPE_R;
+                                out_evt->x    = lx1;
+                                out_evt->y    = ly1;
+                                return true;
+                            }
+                            if (abs(dx) <= TAP_SLOP_PX && abs(dy) <= TAP_SLOP_PX) {
+                                out_evt->type = INPUT_EVT_TOUCH_TAP;
+                                out_evt->x    = lx0;
+                                out_evt->y    = ly0;
+                                return true;
+                            }
                         }
                     }
                 }
@@ -529,8 +553,10 @@ bool hal_storage_mount(const char *mount_point) {
         return false;
     }
 
+    // 大容量 FAT32 卡首次扫描空闲簇可能超过 1 秒，给予最高 5 秒渐进等待并在就绪/失败时立即退出。
+    // Large FAT32 cards may take >1s in f_getfree when FSInfo is dirty; wait up to 5s and exit early.
     esp_err_t err = read_pico_sd_start_probe();
-    for (int i = 0; i < 40 && err == ESP_ERR_NOT_FINISHED; ++i) {
+    for (int i = 0; i < 200 && err == ESP_ERR_NOT_FINISHED; ++i) {
         vTaskDelay(pdMS_TO_TICKS(25));
         read_pico_sd_info_t info = { 0 };
         err = read_pico_sd_get_info(&info);
@@ -540,16 +566,21 @@ bool hal_storage_mount(const char *mount_point) {
         }
     }
     read_pico_sd_info_t info = { 0 };
-    if (read_pico_sd_get_info(&info) == ESP_OK && info.mounted) {
+    err = read_pico_sd_get_info(&info);
+    if (err == ESP_OK && info.mounted) {
         s_sd_mounted = true;
         return true;
     }
-    if (read_pico_sd_remount() == ESP_ERR_NOT_FINISHED) {
-        for (int i = 0; i < 40; ++i) {
+    if (!info.needs_format && read_pico_sd_remount() == ESP_ERR_NOT_FINISHED) {
+        for (int i = 0; i < 120; ++i) {
             vTaskDelay(pdMS_TO_TICKS(25));
-            if (read_pico_sd_get_info(&info) == ESP_OK && info.mounted) {
+            err = read_pico_sd_get_info(&info);
+            if (err == ESP_OK && info.mounted) {
                 s_sd_mounted = true;
                 return true;
+            }
+            if (err != ESP_ERR_NOT_FINISHED) {
+                break;
             }
         }
     }
@@ -564,6 +595,12 @@ void hal_storage_unmount(void) {
 
 bool hal_storage_is_mounted(void) {
     if (pp_msc_impl_active()) return false;
+    static uint64_t s_last_cd_check_ms = 0;
+    uint64_t now = hal_uptime_ms();
+    if (s_sd_mounted && s_last_cd_check_ms != 0 && (now - s_last_cd_check_ms) < 500ULL) {
+        return true;
+    }
+    s_last_cd_check_ms = now;
     read_pico_sd_info_t info = { 0 };
     if (read_pico_sd_get_info(&info) == ESP_OK && info.mounted) {
         s_sd_mounted = true;
@@ -574,6 +611,11 @@ bool hal_storage_is_mounted(void) {
 }
 
 uint32_t hal_storage_free_mb(void) {
+    if (!hal_storage_is_mounted()) return 0;
+    uint64_t total_bytes = 0, free_bytes = 0;
+    if (esp_vfs_fat_info("/sdcard", &total_bytes, &free_bytes) == ESP_OK) {
+        return (uint32_t)(free_bytes / (1024ULL * 1024ULL));
+    }
     read_pico_sd_info_t info = { 0 };
     if (read_pico_sd_get_info(&info) == ESP_OK && info.mounted) {
         return (uint32_t)(info.free_bytes / (1024ULL * 1024ULL));

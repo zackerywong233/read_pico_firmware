@@ -26,23 +26,27 @@ extern "C" {
 
 /* ---- E-Ink 4-bit (0x0..0xF) 视觉设计色板 / 4-bit Grayscale Design Tokens ---- */
 #define PP_GRAY_BLACK       0x0U   ///< 纯黑（正文、标题、选中实线框，兼容 DU） / Pure black
-#define PP_GRAY_DARK        0x5U   ///< 深灰（页脚、副标题、辅助说明） / Dark gray
-#define PP_GRAY_MID         0x8U   ///< 中灰（图框辅助、次级角标） / Mid gray
-#define PP_GRAY_LIGHT       0xBU   ///< 浅灰（1px 列表分割线、进度底槽、双栏书脊线） / Light gray
+#define PP_GRAY_DARK        0x3U   ///< 深灰（页脚、副标题、辅助说明，墨水屏清晰易读） / Deep gray
+#define PP_GRAY_MID         0x6U   ///< 中灰（图框辅助、次级角标、热力图阶梯） / Mid gray
+#define PP_GRAY_LIGHT       0x9U   ///< 浅灰（1px 列表分割线、进度底槽、双栏书脊线） / Light gray
 #define PP_GRAY_PAPER_TINT  0xEU   ///< 纸感微底色（置顶继续阅读卡、预览框底色） / Subtle paper tint
 #define PP_GRAY_WHITE       0xFU   ///< 纯白纸底 / Pure white background
 
-/* ---- 固定 UI 字体槽位尺寸（与正文字号硬隔离） / Isolated UI Font Slots ---- */
-#define PP_UI_PX_FOOTER     20     ///< 8pt 阅读页底栏章节名、页码与电量固定槽位 / Reader footer slot
-#define PP_UI_PX_BADGE      24     ///< 10pt 角标、徽标与估算提示槽位 / Badge & hint slot
-#define PP_UI_PX_MD         26     ///< 书架列表、设置项、目录项、脚注与词典正文槽位 / List & popover slot
-#define PP_UI_PX_LG         34     ///< 页面主标题、置顶继续阅读大卡片书名槽位 / Header & hero slot
+/* ---- 固定 UI 字体槽位尺寸（与正文字号硬隔离，适配 4.7" 684×1216 297 PPI） / Isolated UI Font Slots ---- */
+#define PP_UI_PX_FOOTER     24     ///< 阅读页底栏、辅助元数据与提示槽位 / Reader footer & metadata slot
+#define PP_UI_PX_BADGE      28     ///< 按钮、角标、设置值与顶栏状态槽位 / Button, badge & status slot
+#define PP_UI_PX_MD         32     ///< 书架列表、设置项、目录项、脚注与词典正文槽位 / List & popover slot
+#define PP_UI_PX_LG         38     ///< 页面主标题、置顶继续阅读大卡片书名槽位 / Header & hero slot
 
 /* ---- 触控防误触与排版边界常量 / Touch Ergonomics & Layout Limits ---- */
 #define PP_LIST_ROW_MIN_H   112    ///< 列表最小行高（防误触） / Minimum tappable row height
 #define PP_BTN_MIN_W        88     ///< 按钮最小宽度 / Minimum button width
 #define PP_BTN_MIN_H        76     ///< 按钮最小高度 / Minimum button height
-#define PP_FOOTNOTE_MIN_HIT 48     ///< 正文内嵌脚注角标最小外扩热区 / Minimum footnote hitbox size
+#define PP_FOOTNOTE_MIN_HIT 56     ///< 正文内嵌脚注角标最小外扩热区 / Minimum footnote hitbox size
+
+#define PP_BODY_FONT_MIN_PX 24     ///< 正文最小字号 / Minimum body font size
+#define PP_BODY_FONT_MAX_PX 64     ///< 正文最大字号 / Maximum body font size
+#define PP_BODY_FONT_DEF_PX 44     ///< 正文出厂默认字号 / Default body font size
 
 #define PP_PRESET_COUNT     3
 #define PP_MAX_PATH         256
@@ -68,7 +72,7 @@ typedef struct {
 typedef struct {
     char     font_file[PP_MAX_NAME];   ///< /sdcard/Fonts 下字体文件名（空则用内置） / Font filename
     uint8_t  face_index;               ///< TTC 合集字面索引 / TTC face index
-    uint8_t  font_size_px;             ///< 正文字号 20..48 px / Body font size in px
+    uint8_t  font_size_px;             ///< 正文字号 24..64 px（默认 44 px） / Body font size in px
     uint8_t  weight_level;             ///< 合成加粗 0..3（不改 advance_x） / Synthetic bold 0..3
     uint8_t  contrast_mode;            ///< 灰阶黑度 0..3（3=纯黑二值） / Gamma/binary contrast 0..3
     int8_t   letter_spacing_px;        ///< 汉字字距 -1..+4 px / Inter-character spacing

@@ -130,6 +130,10 @@ bool pp_store_load_progress(uint32_t book_crc32, pp_reading_anchor_t *out_anchor
 bool pp_store_load_progress_by_path(const char *full_path, uint32_t book_crc32,
                                     pp_reading_anchor_t *out_anchor);
 
+/// 一次性读取 ORD-1 progress.tsv 全部书籍进度摘要（供书架目录扫描 O(1) 匹配，避免启动期逐书重读 I/O）。
+/// Load all ORD-1 progress.tsv book summaries in a single pass for fast bookshelf directory scanning.
+int pp_store_load_progress_summaries(pp_book_record_t *out_list, int max_count);
+
 /// 读取最近一次在读书籍会话（优先最新 ORD-1 记录或 LittleFS 会话）。
 /// Load the most recent reading session for instant cold-boot resume and bookshelf Resume card.
 bool pp_store_load_last_session(pp_reading_anchor_t *out_anchor);

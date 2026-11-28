@@ -32,9 +32,6 @@ esp_err_t read_pico_init(read_pico_handle_t* hw) {
     // LUT 用 1K：LCD 路径下 epdiy 走 S3 向量实现，64K 里实际只用到 1K。
     // / 1K LUT: the LCD path uses the S3 vector impl; only 1K of the 64K is used.
     epd_init(&epd_board_read_pico, &E0470_DISPLAY, EPD_LUT_1K);
-    // CD 走 FCA9555，必须等板级 I2C 起来再探测。
-    // / CD is on the FCA9555; probe after board I2C is up.
-    read_pico_sd_start_probe();
     epd_set_rotation(EPD_ROT_INVERTED_PORTRAIT);
     // 板级默认 12MHz，锁到实测稳定的 18MHz；消隐和 CKV 一起按新频率重解。
     // / Board default is 12 MHz; lock to the bench-stable 18 MHz and re-solve blanking/CKV.
@@ -93,6 +90,9 @@ esp_err_t read_pico_init(read_pico_handle_t* hw) {
     } else {
         ESP_LOGW(TAG, "CST836U not ready");
     }
+
+    // 不在板级初始化阶段并发拉起 SD 后台任务，待主程序完成 PMU / VCOM I2C 握手后再由 hal_storage_mount 挂载，彻底消除总线竞争。
+    // Do not start background SD probe here; let hal_storage_mount mount after PMU/VCOM I2C handshakes finish.
 
     return ESP_OK;
 }

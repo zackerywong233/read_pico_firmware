@@ -1,5 +1,12 @@
 # 版本变更 / Changelog
 
+## v2.1.2 · 墨简 (PicoPure) · 2026-11-29
+
+- 设置页新增「开源致谢」引用项目卡片，支持触控与三键焦点操作，并按横竖屏自适应排版；同步修正阅读统计、句子摘录与 26 周热力图的规格描述，补充宿主回归覆盖。
+  Add an Open-Source Credits card to Settings with touch and 3-key focus navigation and orientation-aware layout; reconcile the reading stats, sentence excerpts, and 26-week heatmap specifications, with host regression coverage.
+- 完成核心排版、阅读数据存储、图书格式解析、字体/插图渲染及板级资源管理的本轮修整，并重新生成内置字库、无线管理台页面与上手手札资产。
+  Refine core typesetting, reading-data storage, book parsing, font/image rendering, and board resource handling; regenerate the built-in font, Wi-Fi portal page, and welcome guide assets.
+
 ## v2.1.1 · 墨简 (PicoPure) · 2026-11-29
 
 - 修复全新擦除 Flash 刷入固件后无法开机进入页面的重大问题：
@@ -13,6 +20,9 @@
 
 - 精简在线刷机页文案并统一全仓固件名称：重构 `web/index.html` 与 `web/style.css`，移除冗长卡片与重复问答段落，将三步刷机工作台提至首屏直达；将设备设置页、无线传书页、刷机页 `manifest.json`、三语 `README` 与文档中的固件名称统一规整为 **墨简 (PicoPure)**（保持 `pico-os-merged.bin` / `pico-os-app.bin` 产物路径与 `update.bin` 双兼容）。
   Streamline the browser flasher UI (`web/index.html`, `web/style.css`) into a concise above-the-fold 3-step workflow without redundant copy, and unify firmware naming and version strings across device UI, Wi-Fi portal, Web Flasher, READMEs, and docs as **墨简 (PicoPure)** while retaining `pico-os-merged.bin` / `pico-os-app.bin` + `update.bin` compatibility.
+
+- 设置页新增「开源致谢」引用项目卡片并同步修正规格文档：在单页设置（`PP_VIEW_SETTINGS`）底栏右侧新增 `[开源致谢]` 入口（同步支持电容三键切换焦点与横竖屏自适应 1 列/2 列排版），集中展示对 `MindReset/read_pico_firmware`、`epdiy`、`ESP-IDF / TinyUSB / LittleFS`、`nothings/stb & ChaN TJpgDec`、`ChillDuanSans`、`CrossMux / kiikoread / Folio / Plato` 社区及 `chinese-xinhua / ECDICT / esptool-js` 的开源致谢与许可说明，并补充宿主回归测试；同步更新 `docs/01`、`docs/02`、`docs/04` 中关于 `ORD-1` 阅读记录与 26 周热力图的过期裁剪描述。
+  Add an Open-Source Credits overlay to the Settings view (`PP_VIEW_SETTINGS`) and reconcile spec docs: add a `[开源致谢]` button to the Settings footer (accessible by both touch and 3-key focus cycling, with responsive 1-column portrait and 2-column landscape layouts) crediting `MindReset/read_pico_firmware`, `epdiy`, `ESP-IDF / TinyUSB / LittleFS`, `nothings/stb & ChaN TJpgDec`, `ChillDuanSans`, the `CrossMux / kiikoread / Folio / Plato` communities, and `chinese-xinhua / ECDICT / esptool-js`, covered by host regression tests; update stale non-goal descriptions in `docs/01`, `docs/02`, and `docs/04` to match the implemented `ORD-1` reading stats and 26-week heatmap.
 
 ## v2.1.0 · 墨简 (PicoPure) · 2026-11-29
 

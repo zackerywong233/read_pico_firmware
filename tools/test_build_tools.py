@@ -104,6 +104,46 @@ def verify_assets_budget() -> None:
     with zipfile.ZipFile(assets / "welcome_guide.epub", "r") as zf:
         infos = zf.infolist()
         assert infos[0].filename == "mimetype" and infos[0].compress_type == zipfile.ZIP_STORED
+        ch3 = zf.read("OEBPS/ch3.xhtml").decode("utf-8")
+        for fmt in ("TXT", "EPUB", "Markdown", "MOBI", "FB2", "CBZ", "HTML", "RTF"):
+            assert fmt in ch3, f"welcome_guide.epub Chapter 3 missing format {fmt}"
+
+    # Verify zero missing UI glyphs in builtin_subset.ttf across core/HAL strings & welcome_guide.epub
+    try:
+        from fontTools.ttLib import TTFont
+        import re
+
+        ttf = TTFont(assets / "builtin_subset.ttf")
+        cmap = ttf.getBestCmap()
+        ttf.close()
+        str_re = re.compile(r'"((?:\\.|[^"\\])*)"')
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        for folder in (ROOT / "components" / "picopure_core", ROOT / "boards" / "read_pico_hal"):
+            for fp in sorted(folder.rglob("*.c")):
+                for lineno, line in enumerate(fp.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                    sline = line.strip()
+                    if sline.startswith("//") or sline.startswith("*") or "ESP_LOG" in line:
+                        continue
+                    for m in str_re.finditer(line):
+                        val = m.group(1).replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+                        if not cjk_re.search(val):
+                            continue
+                        for ch in val:
+                            if ord(ch) >= 0x20 and ord(ch) not in cmap:
+                                raise AssertionError(
+                                    f"Missing glyph {ch!r} (U+{ord(ch):04X}) in builtin_subset.ttf at {fp}:{lineno}"
+                                )
+        with zipfile.ZipFile(assets / "welcome_guide.epub", "r") as zf:
+            for name in zf.namelist():
+                if name.endswith((".xhtml", ".ncx", ".opf")):
+                    txt = re.sub(r"<[^>]+>", "", zf.read(name).decode("utf-8"))
+                    for ch in txt:
+                        if ord(ch) >= 0x20 and ord(ch) not in cmap:
+                            raise AssertionError(
+                                f"Missing glyph {ch!r} (U+{ord(ch):04X}) in welcome_guide.epub:{name}"
+                            )
+    except ImportError:
+        pass
 
 
 def verify_build_firmware_packager() -> None:

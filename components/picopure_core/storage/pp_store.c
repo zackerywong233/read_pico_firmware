@@ -323,7 +323,7 @@ static bool read_config_file(const char *path, pp_config_t *cfg) {
 
     find_json_str(buf, "font_file", cfg->style.font_file, sizeof(cfg->style.font_file));
     v = cfg->style.face_index;        find_json_int(buf, "face_index", &v);        cfg->style.face_index = (uint8_t)v;
-    v = cfg->style.font_size_px;      find_json_int(buf, "font_size_px", &v);      if (v >= 20 && v <= 48) cfg->style.font_size_px = (uint8_t)v;
+    v = cfg->style.font_size_px;      find_json_int(buf, "font_size_px", &v);      if (v >= PP_BODY_FONT_MIN_PX && v <= PP_BODY_FONT_MAX_PX) cfg->style.font_size_px = (uint8_t)v;
     v = cfg->style.weight_level;      find_json_int(buf, "weight_level", &v);      cfg->style.weight_level = (uint8_t)(v & 3);
     v = cfg->style.contrast_mode;     find_json_int(buf, "contrast_mode", &v);     cfg->style.contrast_mode = (uint8_t)(v & 3);
     v = cfg->style.letter_spacing_px; find_json_int(buf, "letter_spacing_px", &v); if (v >= -2 && v <= 6) cfg->style.letter_spacing_px = (int8_t)v;
@@ -730,6 +730,35 @@ bool pp_store_load_progress_by_path(const char *full_path, uint32_t book_crc32,
 
 bool pp_store_load_progress(uint32_t book_crc32, pp_reading_anchor_t *out_anchor) {
     return pp_store_load_progress_by_path(NULL, book_crc32, out_anchor);
+}
+
+int pp_store_load_progress_summaries(pp_book_record_t *out_list, int max_count) {
+    if (!out_list || max_count <= 0) return 0;
+    char rd_dir[PP_MAX_PATH], tsv_path[PP_MAX_PATH];
+    active_data_root(rd_dir, sizeof(rd_dir));
+    snprintf(tsv_path, sizeof(tsv_path), "%s/progress.tsv", rd_dir);
+
+    FILE *f = fopen(tsv_path, "rb");
+    if (!f) return 0;
+
+    char line[1024];
+    ord_prog_row_t row;
+    int count = 0;
+    while (count < max_count && fgets(line, sizeof(line), f)) {
+        if (!parse_ord_progress_line(line, &row)) continue;
+        pp_book_record_t *dst = &out_list[count++];
+        memset(dst, 0, sizeof(*dst));
+        dst->book_crc32     = (uint32_t)strtoul(row.book_id, NULL, 16);
+        strncpy(dst->title, row.title, sizeof(dst->title) - 1);
+        strncpy(dst->rel_path, row.rel_path, sizeof(dst->rel_path) - 1);
+        strncpy(dst->format, row.format, sizeof(dst->format) - 1);
+        dst->progress_pct   = row.progress_pct;
+        dst->total_read_sec = row.total_read_sec;
+        dst->read_sessions  = row.read_sessions;
+        strncpy(dst->updated_at, row.updated_at, sizeof(dst->updated_at) - 1);
+    }
+    fclose(f);
+    return count;
 }
 
 bool pp_store_load_last_session(pp_reading_anchor_t *out_anchor) {
@@ -1385,8 +1414,8 @@ void pp_store_draw_fullscreen_cover(pp_canvas_t *c, uint32_t book_crc32,
     char meta[96];
     snprintf(meta, sizeof(meta), "[%s] · 已读 %u%%",
              badge_str && badge_str[0] ? badge_str : "藏书", (unsigned)progress_pct);
-    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, 0, 1, PP_GRAY_DARK,
-                      spine_x + 24, pad_y + box_h - 56, box_w - 100, meta);
+    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, 0, 2, PP_GRAY_DARK,
+                      spine_x + 24, pad_y + box_h - 60, box_w - 100, meta);
     (void)book_crc32;
 }
 
@@ -1400,7 +1429,7 @@ void pp_store_draw_heatmap_box(pp_canvas_t *c, int x, int y, int w, int h,
     pp_canvas_stroke_rect(c, x, y, w, h, 1, PP_GRAY_BLACK);
 
     const int pad = 14;
-    const int legend_h = 30;
+    const int legend_h = 38;
     const int grid_w = w - pad * 2;
     const int grid_h = h - pad * 2 - legend_h;
     const int gap = 3;
@@ -1433,24 +1462,25 @@ void pp_store_draw_heatmap_box(pp_canvas_t *c, int x, int y, int w, int h,
         }
     }
 
-    int ly = y + h - legend_h + 4;
-    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 1, PP_GRAY_DARK,
-                      gx0, ly, w / 2, "近 26 周阅读热力（ORD-1 开放记录）");
+    int ly = y + h - legend_h + 6;
+    int right_legend_w = 5 * 20 + 76;
+    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 2, PP_GRAY_DARK,
+                      gx0, ly, w - pad * 2 - right_legend_w - 8, "近 26 周阅读热力 (ORD-1)");
 
-    int lx = x + w - pad - (5 * (14 + 4) + 74);
-    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 1, PP_GRAY_DARK,
+    int lx = x + w - pad - right_legend_w;
+    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 2, PP_GRAY_DARK,
                       lx, ly, 36, "少");
-    lx += 28;
+    lx += 30;
     for (int lv = 0; lv < 5; ++lv) {
         if (lv == 0) {
-            pp_canvas_fill_rect(c, lx, ly + 3, 14, 14, PP_GRAY_PAPER_TINT);
-            pp_canvas_stroke_rect(c, lx, ly + 3, 14, 14, 1, PP_GRAY_LIGHT);
+            pp_canvas_fill_rect(c, lx, ly + 4, 16, 16, PP_GRAY_PAPER_TINT);
+            pp_canvas_stroke_rect(c, lx, ly + 4, 16, 16, 1, PP_GRAY_LIGHT);
         } else {
-            pp_canvas_fill_rect(c, lx, ly + 3, 14, 14, k_fills[lv]);
+            pp_canvas_fill_rect(c, lx, ly + 4, 16, 16, k_fills[lv]);
         }
-        lx += 18;
+        lx += 20;
     }
-    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 1, PP_GRAY_DARK,
+    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 2, PP_GRAY_DARK,
                       lx + 4, ly, 36, "多");
 }
 
@@ -1459,15 +1489,15 @@ void pp_store_draw_fullscreen_heatmap(pp_canvas_t *c, const pp_stats_overview_t 
     if (!c || !stats) return;
     pp_canvas_clear(c);
 
-    const int mx = 36, my = 48;
+    const int mx = 32, my = 44;
     const int bw = c->width - mx * 2;
     const int bh = c->height - my * 2;
     pp_canvas_stroke_rect(c, mx, my, bw, bh, 2, PP_GRAY_BLACK);
 
     const char *hdr = "墨简 · 阅读时光与 26 周热力图";
     int hw = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_LG, hdr);
-    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_LG, 1, 1, PP_GRAY_BLACK,
-                      (c->width - hw) / 2, my + 28, bw - 48, hdr);
+    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_LG, 1, 2, PP_GRAY_BLACK,
+                      (c->width - (hw < bw - 48 ? hw : bw - 48)) / 2, my + 24, bw - 48, hdr);
     pp_canvas_hline(c, mx + 24, my + 80, bw - 48, PP_GRAY_LIGHT);
 
     char stat_line[160];
@@ -1478,23 +1508,23 @@ void pp_store_draw_fullscreen_heatmap(pp_canvas_t *c, const pp_stats_overview_t 
              (unsigned)stats->current_streak,
              (unsigned)stats->active_days,
              (unsigned)stats->total_excerpts);
-    int sw = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, stat_line);
-    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, 0, 1, PP_GRAY_BLACK,
-                      (c->width - sw) / 2, my + 104, bw - 48, stat_line);
+    int sw = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, stat_line);
+    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 2, PP_GRAY_BLACK,
+                      (c->width - (sw < bw - 48 ? sw : bw - 48)) / 2, my + 102, bw - 48, stat_line);
 
-    int hbox_h = (c->height < 800) ? 240 : 320;
-    pp_store_draw_heatmap_box(c, mx + 24, my + 156, bw - 48, hbox_h, stats);
+    int hbox_h = (c->height < 800) ? 236 : 320;
+    pp_store_draw_heatmap_box(c, mx + 24, my + 150, bw - 48, hbox_h, stats);
 
     if (active_book_title && active_book_title[0]) {
         char bk[160];
         snprintf(bk, sizeof(bk), "正在品读：《%s》", active_book_title);
         int kw = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_MD, bk);
-        pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_MD, 1, 1, PP_GRAY_BLACK,
-                          (c->width - kw) / 2, my + 180 + hbox_h, bw - 48, bk);
+        pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_MD, 1, 2, PP_GRAY_BLACK,
+                          (c->width - (kw < bw - 48 ? kw : bw - 48)) / 2, my + 178 + hbox_h, bw - 48, bk);
     }
 
     const char *foot = "已休眠 · 短按右侧电源键继续阅读";
     int fw = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, foot);
-    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 1, PP_GRAY_DARK,
-                      (c->width - fw) / 2, my + bh - 44, bw - 48, foot);
+    pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 2, PP_GRAY_DARK,
+                      (c->width - (fw < bw - 48 ? fw : bw - 48)) / 2, my + bh - 48, bw - 48, foot);
 }

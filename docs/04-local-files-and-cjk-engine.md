@@ -21,6 +21,7 @@
 │   ├── xinhua_idiom_ci.pdict   # 预置转换自 pwxcoo/chinese-xinhua (汉字/词语/成语/古诗文典故)
 │   └── ecdict_mini.pdict       # 预置转换自 skywind3000/ECDICT (高频英汉释义与音标)
 ├── Lockscreen/                 # 【可选】放入半透明 PNG 签名/边框图层，供定格休眠叠加显示
+├── ReadingData/                # 【跨固件开放目录】遵循 ORD-1 规范的 progress.tsv、daily_stats.tsv（26周热力图）与 excerpts.jsonl
 ├── 读书摘录.md                 # 【自动生成】阅读中点击“摘录”自动按 Markdown 格式追加至此文件
 ├── .picopure/                  # 【隐藏系统目录】元数据与缓存，与用户书籍彻底隔离
 │   ├── config.json             # 全局字体版式、3组预设、全刷频率与休眠模式配置

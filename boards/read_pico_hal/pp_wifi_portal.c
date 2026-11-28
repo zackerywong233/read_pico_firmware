@@ -331,7 +331,7 @@ static esp_err_t handle_api_delete(httpd_req_t *req) {
 }
 
 static esp_err_t handle_api_clippings(httpd_req_t *req) {
-    touch_activity("正在导出读书摘录.md");
+    touch_activity("正在导出 读书摘录.md");
     httpd_resp_set_type(req, "text/markdown; charset=utf-8");
     FILE *f = fopen("/sdcard/读书摘录.md", "rb");
     if (!f) f = fopen("/lfs_state/读书摘录.md", "rb");
@@ -532,6 +532,8 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
         (void)esp_wifi_set_mode(WIFI_MODE_AP);
         (void)esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
         if (esp_wifi_start() != ESP_OK) {
+            (void)esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_cb);
+            (void)esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_cb);
             (void)esp_wifi_deinit();
             return false;
         }
@@ -542,6 +544,8 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
     }
 
     if (!start_http_server()) {
+        (void)esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_cb);
+        (void)esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_cb);
         (void)esp_wifi_stop();
         (void)esp_wifi_deinit();
         return false;

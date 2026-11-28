@@ -93,9 +93,11 @@ typedef struct {
     int16_t  caption_y;
 } pp_placed_image_t;
 
-/// 已排版单页上的脚注热区（自动外扩至 >= 48×48 px） / Expanded footnote tap target
+/// 已排版单页上的脚注热区（视觉外框精确包络角标字符，触控热区独立外扩至 >= 56×56 px）
+/// Inline footnote marker with exact visual bounds and expanded >=56x56px tap hitbox
 typedef struct {
     pp_rect_t hitbox;
+    pp_rect_t visual_rect;
     uint8_t   footnote_id;
 } pp_placed_footnote_t;
 

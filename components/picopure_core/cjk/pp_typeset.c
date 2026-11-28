@@ -173,27 +173,11 @@ static bool all_leading_ws(const uint32_t *cps, uint32_t limit) {
     return true;
 }
 
-static void emit_footnote_hitbox(pp_typeset_page_t *page, uint8_t fn_id,
-                                 int x0, int y0, int w, int h) {
-    // 合并同一脚注角标的连续字符，并向四周外扩确保热区 >= 48×48 px。
-    // Merge adjacent characters of the same marker and pad hitbox to >= 48x48 px.
-    for (uint8_t i = 0; i < page->footnote_count; ++i) {
-        if (page->footnotes[i].footnote_id == fn_id &&
-            y0 >= page->footnotes[i].hitbox.y - 12 &&
-            y0 <= page->footnotes[i].hitbox.y + page->footnotes[i].hitbox.h + 12) {
-            int right = x0 + w;
-            int old_r = page->footnotes[i].hitbox.x + page->footnotes[i].hitbox.w;
-            if (right > old_r) page->footnotes[i].hitbox.w = (int16_t)(right - page->footnotes[i].hitbox.x);
-            if (page->footnotes[i].hitbox.w < PP_FOOTNOTE_MIN_HIT) {
-                int pad = (PP_FOOTNOTE_MIN_HIT - page->footnotes[i].hitbox.w) / 2;
-                page->footnotes[i].hitbox.x = (int16_t)(page->footnotes[i].hitbox.x - pad);
-                page->footnotes[i].hitbox.w = PP_FOOTNOTE_MIN_HIT;
-            }
-            return;
-        }
-    }
-    if (page->footnote_count >= PP_PAGE_MAX_FOOTNOTES) return;
-    int bx = x0, by = y0, bw = w, bh = h;
+static void rebuild_footnote_hitbox(pp_placed_footnote_t *fn) {
+    int bx = fn->visual_rect.x;
+    int by = fn->visual_rect.y;
+    int bw = fn->visual_rect.w;
+    int bh = fn->visual_rect.h;
     if (bw < PP_FOOTNOTE_MIN_HIT) {
         bx -= (PP_FOOTNOTE_MIN_HIT - bw) / 2;
         bw = PP_FOOTNOTE_MIN_HIT;
@@ -202,11 +186,38 @@ static void emit_footnote_hitbox(pp_typeset_page_t *page, uint8_t fn_id,
         by -= (PP_FOOTNOTE_MIN_HIT - bh) / 2;
         bh = PP_FOOTNOTE_MIN_HIT;
     }
-    page->footnotes[page->footnote_count].footnote_id = fn_id;
-    page->footnotes[page->footnote_count].hitbox = (pp_rect_t){
-        (int16_t)bx, (int16_t)by, (int16_t)bw, (int16_t)bh
-    };
-    page->footnote_count++;
+    fn->hitbox = (pp_rect_t){ (int16_t)bx, (int16_t)by, (int16_t)bw, (int16_t)bh };
+}
+
+static void emit_footnote_hitbox(pp_typeset_page_t *page, uint8_t fn_id,
+                                 int x0, int y0, int w, int h) {
+    // 视觉外框 visual_rect 仅精确包络角标字符本身（杜绝下划线左溢覆盖前字），触控 hitbox 独立居中外扩。
+    // Keep visual_rect tightly bounded to the marker glyphs (preventing left underline overhang)
+    // while computing an independently centered >=56x56px touch hitbox.
+    for (uint8_t i = 0; i < page->footnote_count; ++i) {
+        pp_placed_footnote_t *fn = &page->footnotes[i];
+        if (fn->footnote_id == fn_id &&
+            y0 >= fn->visual_rect.y - 12 &&
+            y0 <= fn->visual_rect.y + fn->visual_rect.h + 12) {
+            int new_l = x0 < fn->visual_rect.x ? x0 : fn->visual_rect.x;
+            int old_r = fn->visual_rect.x + fn->visual_rect.w;
+            int new_r = (x0 + w) > old_r ? (x0 + w) : old_r;
+            int new_t = y0 < fn->visual_rect.y ? y0 : fn->visual_rect.y;
+            int old_b = fn->visual_rect.y + fn->visual_rect.h;
+            int new_b = (y0 + h) > old_b ? (y0 + h) : old_b;
+            fn->visual_rect = (pp_rect_t){
+                (int16_t)new_l, (int16_t)new_t,
+                (int16_t)(new_r - new_l), (int16_t)(new_b - new_t)
+            };
+            rebuild_footnote_hitbox(fn);
+            return;
+        }
+    }
+    if (page->footnote_count >= PP_PAGE_MAX_FOOTNOTES) return;
+    pp_placed_footnote_t *fn = &page->footnotes[page->footnote_count++];
+    fn->footnote_id = fn_id;
+    fn->visual_rect = (pp_rect_t){ (int16_t)x0, (int16_t)y0, (int16_t)w, (int16_t)h };
+    rebuild_footnote_hitbox(fn);
 }
 
 bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
@@ -219,7 +230,7 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
 
     const bool is_landscape = (canvas_w > canvas_h);
     const bool use_two_col  = is_landscape && cfg->landscape_two_column;
-    const int  footer_h     = cfg->style.show_footer ? 52 : 8;
+    const int  footer_h     = cfg->style.show_footer ? 58 : 8;
     const int  margin_h     = cfg->style.margin_h_px;
     const int  margin_v     = is_landscape ? 24 : cfg->style.margin_v_px;
     const int  body_top     = margin_v;
@@ -341,8 +352,8 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
             const pp_font_role_t role = is_heading ? PP_FONT_ROLE_HEADING : PP_FONT_ROLE_BODY;
             uint8_t fsize = cfg->style.font_size_px;
             if (is_heading) {
-                int hsz = ((int)fsize * 128 + 50) / 100;
-                if (hsz > 54) hsz = 54;
+                int hsz = ((int)fsize * 124 + 50) / 100;
+                if (hsz > 76) hsz = 76;
                 fsize = (uint8_t)hsz;
             }
             const int line_h = is_heading
@@ -583,8 +594,9 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
                     }
 
                     if (items[i].fn_id >= 0) {
+                        int vis_x = pen_x + items[i].draw_dx;
                         emit_footnote_hitbox(out_page, (uint8_t)items[i].fn_id,
-                                             pen_x, cur_y, items[i].adv, line_h);
+                                             vis_x, item_y, items[i].adv, item_sz);
                     }
                     pen_x += items[i].adv;
                 }
@@ -657,15 +669,18 @@ void pp_typeset_render_page_ex(pp_canvas_t *c, const pp_typeset_page_t *page,
             pp_canvas_stroke_rect(c, im->x, im->y, im->w, im->h, 1, PP_GRAY_BLACK);
             const char *ph = "[ 插图 · 轻触打开横屏高清视图 ]";
             int pw = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, ph);
-            pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, 0, 1, PP_GRAY_DARK,
+            pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, 0, 2, PP_GRAY_DARK,
                               im->x + ((int)im->w - pw) / 2, im->y + ((int)im->h - PP_UI_PX_BADGE) / 2,
                               im->w - 16, ph);
         }
         if (im->caption[0]) {
-            int cw = pp_font_measure_utf8(PP_FONT_ROLE_BODY, 22, im->caption);
-            int cx = cw < im->w ? (im->x + ((int)im->w - cw) / 2) : im->x;
-            pp_font_draw_utf8(c, PP_FONT_ROLE_BODY, 22, 0, cfg->style.contrast_mode,
-                              PP_GRAY_DARK, cx, im->caption_y, im->w, im->caption);
+            int max_cap_w = page->two_column_active ? (int)im->w : (c->width - (int)cfg->style.margin_h_px * 2);
+            if (max_cap_w < (int)im->w) max_cap_w = (int)im->w;
+            int cap_left = page->two_column_active ? (int)im->x : (int)cfg->style.margin_h_px;
+            int cw = pp_font_measure_utf8(PP_FONT_ROLE_BODY, PP_UI_PX_FOOTER, im->caption);
+            int cx = cw < max_cap_w ? (cap_left + (max_cap_w - cw) / 2) : cap_left;
+            pp_font_draw_utf8(c, PP_FONT_ROLE_BODY, PP_UI_PX_FOOTER, 0, 2,
+                              PP_GRAY_DARK, cx, im->caption_y, max_cap_w, im->caption);
         }
     }
 
@@ -712,11 +727,16 @@ void pp_typeset_render_page_ex(pp_canvas_t *c, const pp_typeset_page_t *page,
         }
     }
 
-    // 为页内脚注角标绘制醒目实线底边提示可点击。
-    // Underline inline footnote references so readers immediately recognize tappable markers.
+    // 为页内脚注角标绘制精确对齐的实线底边（严格以 visual_rect 为准，绝不向左溢出覆盖前文汉字）。
+    // Underline inline footnote references strictly using visual_rect so it never overhangs onto prior glyphs.
     for (uint8_t i = 0; i < page->footnote_count; ++i) {
-        const pp_rect_t *hb = &page->footnotes[i].hitbox;
-        pp_canvas_fill_rect(c, hb->x + 6, hb->y + hb->h - 8, hb->w - 12, 2, PP_GRAY_BLACK);
+        const pp_rect_t *vr = &page->footnotes[i].visual_rect;
+        int ux = vr->x + 1;
+        int uw = vr->w > 2 ? (vr->w - 2) : vr->w;
+        int uy = vr->y + vr->h + 2;
+        if (uw > 0) {
+            pp_canvas_fill_rect(c, ux, uy, uw, 2, PP_GRAY_BLACK);
+        }
     }
 }
 
@@ -903,8 +923,17 @@ size_t pp_typeset_extract_page_text(const pp_typeset_page_t *page, char *out_utf
 
 int pp_typeset_hit_glyph(const pp_typeset_page_t *page, int x, int y) {
     if (!page || page->glyph_count == 0) return -1;
+    // 优先命中字形实际渲染格内，再回退至 64px 半径内最近字心（兼容 24..64px 大字号）。
+    // Prefer direct glyph cell hit first, then fall back to nearest center within 64px.
+    for (uint16_t i = 0; i < page->glyph_count; ++i) {
+        const pp_placed_glyph_t *g = &page->glyphs[i];
+        if (x >= (int)g->x - 4 && x <= (int)g->x + (int)g->advance_w + 4 &&
+            y >= (int)g->y_top - 4 && y <= (int)g->y_top + (int)g->line_h + 4) {
+            return (int)i;
+        }
+    }
     int best_idx = -1;
-    int best_dist = 36 * 36;
+    int best_dist = 64 * 64;
     for (uint16_t i = 0; i < page->glyph_count; ++i) {
         const pp_placed_glyph_t *g = &page->glyphs[i];
         int cx = g->x + g->advance_w / 2;

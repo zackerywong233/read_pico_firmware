@@ -307,6 +307,8 @@ static bool test_clreq_cjk_typesetter(void) {
 
     pp_config_t cfg;
     pp_config_set_defaults(&cfg);
+    T_ASSERT(cfg.style.font_size_px == PP_BODY_FONT_DEF_PX && cfg.style.font_size_px == 44,
+             "factory default body font size is 44px");
 
     // 单元断言 CLReq 核心规则谓词
     T_ASSERT(pp_cjk_is_line_start_forbidden(0xFF0CU) && pp_cjk_is_line_start_forbidden(0x3002U),
@@ -502,6 +504,8 @@ static bool test_txt_and_epub_engines(void) {
 
     pp_config_t cfg;
     pp_config_set_defaults(&cfg);
+    T_ASSERT(cfg.style.font_size_px == PP_BODY_FONT_DEF_PX && cfg.style.font_size_px == 44,
+             "factory default body font size is 44px");
 
     // A. 生成包含多章与硬回车断行的测试 TXT 小说
     char books_dir[320], txt_path[360];
@@ -565,7 +569,21 @@ static bool test_txt_and_epub_engines(void) {
             saw_footnote = true;
             T_ASSERT(pg0.footnotes[0].hitbox.w >= PP_FOOTNOTE_MIN_HIT &&
                      pg0.footnotes[0].hitbox.h >= PP_FOOTNOTE_MIN_HIT,
-                     "EPUB footnote hitbox >= 48x48 px");
+                     "EPUB footnote hitbox >= 56x56 px");
+            // 验证脚注视觉下划线矩形 visual_rect 严格贴合角标起点，绝不向左越界覆盖左侧正文字符！
+            // Verify footnote visual_rect aligns tightly with marker glyphs without left overhang.
+            T_ASSERT(pg0.footnotes[0].visual_rect.w > 0 &&
+                     pg0.footnotes[0].visual_rect.x >= pg0.footnotes[0].hitbox.x,
+                     "EPUB footnote visual_rect does not overhang left of hitbox");
+            for (uint16_t gi = 0; gi < pg0.glyph_count; ++gi) {
+                if (pg0.glyphs[gi].codepoint == '[' &&
+                    pg0.glyphs[gi].y_top >= pg0.footnotes[0].visual_rect.y - 6 &&
+                    pg0.glyphs[gi].y_top <= pg0.footnotes[0].visual_rect.y + 6) {
+                    T_ASSERT(pg0.footnotes[0].visual_rect.x >= pg0.glyphs[gi].x - 1,
+                             "EPUB footnote underline starts at '[' without bleeding left");
+                    break;
+                }
+            }
             const char *fn_txt = pp_book_get_footnote(epub, pg0.footnotes[0].footnote_id);
             T_ASSERT(fn_txt != NULL && strlen(fn_txt) > 10,
                      "EPUB inline footnote resolved body text without leaving page");
@@ -649,6 +667,8 @@ static bool test_offline_dictionary(void) {
     // 排版包含成语“暮色四合”与英文复数“books”的页面
     pp_config_t cfg;
     pp_config_set_defaults(&cfg);
+    T_ASSERT(cfg.style.font_size_px == PP_BODY_FONT_DEF_PX && cfg.style.font_size_px == 44,
+             "factory default body font size is 44px");
     const char *sent = "庭前暮色四合，案头摆着两本books静候翻阅。";
     uint32_t cps[128], offs[128];
     size_t nc = decode_all_cps(PP_ENC_UTF8, (const uint8_t *)sent, strlen(sent), cps, offs, 128);
@@ -780,7 +800,7 @@ static bool test_full_ui_state_machine(void) {
     // 2. 阅读页短按 KEY2 呼出阅读半屏快捷菜单 -> 打开字体精调面板 -> 验证长按 KEY2 全局逃生直返书架！
     send_key(HAL_KEY_2, false);
     T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU, "KEY2 short opens PP_VIEW_READER_MENU");
-    send_tap(340, 990); // Row 3: 字体与版式精调面板 (my=760 -> r1=774..850, r2=864..940, r3=954..1030)
+    send_tap(340, 1075); // Row 3: 字体与版式精调面板 (my=808 -> r0=870, r1=956, r2=1042..1116)
     T_ASSERT(pp_app_current_view() == PP_VIEW_FONT_SETTINGS, "opened PP_VIEW_FONT_SETTINGS");
 
     send_key(HAL_KEY_2, true); // 全局逃生红线！
@@ -794,7 +814,7 @@ static bool test_full_ui_state_machine(void) {
     T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "top-left back returns to Library");
 
     send_key(HAL_KEY_2, true);
-    send_tap(200, 120); // Settings Row 0 left: 无线扫码传书
+    send_tap(180, 195); // Settings Row 0 left button: [手机扫码传书] (x=32..334, y=162..230)
     T_ASSERT(pp_app_current_view() == PP_VIEW_WIFI_TRANSFER && s_mock_portal_active,
              "entered PP_VIEW_WIFI_TRANSFER and started on-demand Wi-Fi");
 
@@ -806,7 +826,7 @@ static bool test_full_ui_state_machine(void) {
 
     // 测试电脑 USB-C 免拔卡 U 盘模式与拔线安全重挂载恢复
     send_key(HAL_KEY_2, true);
-    send_tap(600, 120); // Settings Row 0 right: USB U 盘模式
+    send_tap(500, 195); // Settings Row 0 right button: [USB U 盘模式] (x=350..652, y=162..230)
     T_ASSERT(pp_app_current_view() == PP_VIEW_USB_MSC && s_mock_msc_active,
              "entered PP_VIEW_USB_MSC and mounted TinyUSB MSC");
     hal_input_event_t unplug_ev = { .type = INPUT_EVT_USB_UNPLUGGED };
@@ -1035,6 +1055,8 @@ static bool test_extended_ebook_formats(void) {
 
     pp_config_t cfg;
     pp_config_set_defaults(&cfg);
+    T_ASSERT(cfg.style.font_size_px == PP_BODY_FONT_DEF_PX && cfg.style.font_size_px == 44,
+             "factory default body font size is 44px");
 
     char books_dir[320];
     snprintf(books_dir, sizeof(books_dir), "%s/Books", s_sdcard_root);
@@ -1261,6 +1283,8 @@ static bool test_smart_excerpt_and_stats_views(void) {
 
     pp_config_t cfg;
     pp_config_set_defaults(&cfg);
+    T_ASSERT(cfg.style.font_size_px == PP_BODY_FONT_DEF_PX && cfg.style.font_size_px == 44,
+             "factory default body font size is 44px");
     const char *para = "“春风吹又生。”野火烧不尽！远芳侵古道，晴翠接荒城。";
     uint32_t cps[128], offs[128];
     size_t nc = decode_all_cps(PP_ENC_UTF8, (const uint8_t *)para, strlen(para), cps, offs, 128);
@@ -1311,7 +1335,7 @@ static bool test_smart_excerpt_and_stats_views(void) {
     // 呼出阅读菜单 -> 点击第 4 排第 2 列 [摘录] 打开智能选句浮层
     send_key(HAL_KEY_2, false);
     T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU, "opened PP_VIEW_READER_MENU");
-    send_tap(200, 1080); // Row 4 col 1: [摘录]
+    send_tap(200, 1160); // Row 4 col 1: [摘录] (y=1128..1202)
     T_ASSERT(pp_app_current_view() == PP_VIEW_EXCERPT_POPOVER, "opened PP_VIEW_EXCERPT_POPOVER");
 
     // 按 KEY3 切换下一句，按 KEY2 确认保存金句摘录
@@ -1325,14 +1349,14 @@ static bool test_smart_excerpt_and_stats_views(void) {
 
     // 重新打开智能选句浮层 -> 点击左下角 [摘录簿 (1)] 进入 PP_VIEW_READING_STATS
     send_key(HAL_KEY_2, false);
-    send_tap(200, 1080);
+    send_tap(200, 1160);
     T_ASSERT(pp_app_current_view() == PP_VIEW_EXCERPT_POPOVER, "re-opened excerpt popover");
-    send_tap(100, 1180); // [摘录簿 (1)]
+    send_tap(100, 1175); // [摘录簿 (1)] (exc_row2_y=1146..1202)
     T_ASSERT(pp_app_current_view() == PP_VIEW_READING_STATS, "entered PP_VIEW_READING_STATS notebook tab");
 
     // 切换至页签 1 (阅读记录与热力图) -> 点击右下角 [设为休眠锁屏热力图] -> 短按电源键锁屏验证
-    send_tap(160, 100);
-    send_tap(540, 1180);
+    send_tap(160, 108);
+    send_tap(540, 1175);
     T_ASSERT(pp_app_config()->sleep_screen_style == PP_SLEEP_READING_HEATMAP,
              "configured 26-week reading heatmap as lockscreen style");
     send_key(HAL_KEY_POWER, false);
@@ -1340,6 +1364,175 @@ static bool test_smart_excerpt_and_stats_views(void) {
              "entered PP_VIEW_SLEEP with 26-week reading heatmap lockscreen");
     send_key(HAL_KEY_POWER, false);
     T_ASSERT(pp_app_current_view() == PP_VIEW_READING_STATS, "woke back from heatmap lockscreen");
+
+    pp_app_shutdown();
+    return true;
+}
+
+/* ---- 11. 真机反馈缺陷专项回归：预置书库开机、分页、确定性双签查词摘录与设置页 ---- */
+
+static void send_long_touch(uint16_t x, uint16_t y) {
+    s_mock_now_ms += 100;
+    hal_input_event_t ev = { .type = INPUT_EVT_TOUCH_LONG, .x = x, .y = y };
+    pp_app_step_event(&ev);
+}
+
+static bool test_hardware_ux_regressions(void) {
+    printf("[11/11] Testing TF pre-populated boot, Library pagination, Dict/Excerpt tabs & Settings buttons...\n");
+
+    char cmd[600];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'/* '%s'/* '%s'/.picopure", s_state_root, s_sdcard_root, s_sdcard_root);
+    (void)system(cmd);
+    s_mock_sd_mounted  = true;
+    s_mock_batt_pct    = 88;
+    s_mock_deep_slept  = false;
+    s_mock_powered_off = false;
+    hal_display_init(-1620);
+
+    // 1. 在 TF 卡 /Books 预先放入 12 本书籍与 1 个子目录，模拟插入已有书籍 TF 卡的首次开机
+    char books_dir[320], sub_dir[360];
+    snprintf(books_dir, sizeof(books_dir), "%s/Books", s_sdcard_root);
+    snprintf(sub_dir,   sizeof(sub_dir),   "%s/历史传记", books_dir);
+    mkdir_p(sub_dir);
+    for (int i = 1; i <= 11; ++i) {
+        char p[384];
+        snprintf(p, sizeof(p), "%s/book_%02d.txt", books_dir, i);
+        FILE *f = fopen(p, "wb");
+        T_ASSERT(f != NULL, "create pre-populated TF book");
+        fprintf(f, "第1章 测试卷 %d\n墨简在预置 TF 卡书库下应秒速稳定启动，不卡死不重启。第二句用于测试长按查词与切换摘录。\n\n第三句段落也应被准确命中。\n", i);
+        fclose(f);
+    }
+    char sub_book[384];
+    snprintf(sub_book, sizeof(sub_book), "%s/shiji.txt", sub_dir);
+    FILE *fs = fopen(sub_book, "wb");
+    T_ASSERT(fs != NULL, "create subdir book");
+    fprintf(fs, "太史公曰：史记测试内容。\n");
+    fclose(fs);
+
+    pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
+    T_ASSERT(pp_app_init(&opts), "pp_app_init succeeds with pre-populated TF /Books");
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "pre-populated TF card boots cleanly to PP_VIEW_LIBRARY");
+
+    // 2. 书架底栏 [下一页 ▶] 与 [◀ 上一页] 翻页，以及顶栏 [设置] 与 [阅读记录] 按钮
+    send_tap(590, 1176); // 底栏右侧 [下一页 ▶]
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "Library bottom-right taps Next Page cleanly");
+    send_tap(100, 1176); // 底栏左侧 [◀ 上一页]
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "Library bottom-left taps Prev Page cleanly");
+
+    send_tap(400, 36); // 顶栏 [阅读记录] (x=336..472)
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READING_STATS, "Library top-bar [阅读记录] enters stats");
+    send_tap(40, 36); // 返回书架
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "Stats top-left returns to Library");
+
+    send_tap(526, 36); // 顶栏 [设置] (x=482..570)
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "Library top-bar [设置] enters Settings");
+
+    // 3. 设置页 Row 5 [本地离线升级] 无 update.bin 时必须停留设置页，绝不跳回正文！
+    send_tap(500, 1096); // Row 5 right button: [本地离线升级] (x=350..652, y=1062..1130)
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS,
+             "Settings OTA button stays on PP_VIEW_SETTINGS when update.bin is absent");
+
+    // 设置页 Row 5 [重看上手导览] 弹出导览后，关闭必须返回设置页（不跳转正文）！
+    send_tap(180, 1096); // Row 5 left button: [重看上手导览] (x=32..334, y=1062..1130)
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "Settings guide replay keeps PP_VIEW_SETTINGS");
+    send_tap(340, 600); // 关闭导览
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "Dismissing guide replay returns cleanly to Settings");
+
+    // 设置页底栏 [开源致谢] 弹出引用项目致谢卡，关闭后保持在设置页；同样支持三键切焦点打开
+    send_tap(596, 1184); // Footer right button: [开源致谢] (x=528..664, y=1161..1207)
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "Settings credits button opens overlay on PP_VIEW_SETTINGS");
+    send_tap(340, 600); // 轻触任意处关闭致谢卡
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "Dismissing credits overlay returns cleanly to Settings");
+    send_key(HAL_KEY_2, false); // 当前焦点仍在底栏致谢按钮 (idx=6)，短按 KEY2 也可重新呼出
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "KEY2 on credits focus reopens credits overlay");
+    send_key(HAL_KEY_3, false); // 任意键关闭致谢卡
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "Any key dismisses credits overlay cleanly");
+
+    // 设置页 Row 0 [USB U 盘模式] 在无 TF 卡时必须停留设置页，绝不踢出！
+    s_mock_sd_mounted = false;
+    send_tap(500, 195); // Row 0 right button: [USB U 盘模式]
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS && !s_mock_msc_active,
+             "Settings USB MSC stays on Settings with toast when TF card is absent");
+    s_mock_sd_mounted = true;
+
+    send_tap(40, 36); // 返回书架
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "Settings returns to Library");
+
+    // 4. 打开第一本书（row 1 为 book_01.txt，row 0 为 [目录] 历史传记），验证确定性长按查词/摘录双签浮层！
+    send_tap(300, 260); // Row 1: book_01.txt
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "opened book_01.txt from Library");
+
+    // 长按正文（book_01.txt 中的字不在内置小词典中）-> 仍必须 100% 确定性打开 PP_VIEW_DICT_POPOVER！
+    send_long_touch(200, 210);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_DICT_POPOVER,
+             "Long-press deterministically opens PP_VIEW_DICT_POPOVER even on dictionary miss");
+
+    // 点击顶部「摘录此句」页签 (py=1216-436=780, tab_excerpt x=200..372, y=790..836)
+    send_tap(280, 812);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_EXCERPT_POPOVER,
+             "Tapping [摘录此句] tab switches deterministically to PP_VIEW_EXCERPT_POPOVER");
+
+    // 再点顶部「离线查词」页签 (py=1216-472=744, tab_dict x=20..192, y=754..800)
+    send_tap(100, 775);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_DICT_POPOVER,
+             "Tapping [离线查词] tab switches cleanly back to PP_VIEW_DICT_POPOVER");
+
+    // 点右上角 [×] 关闭浮层 (x=606..664, y=790..836)
+    send_tap(635, 812);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "Tapping [×] closes lookup popover back to Reader");
+
+    // 5. 验证长按 KEY2 逃生回书架后，紧随其后的防回弹短按不会误重新打开手札或书籍！
+    send_key(HAL_KEY_2, true);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "KEY2 long returns from Reader to Library");
+    send_key(HAL_KEY_2, false); // 100ms 内的电容回弹短按应被屏蔽
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY,
+             "Accidental KEY2 short bounce within 350ms does NOT reopen book/guide");
+
+    // 6. 验证 pp_font_draw_utf8 对刚好放得下的字符串不再被误截断成省略号
+    {
+        const char *fit_str = "第 1 / 1 页 (3 章)";
+        int exact_w = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, fit_str);
+        pp_canvas_t c;
+        T_ASSERT(pp_canvas_begin(&c), "canvas begin for exact-fit draw test");
+        int drawn_fit = pp_font_draw_utf8(&c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 2,
+                                          PP_GRAY_BLACK, 20, 20, exact_w, fit_str);
+        int drawn_cut = pp_font_draw_utf8(&c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 2,
+                                          PP_GRAY_BLACK, 20, 60, exact_w - 24, fit_str);
+        T_ASSERT(drawn_fit == exact_w, "pp_font_draw_utf8 renders exact-fit string completely without ellipsis");
+        T_ASSERT(drawn_cut < exact_w, "pp_font_draw_utf8 still truncates genuinely overflowing strings");
+    }
+
+    // 7. 验证横屏字体面板 Tab 2 第 5 行可完整切换「横屏分栏与底栏」且「恢复默认」完整复原
+    send_tap(300, 260); // 重新打开 book_01.txt
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "re-opened book_01.txt for font panel check");
+    send_key(HAL_KEY_2, false); // 呼出阅读快捷浮层
+    send_tap(500, 975);         // 切换至 90° 横屏 (row_y[1]=956..1030, r2_ori x=354..660)
+    T_ASSERT(pp_app_config()->orientation == EPD_ORIENT_90_LANDSCAPE_R, "switched to 90 deg landscape");
+    send_tap(600, 565);         // 进入横屏字体与版式精调面板 (row_y[2]=536..596)
+    T_ASSERT(pp_app_current_view() == PP_VIEW_FONT_SETTINGS, "entered landscape font settings");
+    send_tap(900, 255);         // 切至 Tab 2: 间距与预设 (tab_y=232..284)
+    // 连点 2 次第 5 行 (rows_top=290, preset_y=614, row 4 y=549..614): 1次关双栏, 2次开双栏并切底栏隐藏
+    send_tap(600, 580);
+    T_ASSERT(!pp_app_config()->landscape_two_column, "landscape row4 tap 1 toggles 2-col off");
+    send_tap(600, 580);
+    send_tap(100, 30);          // 顶栏左侧 [◀ 应用并返回]
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER &&
+             pp_app_config()->landscape_two_column &&
+             !pp_app_config()->style.show_footer,
+             "landscape row4 tap 2 toggles 2-col back on & hides footer");
+
+    // 重进字体面板修改插图模式后点 [恢复默认]，确认彻底复原
+    send_key(HAL_KEY_2, false);
+    send_tap(600, 565);
+    send_tap(300, 255);         // Tab 1: 字体与黑度
+    send_tap(600, 580);         // Row 4: 页面插图 -> 黑白网点速刷
+    T_ASSERT(pp_app_config()->epub_image_mode == PP_EPUB_IMG_BW_HALFTONE, "changed epub_image_mode");
+    send_tap(1020, 30);         // 顶栏 [恢复默认] (x=1216-116-128=972..1100)
+    send_tap(100, 30);          // 应用并返回
+    T_ASSERT(pp_app_config()->epub_image_mode == PP_EPUB_IMG_AUTO_GRAY16 &&
+             pp_app_config()->style.show_footer &&
+             pp_app_config()->active_preset == 0,
+             "font panel Reset Default restores image mode, footer & active preset cleanly");
 
     pp_app_shutdown();
     return true;
@@ -1369,6 +1562,7 @@ int main(void) {
     ok = ok && test_extended_ebook_formats();
     ok = ok && test_ord1_cross_firmware_and_heatmap();
     ok = ok && test_smart_excerpt_and_stats_views();
+    ok = ok && test_hardware_ux_regressions();
 
     char cleanup[320];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", base);

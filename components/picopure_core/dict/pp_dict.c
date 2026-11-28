@@ -155,25 +155,48 @@ static bool open_stardict_triplet(loaded_dict_t *slot, const char *ifo_path) {
         return false;
     }
 
+    const size_t io_cap = 8192U;
+    uint8_t *io_buf = (uint8_t *)hal_psram_alloc(io_cap);
+    if (!io_buf) {
+        hal_psram_free(offs);
+        fclose(f_idx);
+        fclose(f_dict);
+        return false;
+    }
+
     uint32_t actual = 0;
     uint32_t cur_pos = 0;
-    int ch;
+    uint32_t meta_bytes = bits64 ? 12U : 8U;
+    size_t buf_pos = 0, buf_len = 0;
+    int skip_rem = 0;
+    bool in_word = true;
+
     while (actual < wordcount) {
-        offs[actual] = cur_pos;
-        int wlen = 0;
-        while ((ch = fgetc(f_idx)) != EOF && ch != 0) {
-            wlen++;
-            cur_pos++;
+        if (buf_pos >= buf_len) {
+            buf_len = fread(io_buf, 1, io_cap, f_idx);
+            buf_pos = 0;
+            if (buf_len == 0) break;
         }
-        if (ch == EOF) break;
-        cur_pos++; // NUL terminator
-        uint32_t meta_bytes = bits64 ? 12U : 8U;
-        uint8_t skip[12];
-        if (fread(skip, 1, meta_bytes, f_idx) != meta_bytes) break;
-        cur_pos += meta_bytes;
-        (void)wlen;
-        actual++;
+        uint8_t b = io_buf[buf_pos++];
+        if (skip_rem > 0) {
+            cur_pos++;
+            skip_rem--;
+            if (skip_rem == 0) {
+                actual++;
+                in_word = true;
+            }
+            continue;
+        }
+        if (in_word) {
+            offs[actual] = cur_pos;
+            in_word = false;
+        }
+        cur_pos++;
+        if (b == 0) {
+            skip_rem = (int)meta_bytes;
+        }
     }
+    hal_psram_free(io_buf);
     if (actual == 0) {
         hal_psram_free(offs);
         fclose(f_idx);

@@ -64,7 +64,7 @@ pre{background:#f2f1ec;padding:10px;border-radius:5px;font-size:12.5px;white-spa
         📤 上传文件<input type="file" id="fileIn" multiple hidden onchange="uploadFiles(this.files)">
       </label>
     </div>
-    <div class="sub" id="upStatus">支持 TXT / EPUB / MD / MOBI·AZW / FB2 / CBZ / HTML / RTF 书籍、TTF/OTF/TTC 字体、.pdict/StarDict 词典</div>
+    <div class="sub" id="upStatus">支持 TXT / EPUB / MD / MOBI / AZW / FB2 / CBZ / HTML / RTF 书籍、TTF / OTF / TTC 字体、.pdict / StarDict 词典</div>
     <div class="prog" id="progBox"><div id="progBar"></div></div>
   </div>
   <div class="card" id="listBox">加载目录中...</div>
@@ -91,7 +91,7 @@ pre{background:#f2f1ec;padding:10px;border-radius:5px;font-size:12.5px;white-spa
   </div>
   <div class="card">
     <strong style="display:block;margin-bottom:8px">📶 保存家庭局域网 Wi-Fi（下次免切热点直连）</strong>
-    <input type="text" id="ssid" placeholder="家庭 Wi-Fi 名称 (2.4GHz SSID)">
+    <input type="text" id="ssid" placeholder="家庭 Wi-Fi 名称 (2.4 GHz SSID)">
     <input type="password" id="pwd" placeholder="Wi-Fi 密码">
     <button class="on" style="width:100%" onclick="saveWifi()">保存凭证至设备</button>
     <div class="sub" id="wifiMsg" style="margin-top:6px"></div>

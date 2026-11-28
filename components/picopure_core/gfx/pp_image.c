@@ -223,7 +223,8 @@ static void compute_aspect_fit(uint16_t src_w, uint16_t src_h,
 // Histogram endpoint stretch + S-curve contrast LUT tailored for narrow-DR E-Ink panels.
 static void enhance_eink_contrast(uint8_t *gray, size_t count) {
     if (!gray || count < 16) return;
-    uint32_t hist[256] = { 0 };
+    uint32_t *hist = (uint32_t *)hal_psram_alloc(256U * sizeof(uint32_t));
+    if (!hist) return;
     for (size_t i = 0; i < count; ++i) hist[gray[i]]++;
 
     uint32_t cut = (uint32_t)(count / 100U); // 1% percentile clip
@@ -238,6 +239,7 @@ static void enhance_eink_contrast(uint8_t *gray, size_t count) {
         acc += hist[i];
         if (acc > cut) { hi = i; break; }
     }
+    hal_psram_free(hist);
     if (hi - lo < 40) { lo = 0; hi = 255; }
 
     uint8_t lut[256];

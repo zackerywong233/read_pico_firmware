@@ -627,7 +627,7 @@ int main(int argc, char **argv) {
         ensure_dir_p(s_sdcard_dir);
         snprintf(sub, sizeof(sub), "%s/Books", s_sdcard_dir); ensure_dir_p(sub);
         snprintf(sub, sizeof(sub), "%s/Fonts", s_sdcard_dir); ensure_dir_p(sub);
-        snprintf(sub, sizeof(sub), "%s/Dict",  s_sdcard_dir); ensure_dir_p(sub);
+        snprintf(sub, sizeof(sub), "%s/Dicts", s_sdcard_dir); ensure_dir_p(sub);
     }
     if (s_dump_dir[0]) ensure_dir_p(s_dump_dir);
 

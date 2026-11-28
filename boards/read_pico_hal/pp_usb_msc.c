@@ -67,8 +67,9 @@ static sdmmc_card_t *init_raw_sdmmc_card(void) {
         return NULL;
     }
     esp_err_t err = sdmmc_card_init(&host, card);
-    if (err == ESP_ERR_TIMEOUT) {
-        vTaskDelay(pdMS_TO_TICKS(200));
+    if (err != ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(150));
+        host.max_freq_khz = SDMMC_FREQ_DEFAULT;
         err = sdmmc_card_init(&host, card);
     }
     if (err != ESP_OK) {

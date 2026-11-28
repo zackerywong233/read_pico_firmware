@@ -125,6 +125,7 @@ static int             s_entry_count = 0;
 /* ---- 2MB 4bpp 字形位图环形哈希缓存池 / 2MB 4bpp Glyph Bitmap Cache ---- */
 
 #define GLYPH_HASH_BUCKETS 4096U
+#define RASTER_PLANE_BYTES (128U * 128U)
 
 typedef struct {
     uint32_t codepoint;
@@ -142,11 +143,12 @@ typedef struct {
     uint32_t generation;
 } glyph_cache_node_t;
 
-static glyph_cache_node_t *s_hash_nodes = NULL;
-static uint8_t            *s_pixel_pool = NULL;
-static size_t              s_pixel_cap  = 0;
-static size_t              s_pixel_used = 0;
-static uint32_t            s_cache_gen  = 1;
+static glyph_cache_node_t *s_hash_nodes     = NULL;
+static uint8_t            *s_pixel_pool     = NULL;
+static size_t              s_pixel_cap      = 0;
+static size_t              s_pixel_used     = 0;
+static uint32_t            s_cache_gen      = 1;
+static uint8_t            *s_raster_scratch = NULL; ///< 常驻 PSRAM 的 32KB 光栅化双平面工作区（零栈占用） / Persistent 32KB PSRAM raster scratch
 static uint8_t             s_gamma_lut[4][256];
 
 static void build_gamma_luts(void) {
@@ -665,9 +667,16 @@ bool pp_font_init(pp_psram_arenas_t *arenas) {
     s_pixel_used = 0;
     s_cache_gen  = 1;
 
+    if (!s_raster_scratch) {
+        s_raster_scratch = (uint8_t *)hal_psram_alloc(2U * RASTER_PLANE_BYTES);
+        if (!s_raster_scratch) return false;
+    }
+
     char builtin_path[PP_MAX_PATH];
     snprintf(builtin_path, sizeof(builtin_path), "%s/builtin_subset.ttf", hal_assets_root());
     if (!load_slot_from_path(&s_slots[SLOT_BUILTIN], builtin_path, 0, NULL, 0, true)) {
+        hal_psram_free(s_raster_scratch);
+        s_raster_scratch = NULL;
         return false;
     }
 
@@ -681,6 +690,10 @@ bool pp_font_init(pp_psram_arenas_t *arenas) {
 void pp_font_shutdown(void) {
     for (int i = 0; i < SLOT_COUNT; ++i) {
         close_slot(&s_slots[i]);
+    }
+    if (s_raster_scratch) {
+        hal_psram_free(s_raster_scratch);
+        s_raster_scratch = NULL;
     }
 }
 
@@ -839,7 +852,14 @@ int pp_font_get_ascent(pp_font_role_t role, uint8_t font_size_px) {
     return px > 0 ? px : (font_size_px * 4) / 5;
 }
 
+static bool is_zero_width_cp(uint32_t cp) {
+    return (cp >= 0x200BU && cp <= 0x200FU) ||
+           (cp >= 0xFE00U && cp <= 0xFE0FU) ||
+           cp == 0xFEFFU;
+}
+
 int pp_font_measure_advance(pp_font_role_t role, uint8_t font_size_px, uint32_t codepoint) {
+    if (is_zero_width_cp(codepoint)) return 0;
     if (codepoint == 0x3000U) return font_size_px; // 全角空格精确 1em / Fullwidth ideographic space
     if (codepoint == ' ') return (font_size_px * 33 + 50) / 100;
 
@@ -870,6 +890,10 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
                        uint8_t weight_level, uint8_t contrast_mode,
                        uint32_t codepoint, pp_glyph_t *out_glyph) {
     if (!out_glyph) return false;
+    if (is_zero_width_cp(codepoint)) {
+        memset(out_glyph, 0, sizeof(*out_glyph));
+        return true;
+    }
     if (weight_level > 3) weight_level = 3;
     if (contrast_mode > 3) contrast_mode = 3;
     if (role == PP_FONT_ROLE_HEADING && weight_level < 2) {
@@ -944,8 +968,15 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
     const int dst_w   = raw_w + extra_w;
     const int dst_h   = raw_h + extra_h;
 
-    uint8_t src_alpha[128 * 128];
-    uint8_t bold_alpha[128 * 128];
+    if (!s_raster_scratch) {
+        memset(out_glyph, 0, sizeof(*out_glyph));
+        out_glyph->advance_x = (uint8_t)adv_px;
+        return true;
+    }
+    // 使用常驻 PSRAM 工作平面替代 32KB 局部栈数组，杜绝深层 UI 视图栈溢出重启。
+    // Use persistent PSRAM planes instead of 32KB stack arrays to prevent main-stack overflow.
+    uint8_t *src_alpha  = s_raster_scratch;
+    uint8_t *bold_alpha = s_raster_scratch + RASTER_PLANE_BYTES;
     memset(src_alpha, 0, (size_t)dst_w * dst_h);
     stbtt_MakeGlyphBitmap(&slot->info, src_alpha, raw_w, raw_h, dst_w, scale, scale, rast_glyph);
 
@@ -1087,6 +1118,9 @@ int pp_font_draw_utf8(pp_canvas_t *c, pp_font_role_t role, uint8_t font_size_px,
     const int baseline = y_top + ascent;
     const int ellipsis_w = pp_font_measure_advance(role, font_size_px, 0x2026U);
     const int limit = max_width_px > 0 ? max_width_px : (c->width - x);
+    // 仅当整串文本真实超宽时才预留省略号宽度，杜绝刚好放得下的字符串末尾被误砍成 "…"。
+    // Only reserve ellipsis width when the full string exceeds limit; never truncate strings that fit.
+    const bool needs_ellipsis = (pp_font_measure_utf8(role, font_size_px, utf8) > limit);
 
     int cur_w = 0;
     const char *p = utf8;
@@ -1096,7 +1130,7 @@ int pp_font_draw_utf8(pp_canvas_t *c, pp_font_role_t role, uint8_t font_size_px,
         if (!cp) break;
         int adv = pp_font_measure_advance(role, font_size_px, cp);
 
-        if (*p && cur_w + adv + ellipsis_w > limit && cur_w > 0) {
+        if (needs_ellipsis && *p && cur_w + adv + ellipsis_w > limit && cur_w > 0) {
             pp_glyph_t eg;
             if (pp_font_get_glyph(role, font_size_px, weight_level, contrast_mode, 0x2026U, &eg)) {
                 blend_glyph_to_canvas(c, x + cur_w, baseline, &eg, fg_gray4);

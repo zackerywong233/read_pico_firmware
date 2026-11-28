@@ -67,12 +67,12 @@ static void fill_info(read_pico_sd_info_t* info, esp_err_t mount_err) {
 
     info->mounted = true;
     info->needs_format = false;
+    info->error = ESP_OK;
     strlcpy(info->name, card->cid.name, sizeof(info->name));
     info->capacity_bytes = (uint64_t)card->csd.capacity * card->csd.sector_size;
-    uint64_t total_bytes = 0;
-    info->error = esp_vfs_fat_info(
-        SD_MOUNT_POINT, &total_bytes, &info->free_bytes
-    );
+    // 开机挂载期不调用 esp_vfs_fat_info (f_getfree)，避免脏 FSInfo 大容量 FAT32 卡整盘扫描阻塞启动数秒。
+    // Skip esp_vfs_fat_info (f_getfree) at mount so dirty-FSInfo FAT32 cards never stall boot for seconds.
+    info->free_bytes = 0;
 }
 
 static void ensure_font_dirs(void) {
@@ -110,18 +110,19 @@ static esp_err_t mount_card(bool format_if_failed) {
 
     const esp_vfs_fat_sdmmc_mount_config_t mount_config = {
         .format_if_mount_failed = format_if_failed,
-        .max_files = 8,
+        .max_files = 16,
         .allocation_unit_size = 16 * 1024,
     };
 
     esp_err_t err = esp_vfs_fat_sdmmc_mount(
         SD_MOUNT_POINT, &host, &slot, &mount_config, &card
     );
-    // 上电后首次时钟协商常超时，等卡就绪再挂一次。
-    // / First clock negotiate after power-up often times out; wait and remount.
-    if (err == ESP_ERR_TIMEOUT) {
+    // 若 40 MHz 首次协商超时或部分 TF 卡信号裕量不足，回退至稳定的 20 MHz 默认时钟再挂一次。
+    // If 40 MHz high-speed mount fails or times out, fall back to reliable 20 MHz default clock.
+    if (err != ESP_OK) {
         card = NULL;
-        vTaskDelay(pdMS_TO_TICKS(200));
+        vTaskDelay(pdMS_TO_TICKS(150));
+        host.max_freq_khz = SDMMC_FREQ_DEFAULT;
         err = esp_vfs_fat_sdmmc_mount(
             SD_MOUNT_POINT, &host, &slot, &mount_config, &card
         );
@@ -195,7 +196,7 @@ esp_err_t read_pico_sd_start_probe(void) {
     portEXIT_CRITICAL(&state_lock);
     if (!start) return err;
     BaseType_t created = xTaskCreate(
-        probe_task, "sd_probe", 4096, NULL, 5, NULL
+        probe_task, "sd_probe", 8192, NULL, 4, NULL
     );
     if (created != pdPASS) {
         portENTER_CRITICAL(&state_lock);
