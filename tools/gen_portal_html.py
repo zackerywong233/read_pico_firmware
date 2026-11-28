@@ -16,7 +16,7 @@ PORTAL_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>墨简 PicoPure · 无线文件管理</title>
+<title>小纸 Pico · 墨简 (PicoPure) 无线传书</title>
 <style>
 :root{--bg:#f6f5f1;--card:#fff;--ink:#181818;--sub:#666;--bd:#d8d5cc}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -43,7 +43,7 @@ pre{background:#f2f1ec;padding:10px;border-radius:5px;font-size:12.5px;white-spa
 </head>
 <body>
 <header>
-  <h1>墨简 PicoPure 无线协同</h1>
+  <h1>墨简 (PicoPure) · 无线传书</h1>
   <span class="sub" id="freeInfo">连接中...</span>
 </header>
 

@@ -48,7 +48,7 @@
 
 ### 1. 向导式浏览器刷机与本地离线升级
 
-使用桌面版 Chrome 或 Edge 打开 [小纸 Pico 向导式浏览器刷机页](https://zackerywong233.github.io/read_pico_firmware/)，可直观浏览固件特色、通过过滤后的串口弹窗（仅显示小纸 Pico `0x303A` 相关设备）一键核验 ESP32-S3 芯片/Flash/MAC、自由选择**全新纯净安装（擦除芯片内置存储）**或**保留设置升级**（跳过 `nvs` 与 `lfs_state`）、查看五阶段实时刷写进度条与刷后唤醒指南（TF 卡内文件及主板 CW32L010 PMU 中的出厂校准 VCOM 均不受影响）。后续升级无需再连电脑网页：只需将新版本 `update.bin` 放入 TF 卡根目录并在设置页点击「离线升级」。详见 [浏览器刷写与离线升级](docs/WEB_FLASHER.md)。
+使用桌面版 Chrome 或 Edge 打开 [小纸 Pico · 墨简 (PicoPure) 在线刷机页](https://zackerywong233.github.io/read_pico_firmware/)，按三步完成串口过滤识别（默认仅显示小纸 Pico `0x303A` 设备并核验 `ESP32-S3` / Flash / MAC）、选择**全新安装（擦除内置存储）**或**保留设置升级**（跳过 `nvs` 与 `lfs_state`）及自动复位启动；TF 卡内文件与主板 CW32L010 PMU 中的出厂校准 VCOM 均不受影响。后续升级无需再连电脑网页：将新版 `update.bin`（或 `pico-os-app.bin`）放入 TF 卡根目录并在「设置 → 离线升级」点按即可更新。详见 [浏览器刷写与离线升级](docs/WEB_FLASHER.md)。
 
 ### 2. ESP-IDF v6.1 真机编译
 

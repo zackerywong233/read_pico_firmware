@@ -1,6 +1,20 @@
 # 版本变更 / Changelog
 
-## v2.1.0 (PicoPure v1.1) · 2026-11-29
+## v2.1.1 · 墨简 (PicoPure) · 2026-11-29
+
+- 修复全新擦除 Flash 刷入固件后无法开机进入页面的重大问题：
+  1. 引导头与整包镜像修复：`sdkconfig.defaults` 恢复实测兼容 Zbit `ZB25VQ128` 全擦启动的 `DIO` 引导模式；`release-firmware.yml` 改为通过 `idf.py merge-bin` 生成合并镜像并由 `tools/build_firmware.py --verify-only` 强制校验 `DIO (0x02)`、`16 MB (0x4F)` 二级引导头与 `0x620000` `assets` LittleFS 分区完整性，`tools/build_firmware.py` 同步支持解析 `flasher_args.json` / `flash_project_args`、修正 ESP32-S3 引导头与追加 SHA-256 摘要；
+  2. 浏览器烧录与复位修复：`web/installer.js` 在握手与烧录前同步 `16 MB` SPI Flash 容量参数，新增引导头 `DIO + 16MB` 自检修复与 SHA-256 重算兜底，并将刷后复位改为 ESP32-S3 原生 USB-Serial-JTAG 退出下载锁存复位序列（清零 `BOOT` 锁存后脉冲复位直入应用）；
+  3. 栈溢出、内存与屏幕/PMU 初始化修复：将主任务栈提升至 `32 KB`，把约 `135 KB` 全局应用状态与大尺寸行/页/封面工作缓冲迁入 PSRAM（消除首次开机打开内置《墨简·上手手札》时 `16 KB` 主栈溢出），在 `board_read_pico.c` 锁定 `epdiy` 物理 `LANDSCAPE` 坐标系防止局部刷新二次旋转越界、补齐冷启动首次 `epd_clear()` + `GC16` 清屏基准与分区异常可视化诊断码，并修正 CW32L010 PMU 充电枚举与未就绪电量判读。
+  Fix critical clean-erase boot failure on Read Pico hardware:
+  1. Bootloader header & merged image packaging: restore `DIO` boot mode in `sdkconfig.defaults` for erased Zbit `ZB25VQ128` flash, generate `pico-os-merged.bin` via `idf.py merge-bin` in `release-firmware.yml` with strict `DIO + 16MB + assets` verification in `tools/build_firmware.py`, and add `flasher_args.json` parsing plus ESP32-S3 header + SHA-256 patching in `tools/build_firmware.py`;
+  2. WebSerial flasher & USB-JTAG exit-download reset: sync `16 MB` SPI flash parameters in `web/installer.js`, add client-side `DIO + 16MB` bootloader header + SHA-256 normalization, and implement the ESP32-S3 native USB-Serial-JTAG exit-download reset sequence so the board boots straight into the app after flashing;
+  3. Stack, PSRAM, EPD & PMU initialization: raise main task stack to `32 KB` and move `~135 KB` app state and multi-KB layout/page/cover scratch buffers off the stack/internal `.bss` into PSRAM, lock `epdiy` to `EPD_ROT_LANDSCAPE` to eliminate double-rotation rect underflow, perform cold-boot `epd_clear()` + `from_white` `GC16` sync with visible LittleFS fault codes, and fix CW32L010 `PMU_CHARGE_*` / `0xFFFF` SOC handling.
+
+- 精简在线刷机页文案并统一全仓固件名称：重构 `web/index.html` 与 `web/style.css`，移除冗长卡片与重复问答段落，将三步刷机工作台提至首屏直达；将设备设置页、无线传书页、刷机页 `manifest.json`、三语 `README` 与文档中的固件名称统一规整为 **墨简 (PicoPure)**（保持 `pico-os-merged.bin` / `pico-os-app.bin` 产物路径与 `update.bin` 双兼容）。
+  Streamline the browser flasher UI (`web/index.html`, `web/style.css`) into a concise above-the-fold 3-step workflow without redundant copy, and unify firmware naming and version strings across device UI, Wi-Fi portal, Web Flasher, READMEs, and docs as **墨简 (PicoPure)** while retaining `pico-os-merged.bin` / `pico-os-app.bin` + `update.bin` compatibility.
+
+## v2.1.0 · 墨简 (PicoPure) · 2026-11-29
 
 - 扩展至 8 类电子书格式原生流式直读：在原有 `TXT` 与 `EPUB 2/3` 基础上，为 `pp_book` 新增无 DRM `Mobipocket`（`.mobi` / `.azw` / `.prc`，含 PalmDOC LZ77 解压与 EXTH UTF-8/GB18030 元数据）、`FictionBook 2.0`（`.fb2` / `.fb2.zip` / `.fbz`，含章节目录、`<body name="notes">` 页内注释与 `<binary>` Base64 内嵌图解码）、`Markdown`（`.md` / `.markdown`，支持 YAML Front-matter、多级标题目录与行内语法清洗）、`CBZ` 漫画归档（`.cbz`，自然序页码排序与 4bpp/1bpp 抖动）、离线网页（`.html` / `.htm` / `.xhtml`）与富文本（`.rtf`，支持 `\uN` 与 CP936 十六进制转义），同步支持无线管理台上传。
   Expand native streaming reader to 8 e-book formats: add DRM-free `Mobipocket` (`.mobi`/`.azw`/`.prc` with PalmDOC LZ77 decompression & EXTH metadata), `FictionBook 2.0` (`.fb2`/`.fb2.zip`/`.fbz` with section TOC, inline `<body name="notes">` footnotes, and lazy Base64 `<binary>` image decode), `Markdown` (`.md`/`.markdown` with YAML frontmatter, `#` TOC, and inline syntax cleanup), `CBZ` comics (`.cbz` with natural filename sorting), standalone `HTML` (`.html`/`.htm`/`.xhtml`), and `RTF` (`.rtf` with `\uN` & CP936 escapes) alongside `TXT` and `EPUB 2/3`.
@@ -11,7 +25,7 @@
 - 向导式 WebSerial 浏览器刷机页升级（`web/`）：基于 `esptool-js` 重构 `web/index.html`、`web/style.css` 与 `web/installer.js`（保持 `web/manifest.json` 与 `release-firmware.yml` 完整兼容），新增固件六大核心特色展示、USB `VID 0x303A` 端口过滤（默认仅显示小纸 Pico 相关串口并提供兼容回退）、ESP32-S3 芯片/Flash 容量/MAC 实时识别与防误刷拦截、「全新纯净安装（擦除内置存储）」与「保留设置升级（跳过 `0x9000..0xF000` NVS 与 `0x820000+` `lfs_state`）」双模式选择、五阶段可视化进度条与可折叠串口日志，以及刷机完成后自动复位、唤醒与 TF 卡目录指引；宿主机回归测试扩充至 189 项 C 断言与 Node/Python 自动化校验。
   Guided WebSerial browser flasher upgrade (`web/`): rebuild `web/index.html`, `web/style.css`, and `web/installer.js` atop `esptool-js` (maintaining `web/manifest.json` compatibility with `release-firmware.yml`), adding a firmware feature showcase, `0x303A` USB port filtering for Read Pico, live `ESP32-S3`/Flash/MAC verification, selectable Clean Install vs Keep Settings Upgrade (preserving `nvs` and `lfs_state`), a 5-stage progress bar with transfer rate and collapsible console logs, and a post-flash wake & directory guide, backed by 189 C assertions and Node/Python regression checks.
 
-## v2.0.0 (PicoPure v1.0) · 2026-11-29
+## v2.0.0 · 墨简 (PicoPure) · 2026-11-29
 
 - 全新架构重写为纯粹本地优先中文电子书阅读器固件 **墨简 (PicoPure)**：彻底移除旧版 24 格九宫格桌面及常驻 BLE / MQTT / RSS / OPDS / 网页抓取 / 手写便签 / 番茄钟组件，确立零平台依赖的 `board_hal` + `picopure_core`（MIT）双端 100% 共享架构，同时驱动小纸 Pico（ESP32-S3）真机与 macOS / Linux 桌面模拟器（`host_sim`）。
   Complete rewrite into **PicoPure (墨简)**, a pure local-first Chinese e-book reader firmware: remove the legacy 24-app launcher and BLE/MQTT/RSS/OPDS/Web/Sketch/Pomodoro bloat in favor of a zero-dependency `board_hal` + `picopure_core` (MIT) architecture shared 100% identically between Read Pico (`ESP32-S3`) hardware and the macOS/Linux desktop simulator (`host_sim`).

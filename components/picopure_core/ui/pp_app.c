@@ -44,7 +44,7 @@ typedef struct {
     bool     has_progress;
 } lib_item_t;
 
-static struct {
+typedef struct {
     pp_psram_arenas_t   arenas;
     pp_config_t         cfg;
     pp_reader_style_t   pending_style; ///< 字体面板局部预览缓冲，退出才重排 / Pending font panel style
@@ -115,7 +115,17 @@ static struct {
     uint64_t            last_activity_ms;
     uint64_t            opening_guard_clear_ms;
     bool                opening_guard_active;
-} s_app;
+
+    // 驻留 PSRAM 的共享复用工作缓冲（彻底消除主任务栈上数 KB 临时数组）
+    // Reusable PSRAM scratch buffers to keep multi-KB arrays off the main task stack
+    char                scratch_page_utf8[4096];
+    uint16_t            scratch_byte_to_glyph[4096];
+    char                scratch_clean_needle[512];
+    uint8_t             scratch_cover_4bpp[PP_COVER_THUMB_BYTES];
+} pp_app_state_t;
+
+static pp_app_state_t *s_app_ptr = NULL;
+#define s_app (*s_app_ptr)
 
 /* ---- 方向与按键智能镜像映射辅助 / Orientation & Smart Key Remapping ---- */
 
@@ -294,10 +304,11 @@ static void sync_page_excerpt_underlines(void) {
     if (s_app.excerpt_count <= 0) return;
 
     // 拼接当前页连续 UTF-8 字符串及每个字节对应的字形下标，精准回显跨行/跨格式句子下划线！
-    char page_utf8[4096];
-    uint16_t byte_to_glyph[4096];
+    char *page_utf8         = s_app.scratch_page_utf8;
+    uint16_t *byte_to_glyph = s_app.scratch_byte_to_glyph;
+    char *clean_n           = s_app.scratch_clean_needle;
     size_t pos = 0;
-    for (uint16_t gi = 0; gi < s_app.cur_page.glyph_count && pos + 5 < sizeof(page_utf8); ++gi) {
+    for (uint16_t gi = 0; gi < s_app.cur_page.glyph_count && pos + 5 < sizeof(s_app.scratch_page_utf8); ++gi) {
         char tmp[4];
         size_t n = pp_utf8_encode(s_app.cur_page.glyphs[gi].codepoint, tmp);
         for (size_t k = 0; k < n; ++k) {
@@ -312,9 +323,8 @@ static void sync_page_excerpt_underlines(void) {
         const char *needle = s_app.excerpt_list[ei].text;
         if (!needle[0]) continue;
         // 去换行紧凑比对
-        char clean_n[512];
         size_t cl = 0;
-        for (size_t k = 0; needle[k] && cl + 1 < sizeof(clean_n); ++k) {
+        for (size_t k = 0; needle[k] && cl + 1 < sizeof(s_app.scratch_clean_needle); ++k) {
             if (needle[k] != '\n' && needle[k] != '\r') clean_n[cl++] = needle[k];
         }
         clean_n[cl] = '\0';
@@ -548,7 +558,7 @@ static void render_view_library(pp_canvas_t *c) {
                               s_app.lib_focus_idx == 0 ? 3 : 2, PP_GRAY_BLACK);
 
         const char *cov_tag = s_app.resume_anchor.format[0] ? s_app.resume_anchor.format : "藏书";
-        uint8_t cov_4bpp[PP_COVER_THUMB_BYTES];
+        uint8_t *cov_4bpp = s_app.scratch_cover_4bpp;
         if (pp_store_get_or_build_mini_cover(s_app.resume_anchor.book_crc32,
                                              s_app.resume_anchor.book_title, cov_tag, cov_4bpp)) {
             int cy = card.y + (card.h - PP_COVER_THUMB_H) / 2;
@@ -1286,7 +1296,7 @@ static void render_view_settings(pp_canvas_t *c) {
     pp_canvas_hline(c, 0, footer_y, c->width, PP_GRAY_BLACK);
     pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 1, PP_GRAY_DARK,
                       28, footer_y + 20, c->width - 56,
-                      "小纸 Pico · 墨简 PicoPure v1.0 ｜ Wi-Fi / 蓝牙射频：物理已关断 (0mA)");
+                      "小纸 Pico · " PP_FW_NAME_FULL " " PP_FW_VERSION " ｜ 射频：物理已关断 (0mA)");
 }
 
 static void render_view_wifi_transfer(pp_canvas_t *c) {
@@ -2658,7 +2668,11 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
 /* ---- 公开应用生命周期与主循环入口 / Public Application Entrypoints ---- */
 
 bool pp_app_init(const pp_startup_opts_t *opts) {
-    memset(&s_app, 0, sizeof(s_app));
+    if (!s_app_ptr) {
+        s_app_ptr = (pp_app_state_t *)hal_psram_alloc(sizeof(pp_app_state_t));
+        if (!s_app_ptr) return false;
+    }
+    memset(s_app_ptr, 0, sizeof(*s_app_ptr));
     if (opts) s_app.vcom_mv = opts->factory_vcom_mv;
 
     if (!pp_arenas_init(&s_app.arenas)) return false;
@@ -2742,6 +2756,7 @@ bool pp_app_init(const pp_startup_opts_t *opts) {
 }
 
 void pp_app_step_event(const hal_input_event_t *evt) {
+    if (!s_app_ptr) return;
     uint64_t now = hal_uptime_ms();
 
     // 首屏稳定渲染满 2000ms 后清除 RTC_NOINIT 崩溃守卫哨兵。
@@ -2872,6 +2887,7 @@ void pp_app_step_event(const hal_input_event_t *evt) {
 }
 
 void pp_app_run_loop(void) {
+    if (!s_app_ptr) return;
     for (;;) {
         uint32_t wait_ms = (s_app.view == PP_VIEW_WIFI_TRANSFER || s_app.toast_msg[0]) ? 500U : 2000U;
         hal_input_event_t evt = { 0 };
@@ -2880,16 +2896,23 @@ void pp_app_run_loop(void) {
     }
 }
 
-pp_view_t pp_app_current_view(void) { return s_app.view; }
-const pp_config_t *pp_app_config(void) { return &s_app.cfg; }
+pp_view_t pp_app_current_view(void) { return s_app_ptr ? s_app.view : PP_VIEW_LIBRARY; }
+const pp_config_t *pp_app_config(void) {
+    static pp_config_t s_fallback_cfg;
+    return s_app_ptr ? &s_app.cfg : &s_fallback_cfg;
+}
 
 void pp_app_shutdown(void) {
-    if (s_app.doc) {
+    if (s_app_ptr && s_app.doc) {
         pp_book_close(s_app.doc);
         s_app.doc = NULL;
     }
     pp_dict_shutdown();
     pp_font_shutdown();
     pp_encoding_shutdown();
-    pp_arenas_free(&s_app.arenas);
+    if (s_app_ptr) {
+        pp_arenas_free(&s_app.arenas);
+        hal_psram_free(s_app_ptr);
+        s_app_ptr = NULL;
+    }
 }

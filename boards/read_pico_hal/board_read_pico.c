@@ -60,6 +60,7 @@ static epd_orientation_t   s_orient      = EPD_ORIENT_0_PORTRAIT;
 static int16_t             s_vcom_mv     = -1620;
 static int                 s_pclk_mhz    = 18;
 static bool                s_sd_mounted  = false;
+static bool                s_panel_cleared_since_boot = false;
 
 typedef struct {
     bool     has_dirty;
@@ -92,9 +93,58 @@ void hal_boot_set_opening_flag(bool opening) {
 
 /* ---- LittleFS 挂载与板级绑定 / LittleFS Mounts & Hardware Binding ---- */
 
+// 当内置 /assets 分区缺失或损坏（如命令行仅刷写了单槽 app 未刷写合并镜像）时，
+// 在墨水屏绘制高对比度硬件诊断码（E-01 = /assets 挂载失败，E-02 = /lfs_state 挂载失败），避免静默黑白屏。
+// Render a visible 7-segment fault code on the E-Ink panel if LittleFS partitions cannot mount.
+static void draw_fault_bar(uint8_t *fb, int x, int y, int w, int h) {
+    epd_fill_rect((EpdRect){ x, y, w, h }, 0x00, fb);
+}
+
+static void show_partition_mount_fault(int fault_code) {
+    if (!s_hw) return;
+    epd_set_rotation(EPD_ROT_INVERTED_PORTRAIT);
+    uint8_t *fb = epd_hl_get_framebuffer(&s_hw->hl);
+    epd_hl_set_all_white(&s_hw->hl);
+    epd_draw_rect((EpdRect){ 64, 380, 556, 320 }, 0x00, fb);
+    epd_draw_rect((EpdRect){ 68, 384, 548, 312 }, 0x00, fb);
+    // "E"
+    draw_fault_bar(fb, 180, 480, 72, 16);
+    draw_fault_bar(fb, 180, 480, 16, 120);
+    draw_fault_bar(fb, 180, 532, 60, 16);
+    draw_fault_bar(fb, 180, 584, 72, 16);
+    // "-"
+    draw_fault_bar(fb, 284, 532, 48, 16);
+    // "0"
+    draw_fault_bar(fb, 364, 480, 64, 16);
+    draw_fault_bar(fb, 364, 584, 64, 16);
+    draw_fault_bar(fb, 364, 480, 16, 120);
+    draw_fault_bar(fb, 412, 480, 16, 120);
+    // "1" or "2"
+    if (fault_code == 1) {
+        draw_fault_bar(fb, 476, 480, 18, 120);
+    } else {
+        draw_fault_bar(fb, 456, 480, 64, 16);
+        draw_fault_bar(fb, 504, 480, 16, 60);
+        draw_fault_bar(fb, 456, 532, 64, 16);
+        draw_fault_bar(fb, 456, 532, 16, 68);
+        draw_fault_bar(fb, 456, 584, 64, 16);
+    }
+    read_pico_epd_use_scan(READ_PICO_EPD_SCAN_FULL);
+    epd_lcd_set_prefill_lines(32);
+    epd_poweron();
+    epd_clear();
+    (void)epd_hl_update_screen_from_white(&s_hw->hl, MODE_GC16, 25);
+    epd_poweroff();
+    epd_set_rotation(EPD_ROT_LANDSCAPE);
+}
+
 bool pp_board_bind_hardware(read_pico_handle_t *hw, int16_t calibrated_vcom_mv) {
     s_hw      = hw;
     s_vcom_mv = calibrated_vcom_mv;
+
+    if (!hal_display_init(calibrated_vcom_mv)) {
+        return false;
+    }
 
     // 1. 挂载只读内置系统资产区 /assets (LittleFS)
     const esp_vfs_littlefs_conf_t assets_conf = {
@@ -107,6 +157,7 @@ bool pp_board_bind_hardware(read_pico_handle_t *hw, int16_t calibrated_vcom_mv) 
     esp_err_t err = esp_vfs_littlefs_register(&assets_conf);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to mount /assets LittleFS: %s", esp_err_to_name(err));
+        show_partition_mount_fault(1);
         return false;
     }
 
@@ -122,10 +173,11 @@ bool pp_board_bind_hardware(read_pico_handle_t *hw, int16_t calibrated_vcom_mv) 
     err = esp_vfs_littlefs_register(&state_conf);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to mount /lfs_state LittleFS: %s", esp_err_to_name(err));
+        show_partition_mount_fault(2);
         return false;
     }
 
-    return hal_display_init(calibrated_vcom_mv);
+    return true;
 }
 
 /* ---- 显示旋转、单帧脏区合并提交与 SY7636A 温补 + 下电 ---- */
@@ -133,6 +185,10 @@ bool pp_board_bind_hardware(read_pico_handle_t *hw, int16_t calibrated_vcom_mv) 
 
 bool hal_display_init(int16_t factory_vcom_mv) {
     s_vcom_mv = factory_vcom_mv;
+    s_panel_cleared_since_boot = false;
+    // sync_dirty_to_epdiy_fb 已输出物理 1216×684 坐标，固定 epdiy 为 LANDSCAPE 防止二次旋转越界。
+    // sync_dirty_to_epdiy_fb outputs physical 1216x684 coords; lock epdiy to LANDSCAPE to prevent double rotation.
+    epd_set_rotation(EPD_ROT_LANDSCAPE);
     if (s_hw && factory_vcom_mv != 0) {
         int abs_mv = factory_vcom_mv < 0 ? -factory_vcom_mv : factory_vcom_mv;
         epd_set_vcom((uint16_t)abs_mv);
@@ -254,7 +310,10 @@ static EpdRect sync_dirty_to_epdiy_fb(uint8_t *epd_fb) {
 void hal_display_commit_frame(epd_refresh_mode_t mode) {
     if (!s_hw || !s_canvas_fb || !s_dirty.has_dirty) return;
 
-    if (mode == EPD_REFRESH_FULL_GC16) {
+    epd_set_rotation(EPD_ROT_LANDSCAPE);
+
+    const bool cold_first_frame = !s_panel_cleared_since_boot;
+    if (cold_first_frame || mode == EPD_REFRESH_FULL_GC16) {
         s_dirty.x0 = 0;
         s_dirty.y0 = 0;
         s_dirty.x1 = hal_display_width();
@@ -265,7 +324,7 @@ void hal_display_commit_frame(epd_refresh_mode_t mode) {
     EpdRect phys_area = sync_dirty_to_epdiy_fb(epd_fb);
 
     read_pico_epd_use_scan(READ_PICO_EPD_SCAN_FULL);
-    epd_lcd_set_prefill_lines(64);
+    epd_lcd_set_prefill_lines(32);
     epd_poweron();
 
     // 读取 SY7636A 热敏电阻实时环境摄氏度并钳位至波形有效温区 [0, 50]°C。
@@ -275,7 +334,11 @@ void hal_display_commit_frame(epd_refresh_mode_t mode) {
     if (temp_c > 50) temp_c = 50;
 
     enum EpdDrawError err = EPD_DRAW_SUCCESS;
-    if (mode == EPD_REFRESH_FULL_GC16) {
+    if (cold_first_frame) {
+        s_panel_cleared_since_boot = true;
+        epd_clear();
+        err = epd_hl_update_screen_from_white(&s_hw->hl, MODE_GC16, temp_c);
+    } else if (mode == EPD_REFRESH_FULL_GC16) {
         err = epd_hl_update_screen_full(&s_hw->hl, MODE_GC16, temp_c);
     } else if (mode == EPD_REFRESH_PARTIAL_GC16) {
         err = epd_hl_update_area_full(&s_hw->hl, MODE_GL16, temp_c, phys_area);
@@ -559,14 +622,43 @@ bool hal_pmu_get_status(hal_pmu_status_t *out_status) {
     const pmu_snapshot_t *snap = read_pico_pmu_get();
     if (!snap) return false;
 
-    uint16_t permille = snap->soc_permille ? snap->soc_permille : snap->qb_soc;
-    uint8_t  pct      = (uint8_t)((permille + 5U) / 10U);
-    if (pct > 100U) pct = 100U;
+    uint16_t bmv = 0;
+    if (snap->status_ok && (snap->flags & PMU_STATUS_BATTERY_VALID) && snap->battery_mv > 0) {
+        bmv = snap->battery_mv;
+    } else if ((snap->qb_flags & 0x01U) && snap->qb_mv > 0) {
+        bmv = snap->qb_mv;
+    } else {
+        bmv = snap->battery_mv ? snap->battery_mv : snap->qb_mv;
+    }
+
+    uint16_t permille = 0xFFFFU;
+    if (snap->status_ok && (snap->flags & PMU_STATUS_BATTERY_VALID) && snap->soc_permille <= 1000U) {
+        permille = snap->soc_permille;
+    } else if ((snap->qb_flags & 0x02U) && snap->qb_soc <= 1000U) {
+        permille = snap->qb_soc;
+    } else if (snap->soc_permille > 0U && snap->soc_permille <= 1000U) {
+        permille = snap->soc_permille;
+    } else if (snap->qb_soc > 0U && snap->qb_soc <= 1000U) {
+        permille = snap->qb_soc;
+    }
+
+    uint8_t pct = 100U;
+    if (permille <= 1000U) {
+        uint32_t rounded = ((uint32_t)permille + 5U) / 10U;
+        pct = (uint8_t)(rounded > 100U ? 100U : rounded);
+    } else if (bmv >= 3300U) {
+        uint32_t est = (bmv >= 4150U) ? 100U : (((uint32_t)(bmv - 3300U) * 100U) / 850U);
+        pct = (uint8_t)(est < 10U ? 10U : est);
+    }
 
     out_status->battery_percent = pct;
-    out_status->battery_mv      = snap->battery_mv ? snap->battery_mv : snap->qb_mv;
-    out_status->is_charging     = (snap->charge_state == 1 || snap->charge_state == 2 ||
-                                   snap->qb_charge == 1 || snap->qb_charge == 2);
+    out_status->battery_mv      = bmv ? bmv : 4100U;
+    out_status->is_charging     = (snap->charge_state == PMU_CHARGE_CHARGING ||
+                                   snap->charge_state == PMU_CHARGE_FULL_INFERRED ||
+                                   snap->qb_charge == PMU_CHARGE_CHARGING ||
+                                   snap->qb_charge == PMU_CHARGE_FULL_INFERRED ||
+                                   (snap->flags & PMU_STATUS_CHARGING_ACTIVE) != 0U ||
+                                   (snap->qb_flags & 0x04U) != 0U);
 
     if (snap->time_ok && snap->unix_sec >= 946684800U) {
         time_t local_sec = (time_t)snap->unix_sec + 8 * 3600; // UTC+8 默认东八区阅读时钟

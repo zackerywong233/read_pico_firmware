@@ -344,35 +344,39 @@ bool pp_image_decode_to_4bpp(const uint8_t *encoded, size_t encoded_len,
     // 优先使用 tjpgd 的 1/1、1/2、1/4、1/8 硬件式 DCT 缩放解码基线 JPEG。
     // Fast path: baseline JPEG via tjpgd with 1/1..1/8 DCT block downscaling.
     if (encoded[0] == 0xFFU && encoded[1] == 0xD8U) {
-        uint8_t work[3800];
-        JDEC jd;
-        tjpgd_ctx_t ctx = { .src = encoded, .len = encoded_len, .pos = 0 };
-        if (jd_prepare(&jd, tjpgd_in_func, work, sizeof(work), &ctx) == JDR_OK &&
-            jd.width > 0 && jd.height > 0) {
-            compute_aspect_fit(jd.width, jd.height, max_w, max_h, &dst_w, &dst_h);
-            uint8_t scale = 0;
-            while (scale < 3 && (jd.width >> (scale + 1)) >= dst_w &&
-                   (jd.height >> (scale + 1)) >= dst_h) {
-                scale++;
-            }
-            ctx.dst_w    = dst_w;
-            ctx.dst_h    = dst_h;
-            ctx.scaled_w = (uint16_t)(jd.width >> scale);
-            ctx.scaled_h = (uint16_t)(jd.height >> scale);
-            if (ctx.scaled_w < 1) ctx.scaled_w = 1;
-            if (ctx.scaled_h < 1) ctx.scaled_h = 1;
+        const size_t work_sz = 3800U;
+        uint8_t *work = (uint8_t *)hal_psram_alloc(work_sz);
+        if (work) {
+            JDEC jd;
+            tjpgd_ctx_t ctx = { .src = encoded, .len = encoded_len, .pos = 0 };
+            if (jd_prepare(&jd, tjpgd_in_func, work, (size_t)work_sz, &ctx) == JDR_OK &&
+                jd.width > 0 && jd.height > 0) {
+                compute_aspect_fit(jd.width, jd.height, max_w, max_h, &dst_w, &dst_h);
+                uint8_t scale = 0;
+                while (scale < 3 && (jd.width >> (scale + 1)) >= dst_w &&
+                       (jd.height >> (scale + 1)) >= dst_h) {
+                    scale++;
+                }
+                ctx.dst_w    = dst_w;
+                ctx.dst_h    = dst_h;
+                ctx.scaled_w = (uint16_t)(jd.width >> scale);
+                ctx.scaled_h = (uint16_t)(jd.height >> scale);
+                if (ctx.scaled_w < 1) ctx.scaled_w = 1;
+                if (ctx.scaled_h < 1) ctx.scaled_h = 1;
 
-            gray_buf = (uint8_t *)hal_psram_alloc((size_t)dst_w * dst_h);
-            if (gray_buf) {
-                memset(gray_buf, 0xFF, (size_t)dst_w * dst_h);
-                ctx.gray_dst = gray_buf;
-                if (jd_decomp(&jd, tjpgd_out_func, scale) == JDR_OK) {
-                    decoded_ok = true;
-                } else {
-                    hal_psram_free(gray_buf);
-                    gray_buf = NULL;
+                gray_buf = (uint8_t *)hal_psram_alloc((size_t)dst_w * dst_h);
+                if (gray_buf) {
+                    memset(gray_buf, 0xFF, (size_t)dst_w * dst_h);
+                    ctx.gray_dst = gray_buf;
+                    if (jd_decomp(&jd, tjpgd_out_func, scale) == JDR_OK) {
+                        decoded_ok = true;
+                    } else {
+                        hal_psram_free(gray_buf);
+                        gray_buf = NULL;
+                    }
                 }
             }
+            hal_psram_free(work);
         }
     }
 

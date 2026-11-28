@@ -141,17 +141,20 @@ uint32_t pp_store_book_crc32(const char *book_path) {
     };
     crc = crc32_step(crc, sz_le, 4);
 
-    uint8_t chunk[2048];
+    const size_t chunk_cap = 2048U;
+    uint8_t *chunk = (uint8_t *)hal_psram_alloc(chunk_cap);
+    if (!chunk) { fclose(f); return 0; }
     if (fseek(f, 0, SEEK_SET) == 0) {
-        size_t n = fread(chunk, 1, sizeof(chunk), f);
+        size_t n = fread(chunk, 1, chunk_cap, f);
         crc = crc32_step(crc, chunk, n);
     }
-    if (sz > (long)sizeof(chunk)) {
-        if (fseek(f, sz - (long)sizeof(chunk), SEEK_SET) == 0) {
-            size_t n = fread(chunk, 1, sizeof(chunk), f);
+    if (sz > (long)chunk_cap) {
+        if (fseek(f, sz - (long)chunk_cap, SEEK_SET) == 0) {
+            size_t n = fread(chunk, 1, chunk_cap, f);
             crc = crc32_step(crc, chunk, n);
         }
     }
+    hal_psram_free(chunk);
     fclose(f);
     return ~crc;
 }
@@ -295,10 +298,12 @@ static void find_json_str(const char *json, const char *key, char *out, size_t c
 static bool read_config_file(const char *path, pp_config_t *cfg) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
-    char buf[3072];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    const size_t buf_cap = 3072U;
+    char *buf = (char *)hal_psram_alloc(buf_cap);
+    if (!buf) { fclose(f); return false; }
+    size_t n = fread(buf, 1, buf_cap - 1U, f);
     fclose(f);
-    if (n < 16) return false;
+    if (n < 16) { hal_psram_free(buf); return false; }
     buf[n] = '\0';
 
     int v = 0;
@@ -332,6 +337,7 @@ static bool read_config_file(const char *path, pp_config_t *cfg) {
     v = cfg->style.margin_h_px; find_json_int(buf, "margin_h_px", &v); if (v >= 16 && v <= 96) cfg->style.margin_h_px = (uint8_t)v;
     v = cfg->style.margin_v_px; find_json_int(buf, "margin_v_px", &v); if (v >= 16 && v <= 96) cfg->style.margin_v_px = (uint8_t)v;
     find_json_bool(buf, "show_footer", &cfg->style.show_footer);
+    hal_psram_free(buf);
     return true;
 }
 
@@ -1118,39 +1124,53 @@ bool pp_store_save_excerpt(const pp_excerpt_t *excerpt, const hal_pmu_status_t *
     write_ord1_spec_readme_if_missing(rd_dir);
     snprintf(exc_path, sizeof(exc_path), "%s/excerpts.jsonl", rd_dir);
 
+    typedef struct {
+        char line[1280];
+        char e_title[200];
+        char e_chap[200];
+        char e_text[1024];
+        char e_note[260];
+    } exc_save_scratch_t;
+
+    exc_save_scratch_t *sc = (exc_save_scratch_t *)hal_psram_alloc(sizeof(exc_save_scratch_t));
+    if (!sc) return false;
+
     // 幂等去重：若相同 ID 已存在则直接视为成功，避免重复点按刷入双份摘录。
     FILE *chk = fopen(exc_path, "rb");
     if (chk) {
         char id_pat[28];
         snprintf(id_pat, sizeof(id_pat), "\"id\":\"%s\"", item.id);
-        char line[1280];
-        while (fgets(line, sizeof(line), chk)) {
-            if (strstr(line, id_pat) != NULL) {
+        while (fgets(sc->line, sizeof(sc->line), chk)) {
+            if (strstr(sc->line, id_pat) != NULL) {
                 fclose(chk);
+                hal_psram_free(sc);
                 return true;
             }
         }
         fclose(chk);
     }
 
-    char e_title[200], e_chap[200], e_text[1024], e_note[260];
-    json_escape_str(item.title[0] ? item.title : "未命名书籍", e_title, sizeof(e_title));
-    json_escape_str(item.chapter[0] ? item.chapter : "正文", e_chap, sizeof(e_chap));
-    json_escape_str(item.text, e_text, sizeof(e_text));
-    json_escape_str(item.note, e_note, sizeof(e_note));
+    json_escape_str(item.title[0] ? item.title : "未命名书籍", sc->e_title, sizeof(sc->e_title));
+    json_escape_str(item.chapter[0] ? item.chapter : "正文", sc->e_chap, sizeof(sc->e_chap));
+    json_escape_str(item.text, sc->e_text, sizeof(sc->e_text));
+    json_escape_str(item.note, sc->e_note, sizeof(sc->e_note));
 
     FILE *fa = fopen(exc_path, "ab");
-    if (!fa) return false;
+    if (!fa) {
+        hal_psram_free(sc);
+        return false;
+    }
     fprintf(fa,
         "{\"v\":1,\"id\":\"%s\",\"book_id\":\"%08x\",\"title\":\"%s\",\"chapter\":\"%s\","
         "\"pct\":%u,\"spine\":%u,\"block\":%u,\"offset\":%u,\"len\":%u,"
         "\"created_at\":\"%s\",\"text\":\"%s\",\"note\":\"%s\"}\n",
-        item.id, (unsigned)item.book_crc32, e_title, e_chap,
+        item.id, (unsigned)item.book_crc32, sc->e_title, sc->e_chap,
         (unsigned)item.progress_pct, (unsigned)item.spine_index,
         (unsigned)item.block_index, (unsigned)item.offset, (unsigned)item.char_len,
-        item.created_at, e_text, e_note
+        item.created_at, sc->e_text, sc->e_note
     );
     fclose(fa);
+    hal_psram_free(sc);
 
     append_markdown_mirror(item.title, item.chapter, item.progress_pct,
                            item.text, item.note, pmu_opt);

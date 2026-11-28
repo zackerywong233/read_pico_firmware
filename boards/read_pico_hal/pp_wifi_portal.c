@@ -432,7 +432,7 @@ static esp_err_t handle_api_reading_data(httpd_req_t *req) {
 static bool start_http_server(void) {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.max_uri_handlers = 12;
-    cfg.stack_size       = 8192;
+    cfg.stack_size       = 12288;
     cfg.lru_purge_enable = true;
     if (httpd_start(&s_httpd, &cfg) != ESP_OK) return false;
 

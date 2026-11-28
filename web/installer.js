@@ -2,40 +2,38 @@
  * SPDX-FileCopyrightText: 2026 mindreset
  * SPDX-License-Identifier: MIT
  *
- * 中文：小纸 Pico · 墨简 (PicoPure) 浏览器向导式刷机控制器（基于 WebSerial + esptool-js）：
- *       1. USB 端口精准过滤（默认仅展示 0x303A Espressif / 小纸 Pico 相关设备，屏蔽无关蓝牙与调试串口）；
- *       2. 实时硬件识别与防误刷校验（读取芯片型号 ESP32-S3、MAC 地址、Flash 容量与 USB VID/PID）；
- *       3. 安装与清除设置方式选择（全新纯净擦除安装 vs 保留 NVS 与 lfs_state 设置升级）；
- *       4. 五阶段可视化进度条、实时写入速率与可折叠诊断日志；
- *       5. 刷机完成后自动复位与墨水屏唤醒、TF 卡目录及离线升级完整指引。
+ * 中文：小纸 Pico · 墨简 (PicoPure) 浏览器刷机控制器（基于 WebSerial + esptool-js）：
+ *       1. USB 端口过滤（默认仅展示 0x303A 小纸 Pico 相关设备，支持全部串口回退）；
+ *       2. 实时硬件核验（ESP32-S3、MAC、Flash 容量与 16 MB SPI 参数同步）；
+ *       3. 引导头自检修复（确保 ESP32-S3 Bootloader 为 DIO + 16MB 并重算追加 SHA-256）；
+ *       4. 全新安装（擦除内置存储）与保留设置升级（跳过 NVS 与 lfs_state）双模式；
+ *       5. 原生 USB-Serial-JTAG 退出下载模式并自动复位启动。
  *
- * English: Guided WebSerial firmware installer for Read Pico (PicoPure) powered by
- * esptool-js: USB VID/PID port filtering (0x303A), live ESP32-S3 device identification,
- * Clean Erase vs Keep Settings (skipping NVS 0x9000..0xF000 & preserving lfs_state 0x820000+)
- * installation modes, 5-stage progress tracking, and post-flash onboarding guide.
+ * English: Guided WebSerial firmware installer for Read Pico · PicoPure (墨简) powered by
+ * esptool-js: 0x303A port filtering, live ESP32-S3 verification with 16MB SPI params,
+ * bootloader DIO/16MB header + SHA-256 guard, Clean Install vs Keep Settings modes,
+ * and ESP32-S3 USB-Serial-JTAG exit-download hard reset sequence.
  */
 
 const ESPTOOL_BUNDLE_URL = "https://unpkg.com/esptool-js@0.4.5/bundle.js";
 
-// 小纸 Pico (ESP32-S3 原生 USB Serial/JTAG) 硬件过滤表：仅展示相关设备端口
+// 小纸 Pico (ESP32-S3 原生 USB Serial/JTAG) 硬件过滤表
 export const READ_PICO_USB_FILTERS = [
   { usbVendorId: 0x303a, usbProductId: 0x1001 }, // ESP32-S3 Native USB Serial/JTAG
   { usbVendorId: 0x303a },                       // Espressif USB Bridge / OTG
 ];
 
-// 与 partitions.csv 严格对齐的保留设置切片边界：
-// [0x0000 .. 0x9000)   -> bootloader + partition-table
-// [0x9000 .. 0xF000)   -> nvs (24 KB，保留升级时跳过，保留已存家庭 Wi-Fi 凭据)
-// [0xF000 .. 0x820000) -> otadata + phy_init + ota_0 + assets
-// [0x820000 .. end)    -> lfs_state + coredump（位于合并镜像末尾之外，不全片擦除即天然保留）
-export const NVS_PARTITION_OFFSET = 0x9000;
-export const NVS_PARTITION_END    = 0xf000;
-export const LFS_STATE_OFFSET     = 0x820000;
+// 与 partitions.csv 严格对齐的分区偏移常量
+export const NVS_PARTITION_OFFSET    = 0x9000;
+export const NVS_PARTITION_END       = 0xf000;
+export const ASSETS_PARTITION_OFFSET = 0x620000;
+export const LFS_STATE_OFFSET        = 0x820000;
+export const READ_PICO_FLASH_BYTES   = 16 * 1024 * 1024;
 
 const state = {
   manifest: null,
   firmwareUrl: "./pico-os-merged.bin",
-  firmwareVersion: "v1.1.0",
+  firmwareVersion: "v2.1.1",
   installMode: "clean_erase", // "clean_erase" | "keep_settings"
   port: null,
   transport: null,
@@ -47,6 +45,10 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function appendLog(line) {
   const box = $("console-output");
@@ -91,7 +93,83 @@ function decodeJedecFlashSize(jedecId) {
     const mb = (1 << capCode) / (1024 * 1024);
     return `${mb} MB`;
   }
-  return "16 MB (小纸 Pico 标配)";
+  return "16 MB";
+}
+
+// 校验并修正 ESP32-S3 二级引导头为 DIO (0x02) + 16MB/80MHz (0x4F)，同步重算追加的 SHA-256 摘要。
+// Ensure ESP32-S3 2nd-stage bootloader header is DIO + 16MB/80MHz and update appended SHA-256 if needed.
+export async function normalizeBootloaderHeader(mergedBytes) {
+  if (!(mergedBytes instanceof Uint8Array) || mergedBytes.byteLength < 64) {
+    return mergedBytes;
+  }
+  const chipId = mergedBytes[12] | (mergedBytes[13] << 8);
+  if (mergedBytes[0] !== 0xe9 || chipId !== 0x0009) {
+    return mergedBytes;
+  }
+  const wantMode = 0x02; // DIO
+  const wantSizeFreq = 0x4f; // 16MB (0x4) | 80MHz (0xF)
+  if (mergedBytes[2] === wantMode && mergedBytes[3] === wantSizeFreq) {
+    return mergedBytes;
+  }
+
+  const copy = new Uint8Array(mergedBytes);
+  copy[2] = wantMode;
+  copy[3] = wantSizeFreq;
+
+  // 解析二级 Bootloader 段表以精确定位末尾 32 字节 SHA-256 摘要位置（偏移 < 0x8000）
+  if (copy[23] === 0x01 && globalThis.crypto?.subtle) {
+    const view = new DataView(copy.buffer, copy.byteOffset, copy.byteLength);
+    const segCount = copy[1];
+    let pos = 24;
+    let valid = segCount > 0 && segCount <= 16;
+    for (let i = 0; valid && i < segCount; i++) {
+      if (pos + 8 > 0x8000) {
+        valid = false;
+        break;
+      }
+      const segLen = view.getUint32(pos + 4, true);
+      pos += 8 + segLen;
+      if (pos > 0x8000) valid = false;
+    }
+    if (valid) {
+      const paddedEnd = (pos + 1 + 15) & ~15;
+      if (paddedEnd + 32 <= 0x8000) {
+        const digest = new Uint8Array(
+          await globalThis.crypto.subtle.digest("SHA-256", copy.subarray(0, paddedEnd))
+        );
+        copy.set(digest, paddedEnd);
+      }
+    }
+  }
+  return copy;
+}
+
+// ESP32-S3 原生 USB-Serial-JTAG (0x303A:0x1001) 退出下载模式并触发正常 SPI 启动复位序列：
+// (RTS=0, DTR=0) 清零 RTC 下载锁存位 -> (RTS=1, DTR=0) 拉低复位 -> (RTS=0, DTR=0) 释放进入应用。
+// Exit ESP32-S3 USB-Serial-JTAG download latch and trigger clean SPI flash boot.
+export async function resetEsp32S3ToApp(transport, loader = null) {
+  if (loader && typeof loader.flashFinish === "function") {
+    try {
+      await loader.flashFinish(false);
+    } catch (_) {
+      // Stub 已退出或不支持时忽略
+    }
+  }
+  if (transport && typeof transport.setDTR === "function" && typeof transport.setRTS === "function") {
+    await transport.setDTR(false);
+    await transport.setRTS(false);
+    await sleepMs(100);
+    await transport.setDTR(false);
+    await transport.setRTS(true);
+    await sleepMs(120);
+    await transport.setDTR(false);
+    await transport.setRTS(false);
+    await sleepMs(80);
+    return;
+  }
+  if (loader && typeof loader.hardReset === "function") {
+    await loader.hardReset();
+  }
 }
 
 function setBanner(type, message) {
@@ -144,8 +222,8 @@ function updateModeUI() {
   if (actionBtn && !state.flashing) {
     actionBtn.textContent =
       state.installMode === "clean_erase"
-        ? "开始全新擦除并刷入墨简固件"
-        : "开始保留设置无损升级固件";
+        ? "开始全新安装（擦除并刷入墨简）"
+        : "开始保留设置升级";
   }
 }
 
@@ -168,16 +246,16 @@ function renderDeviceCard(info) {
   if (disBtn) disBtn.hidden = false;
 
   $("dev-model").textContent = info.compatible
-    ? "小纸 Pico (ESP32-S3 已验证)"
+    ? "小纸 Pico (ESP32-S3)"
     : `不兼容设备 (${info.chipName})`;
   $("dev-chip").textContent = info.chipDesc || info.chipName;
   $("dev-flash").textContent = info.flashSize;
-  $("dev-mac").textContent = info.mac || "已就绪";
-  $("dev-usb").textContent = `${formatHex4(info.usbVid)} : ${formatHex4(info.usbPid)}`;
+  $("dev-mac").textContent = info.mac || "已读取";
+  $("dev-usb").textContent = `${formatHex4(info.usbVid)}:${formatHex4(info.usbPid)}`;
 
   const badge = $("dev-verify-badge");
   if (badge) {
-    badge.textContent = info.compatible ? "✓ 硬件匹配通过" : "✕ 非 ESP32-S3 设备";
+    badge.textContent = info.compatible ? "✓ 硬件匹配" : "✕ 非 ESP32-S3";
     badge.className = info.compatible ? "verify-badge is-ok" : "verify-badge is-err";
   }
 
@@ -188,7 +266,7 @@ function renderDeviceCard(info) {
 
 async function loadEsptoolModule() {
   if (!state.esptoolMod) {
-    appendLog(`加载 WebSerial 烧录引擎 (${ESPTOOL_BUNDLE_URL})...`);
+    appendLog(`加载烧录组件 (${ESPTOOL_BUNDLE_URL})...`);
     state.esptoolMod = await import(ESPTOOL_BUNDLE_URL);
   }
   return state.esptoolMod;
@@ -220,16 +298,12 @@ async function cleanupConnection() {
     if (state.transport) {
       await state.transport.disconnect();
     }
-  } catch (_) {
-    // 忽略断开时的串口状态异常
-  }
+  } catch (_) {}
   try {
     if (state.port && state.port.readable) {
       await state.port.close();
     }
-  } catch (_) {
-    // 忽略已关闭状态
-  }
+  } catch (_) {}
   state.transport = null;
   state.loader = null;
   state.port = null;
@@ -241,7 +315,7 @@ async function cleanupConnection() {
 async function connectAndIdentifyDevice(useFilteredPorts = true) {
   if (state.flashing) return;
   if (!("serial" in navigator)) {
-    setBanner("error", "当前浏览器不支持 WebSerial USB 串口。请使用桌面版 Chrome 或 Edge（89+）并通过 HTTPS 打开此页。");
+    setBanner("error", "当前浏览器不支持 WebSerial，请使用桌面版 Chrome 或 Edge 打开。");
     return;
   }
 
@@ -257,12 +331,12 @@ async function connectAndIdentifyDevice(useFilteredPorts = true) {
       setBanner(
         "warn",
         useFilteredPorts
-          ? "未选择串口。若弹窗中未看到小纸 Pico，请确认使用了支持数据传输的 USB 线、按右侧电源键唤醒设备，或点击下方「兼容模式：显示全部串口」重试。"
-          : "已取消串口选择。"
+          ? "未选择串口。请检查数据线并短按电源键唤醒设备，或点「显示全部串口」重试。"
+          : "已取消选择。"
       );
       return;
     }
-    setBanner("error", `请求 USB 串口失败：${err?.message || err}`);
+    setBanner("error", `打开串口失败：${err?.message || err}`);
     return;
   }
 
@@ -272,11 +346,11 @@ async function connectAndIdentifyDevice(useFilteredPorts = true) {
   const connectBtn = $("btn-connect-filtered");
   if (connectBtn) {
     connectBtn.disabled = true;
-    connectBtn.textContent = "正在握手识别设备…";
+    connectBtn.textContent = "正在连接识别…";
   }
 
   try {
-    setProgressStage(1, 8, "第 1/5 步：正在与小纸 Pico 握手通信…", "正在同步 ESP32-S3 USB Serial/JTAG Stub 加载器");
+    setProgressStage(1, 8, "正在连接小纸 Pico…", "同步 ESP32-S3 USB Serial/JTAG 加载器");
     const { ESPLoader, Transport } = await loadEsptoolModule();
     const portInfo = selectedPort.getInfo ? selectedPort.getInfo() : {};
 
@@ -290,7 +364,17 @@ async function connectAndIdentifyDevice(useFilteredPorts = true) {
 
     const chipDesc = await loader.main();
     const chipName = loader?.chip?.CHIP_NAME || chipDesc || "未知芯片";
-    const compatible = chipName.toUpperCase().includes("ESP32-S3") || String(chipDesc).toUpperCase().includes("ESP32-S3");
+    const compatible =
+      chipName.toUpperCase().includes("ESP32-S3") ||
+      String(chipDesc).toUpperCase().includes("ESP32-S3");
+
+    if (compatible && typeof loader.flashSetParameters === "function") {
+      try {
+        await loader.flashSetParameters(READ_PICO_FLASH_BYTES);
+      } catch (paramErr) {
+        appendLog(`同步 16MB Flash 参数提示：${paramErr?.message || paramErr}`);
+      }
+    }
 
     let mac = "";
     try {
@@ -324,27 +408,19 @@ async function connectAndIdentifyDevice(useFilteredPorts = true) {
     updateModeUI();
 
     if (compatible) {
-      setProgressStage(
-        1,
-        15,
-        "设备识别成功：小纸 Pico (ESP32-S3)",
-        `Flash ${flashSize} · MAC ${mac || "已读取"} · 请确认上方安装方式后点击开始刷入`
-      );
-      setBanner("ok", "已成功连接并验证小纸 Pico 硬件！请确认「安装及清除设置方式」，然后点击开始刷入。");
+      setProgressStage(1, 15, "设备就绪：小纸 Pico (ESP32-S3)", `Flash ${flashSize} · MAC ${mac || "已验证"}`);
+      setBanner("ok", "设备验证通过，请选择安装方式后点击开始刷写。");
     } else {
-      setBanner("error", `检测到当前连接芯片为 ${chipName}，并非小纸 Pico (ESP32-S3)，已自动拦截刷写以保护硬件。`);
+      setBanner("error", `检测到 ${chipName}，非小纸 Pico (ESP32-S3)，已拦截刷写。`);
     }
   } catch (err) {
-    appendLog(`设备识别异常：${err?.stack || err?.message || err}`);
+    appendLog(`识别异常：${err?.stack || err?.message || err}`);
     await cleanupConnection();
-    setBanner(
-      "error",
-      `设备握手失败：${err?.message || err}。请关闭可能占用串口的软件，换用 USB-A 转 C 数据线，或短按右侧电源键唤醒后再试。`
-    );
+    setBanner("error", `连接失败：${err?.message || err}。请换用支持数据传输的 USB-A 转 C 线或唤醒设备后重试。`);
   } finally {
     if (connectBtn) {
       connectBtn.disabled = false;
-      connectBtn.textContent = state.connected ? "重新选择小纸 Pico 端口" : "连接并识别小纸 Pico（仅显示相关设备）";
+      connectBtn.textContent = state.connected ? "重新选择端口" : "连接并识别设备";
     }
   }
 }
@@ -352,12 +428,12 @@ async function connectAndIdentifyDevice(useFilteredPorts = true) {
 async function downloadFirmwareWithProgress(url) {
   const resp = await fetch(url, { cache: "no-store" });
   if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status} (${url}) — 请确认发布页已生成合并固件镜像`);
+    throw new Error(`固件下载失败 HTTP ${resp.status} (${url})`);
   }
   const total = Number(resp.headers.get("content-length")) || 0;
   if (!resp.body || !total) {
     const buf = await resp.arrayBuffer();
-    setProgressStage(2, 28, "第 2/5 步：固件镜像下载完成", `共 ${(buf.byteLength / (1024 * 1024)).toFixed(2)} MB`);
+    setProgressStage(2, 28, "固件镜像下载完成", `${(buf.byteLength / (1024 * 1024)).toFixed(2)} MB`);
     return new Uint8Array(buf);
   }
 
@@ -373,8 +449,8 @@ async function downloadFirmwareWithProgress(url) {
     setProgressStage(
       2,
       15 + dlRatio * 15,
-      "第 2/5 步：正在下载墨简合并固件镜像…",
-      `${(received / (1024 * 1024)).toFixed(2)} / ${(total / (1024 * 1024)).toFixed(2)} MB (${Math.round(dlRatio * 100)}%)`
+      "正在下载墨简 (PicoPure) 固件…",
+      `${(received / (1024 * 1024)).toFixed(2)} / ${(total / (1024 * 1024)).toFixed(2)} MB`
     );
   }
 
@@ -388,39 +464,35 @@ async function downloadFirmwareWithProgress(url) {
 }
 
 export function buildFlashSegments(mergedBytes, installMode) {
-  if (!(mergedBytes instanceof Uint8Array) || mergedBytes.byteLength < 0x20000) {
-    throw new Error("固件镜像尺寸异常，已中止写入以保护设备");
+  if (!(mergedBytes instanceof Uint8Array) || mergedBytes.byteLength < ASSETS_PARTITION_OFFSET + 0x1000) {
+    throw new Error("固件镜像不完整（缺少内置资产分区），已中止写入");
   }
   if (mergedBytes[0] !== 0xe9) {
-    throw new Error("固件头部缺少 ESP32-S3 Bootloader 魔数 (0xE9)，已拒绝写入");
+    throw new Error("固件缺少 ESP32-S3 引导头魔数 (0xE9)，已拒绝写入");
   }
 
-  // 模式 1：全新纯净安装（全片擦除 + 0x0 完整写入）
   if (installMode === "clean_erase") {
     return [
       {
-        label: "完整系统镜像 (Bootloader + 分区表 + 主程序 + 内置字库/微书)",
+        label: "完整镜像 (引导 + 分区表 + 墨简主程序 + 内置字库)",
         address: 0x0,
         bytes: mergedBytes,
       },
     ];
   }
 
-  // 模式 2：保留设置无损升级（跳过 0x9000..0xF000 NVS，且不触碰 0x820000+ 的 lfs_state）
+  // 保留设置升级：跳过 NVS (0x9000..0xF000)，且不触碰 0x820000+ 的 lfs_state
   const endLimit = Math.min(mergedBytes.byteLength, LFS_STATE_OFFSET);
-  const headSlice = mergedBytes.subarray(0x0, NVS_PARTITION_OFFSET);
-  const appAndAssetsSlice = mergedBytes.subarray(NVS_PARTITION_END, endLimit);
-
   return [
     {
-      label: "引导与分区表段 (0x0000..0x9000)",
+      label: "引导与分区表 (0x0000..0x9000)",
       address: 0x0,
-      bytes: headSlice,
+      bytes: mergedBytes.subarray(0x0, NVS_PARTITION_OFFSET),
     },
     {
-      label: "主程序与内置资产段 (0xF000..0x820000，已跳过 NVS 与 lfs_state)",
+      label: "主程序与内置资产 (跳过 NVS 与 lfs_state)",
       address: NVS_PARTITION_END,
-      bytes: appAndAssetsSlice,
+      bytes: mergedBytes.subarray(NVS_PARTITION_END, endLimit),
     },
   ];
 }
@@ -446,32 +518,26 @@ async function startFirmwareFlash() {
   const tStart = performance.now();
 
   try {
-    // 阶段 2：下载固件镜像
-    setProgressStage(2, 16, "第 2/5 步：正在拉取墨简固件镜像…", state.firmwareUrl);
-    const mergedBytes = await downloadFirmwareWithProgress(state.firmwareUrl);
+    setProgressStage(2, 16, "正在获取墨简 (PicoPure) 固件…", state.firmwareUrl);
+    const rawBytes = await downloadFirmwareWithProgress(state.firmwareUrl);
+    const mergedBytes = await normalizeBootloaderHeader(rawBytes);
     const segments = buildFlashSegments(mergedBytes, state.installMode);
 
-    // 阶段 3：按用户所选模式执行全片擦除或保留分区准备
+    if (typeof state.loader.flashSetParameters === "function") {
+      try {
+        await state.loader.flashSetParameters(READ_PICO_FLASH_BYTES);
+      } catch (_) {}
+    }
+
     if (state.installMode === "clean_erase") {
-      setProgressStage(
-        3,
-        34,
-        "第 3/5 步：正在执行全新纯净擦除（初始化内置 Flash 分区）…",
-        "预计耗时 10~25 秒，TF 卡书籍与主板 PMU 出厂 VCOM 不受任何影响"
-      );
-      appendLog("执行 eraseFlash() 全片擦除内置 Flash（保留 PMU VCOM 与 TF 卡）...");
+      setProgressStage(3, 34, "正在擦除内置存储…", "约 10–25 秒，TF 卡与 PMU VCOM 不受影响");
+      appendLog("执行全片擦除 eraseFlash()...");
       await state.loader.eraseFlash();
     } else {
-      setProgressStage(
-        3,
-        34,
-        "第 3/5 步：已启用保留设置模式，跳过 NVS 与 lfs_state 用户数据区…",
-        "保留已存 Wi-Fi 凭据与机身内置阅读设置，仅更新系统代码与只读资产"
-      );
+      setProgressStage(3, 34, "保留设置模式就绪…", "已跳过 NVS 与 lfs_state 用户配置区");
       appendLog("保留设置模式：跳过 NVS (0x9000..0xF000) 与 lfs_state (0x820000+)...");
     }
 
-    // 阶段 4：流式压缩写入并校验 MD5
     const totalWriteBytes = segments.reduce((acc, s) => acc + s.bytes.byteLength, 0);
     const segSizes = segments.map((s) => s.bytes.byteLength);
     const fileArray = segments.map((s) => ({
@@ -502,23 +568,15 @@ async function startFirmwareFlash() {
         setProgressStage(
           4,
           38 + globalRatio * 56,
-          `第 4/5 步：正在写入固件并校验 (${Math.round(globalRatio * 100)}%)…`,
-          `${segments[fileIndex].label} · ${(approxGlobalBytes / (1024 * 1024)).toFixed(2)} / ${(totalWriteBytes / (1024 * 1024)).toFixed(2)} MB · ${speedKB} KB/s`
+          `正在写入并校验 (${Math.round(globalRatio * 100)}%)…`,
+          `${(approxGlobalBytes / (1024 * 1024)).toFixed(2)} / ${(totalWriteBytes / (1024 * 1024)).toFixed(2)} MB · ${speedKB} KB/s`
         );
       },
     });
 
-    // 阶段 5：自动硬件复位重启进入墨简 PicoPure
-    setProgressStage(5, 97, "第 5/5 步：写入校验通过，正在重启小纸 Pico…", "正在发送 USB 硬件复位信号");
+    setProgressStage(5, 97, "校验通过，正在重启进入墨简…", "清除 USB 下载锁存并发送硬件复位");
     try {
-      if (typeof state.loader.hardReset === "function") {
-        await state.loader.hardReset();
-      } else if (state.transport) {
-        await state.transport.setDTR(false);
-        await state.transport.setRTS(true);
-        await new Promise((r) => setTimeout(r, 120));
-        await state.transport.setRTS(false);
-      }
+      await resetEsp32S3ToApp(state.transport, state.loader);
     } catch (rstErr) {
       appendLog(`自动复位提示：${rstErr?.message || rstErr}`);
     }
@@ -529,10 +587,10 @@ async function startFirmwareFlash() {
     setProgressStage(
       5,
       100,
-      `🎉 墨简 PicoPure ${state.firmwareVersion} 刷写圆满完成！`,
-      `总耗时 ${totalSec} 秒 · 请查看下方刷机完成后唤醒与目录说明`
+      `墨简 (PicoPure) ${state.firmwareVersion} 刷写完成`,
+      `耗时 ${totalSec} 秒 · 设备正在启动`
     );
-    setBanner("ok", "固件刷入完成！现在可以拔下 USB 数据线，短按小纸 Pico 右侧电源键开始阅读。");
+    setBanner("ok", "刷写成功！小纸 Pico 正在启动进入墨简 (PicoPure)，现在可以拔下数据线。");
 
     const postGuide = $("post-flash-guide");
     if (postGuide) {
@@ -541,10 +599,7 @@ async function startFirmwareFlash() {
     }
   } catch (err) {
     appendLog(`刷写错误：${err?.stack || err?.message || err}`);
-    setBanner(
-      "error",
-      `刷写中断：${err?.message || err}。小纸 Pico 内置 ROM USB 下载模式不会变砖，请保持数据线连接并重新点击「连接并识别小纸 Pico」重试即可。`
-    );
+    setBanner("error", `刷写中断：${err?.message || err}。保持连接并重新点击「连接并识别设备」即可重试。`);
   } finally {
     state.flashing = false;
     if (connectBtn) connectBtn.disabled = false;
@@ -559,7 +614,9 @@ function initCapabilitiesBanner() {
   const unsupported = $("browser-warning");
   if (!unsupported) return;
   const hasSerial = typeof navigator !== "undefined" && "serial" in navigator;
-  const secure = typeof window !== "undefined" && (window.isSecureContext || location.hostname === "localhost" || location.hostname === "127.0.0.1");
+  const secure =
+    typeof window !== "undefined" &&
+    (window.isSecureContext || location.hostname === "localhost" || location.hostname === "127.0.0.1");
   if (!hasSerial || !secure) {
     unsupported.hidden = false;
   }
@@ -580,14 +637,14 @@ function bindEvents() {
   $("btn-disconnect")?.addEventListener("click", async () => {
     if (state.flashing) return;
     await cleanupConnection();
-    setBanner("warn", "已断开与小纸 Pico 的串口连接。");
+    setBanner("warn", "已断开串口连接。");
   });
 
   if (typeof navigator !== "undefined" && "serial" in navigator) {
     navigator.serial.addEventListener("disconnect", (ev) => {
       if (state.port && ev.target === state.port && !state.flashing) {
         cleanupConnection();
-        setBanner("warn", "检测到小纸 Pico USB 连接已断开。");
+        setBanner("warn", "USB 连接已断开。");
       }
     });
   }

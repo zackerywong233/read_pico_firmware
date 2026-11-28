@@ -48,7 +48,7 @@ AI エージェント向けの構成、`board_hal` 契約、用語集、コメ�
 
 ### 1. ガイド付きブラウザー書き込みとローカル OTA 更新
 
-デスクトップ版 Chrome または Edge で [Read Pico ガイド付きブラウザー書き込みページ](https://zackerywong233.github.io/read_pico_firmware/) を開くと、機能紹介の確認、Read Pico 関連ポートのみを表示する USB フィルター（`VID 0x303A`）、ESP32-S3 チップ／Flash／MAC の自動検証、**クリーンインストール（内蔵 Flash 消去）** と **設定保持アップデート**（`nvs` と `lfs_state` を保持）の選択、5 段階プログレスバー、書き込み後の起動ガイドを利用できます（TF カード内のデータや CW32L010 PMU 内の出荷時 VCOM は保持されます）。以降の更新は `update.bin` を `/sdcard/update.bin` に配置し、設定からオフライン更新を実行するだけで完了します。詳細は [ブラウザー書き込みガイド](docs/WEB_FLASHER.md) を参照してください。
+デスクトップ版 Chrome または Edge で [Read Pico · PicoPure（墨簡）オンライン書き込みページ](https://zackerywong233.github.io/read_pico_firmware/) を開くと、Read Pico 関連ポートのみを表示する USB フィルター（`VID 0x303A`）、`ESP32-S3` チップ／Flash／MAC の検証、**クリーンインストール（内蔵 Flash 消去）** と **設定保持アップデート**（`nvs` と `lfs_state` を保持）の選択、自動リセット起動まで 3 ステップで完了します（TF カード内のデータや CW32L010 PMU 内の出荷時 VCOM は保持されます）。以降の更新は `update.bin`（または `pico-os-app.bin`）を `/sdcard/` 直下に配置し、設定からオフライン更新を実行するだけで完了します。詳細は [ブラウザー書き込みガイド](docs/WEB_FLASHER.md) を参照してください。
 
 ### 2. ESP-IDF v6.1 ビルド
 

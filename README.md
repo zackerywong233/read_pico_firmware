@@ -48,7 +48,7 @@ Agent architecture notes, `board_hal` contracts, glossary, and coding rules live
 
 ### 1. Guided Browser Flasher & Offline Updates
 
-Open the [Guided Browser Flasher](https://zackerywong233.github.io/read_pico_firmware/) in desktop Chrome or Edge to inspect firmware highlights, filter USB serial ports exclusively to Read Pico (`VID 0x303A`), verify chip/Flash/MAC identity, choose between **Clean Install (Erase internal Flash)** and **Keep Settings Upgrade** (preserving `nvs` Wi-Fi credentials & `lfs_state`), monitor the 5-stage progress bar, and follow the post-flash wake & TF card guide (TF card files and factory VCOM in the CW32L010 PMU remain untouched). Subsequent updates require no browser or cable tools — simply copy `update.bin` to `/sdcard/update.bin` and tap **Offline Update** in Settings. See [Browser Flashing](docs/WEB_FLASHER.md).
+Open the [Guided Browser Flasher](https://zackerywong233.github.io/read_pico_firmware/) in desktop Chrome or Edge to filter USB serial ports to Read Pico (`VID 0x303A`), verify `ESP32-S3` / Flash / MAC hardware identity, choose between **Clean Install (Erase internal Flash)** and **Keep Settings Upgrade** (preserving `nvs` Wi-Fi credentials & `lfs_state`), and flash **PicoPure (墨简)** in three concise steps while keeping TF card files and factory VCOM in the CW32L010 PMU untouched. Subsequent updates require no browser or cable tools — copy `update.bin` (or `pico-os-app.bin`) to `/sdcard/` and tap **Offline Update** in Settings. See [Browser Flashing](docs/WEB_FLASHER.md).
 
 ### 2. ESP-IDF v6.1 Build
 

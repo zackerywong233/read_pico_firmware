@@ -1541,11 +1541,13 @@ static bool mobi_load_spine(pp_book_doc_t *doc, uint16_t spine_idx) {
     char    *utf8_out = (char *)(s_arenas->epub_inflate_pool + s_arenas->epub_inflate_cap / 2);
     size_t   raw_used = 0;
 
-    uint8_t comp_rec[8192];
+    const size_t comp_rec_cap = 8192U;
+    uint8_t *comp_rec = (uint8_t *)hal_psram_alloc(comp_rec_cap);
+    if (!comp_rec) return false;
     for (uint16_t r = r_start; r < r_end && raw_used + 4200U < half_cap; ++r) {
         if (doc->mobi_rec_offs[r + 1] <= doc->mobi_rec_offs[r]) continue;
         size_t clen = doc->mobi_rec_offs[r + 1] - doc->mobi_rec_offs[r];
-        if (clen > sizeof(comp_rec)) clen = sizeof(comp_rec);
+        if (clen > comp_rec_cap) clen = comp_rec_cap;
         if (fseek(doc->fp, (long)doc->mobi_rec_offs[r], SEEK_SET) != 0 ||
             fread(comp_rec, 1, clen, doc->fp) != clen) break;
         clen = mobi_trim_trailing_extra(comp_rec, clen, doc->mobi_extra_flags);
@@ -1556,6 +1558,7 @@ static bool mobi_load_spine(pp_book_doc_t *doc, uint16_t spine_idx) {
             raw_used += palmdoc_lz77_decompress(comp_rec, clen, raw_out + raw_used, half_cap - raw_used);
         }
     }
+    hal_psram_free(comp_rec);
     raw_out[raw_used] = '\0';
 
     size_t skip = 0;
@@ -1573,20 +1576,28 @@ static bool mobi_load_spine(pp_book_doc_t *doc, uint16_t spine_idx) {
 /* ---- 5. HTML (.html / .htm / .xhtml) 流式分片引擎 ---- */
 
 static bool html_mount_structure(pp_book_doc_t *doc) {
-    uint8_t sample[4096];
+    const size_t head_cap = 4096U;
+    uint8_t *sample = (uint8_t *)hal_psram_alloc(head_cap);
+    char *utf8_head = (char *)hal_psram_alloc(head_cap);
+    if (!sample || !utf8_head) {
+        hal_psram_free(sample);
+        hal_psram_free(utf8_head);
+        return false;
+    }
     size_t slen = 0;
-    if (fseek(doc->fp, 0, SEEK_SET) == 0) slen = fread(sample, 1, sizeof(sample) - 1, doc->fp);
+    if (fseek(doc->fp, 0, SEEK_SET) == 0) slen = fread(sample, 1, head_cap - 1U, doc->fp);
     sample[slen] = '\0';
 
     size_t bom = 0;
     doc->txt_enc = pp_encoding_detect(sample, slen, &bom);
     doc->txt_bom_len = (uint32_t)bom;
 
-    char utf8_head[4096];
-    transcode_bytes_to_utf8(doc->txt_enc, sample + bom, slen - bom, utf8_head, sizeof(utf8_head));
+    transcode_bytes_to_utf8(doc->txt_enc, sample + bom, slen - bom, utf8_head, head_cap);
     char htitle[PP_MAX_NAME] = { 0 };
     extract_xml_tag_text(utf8_head, "<title", "</title>", htitle, sizeof(htitle));
-    if (htitle[0]) strncpy(doc->title, htitle, sizeof(doc->title) - 1);
+    if (htitle[0]) strncpy(doc->title, htitle, sizeof(htitle) - 1);
+    hal_psram_free(utf8_head);
+    hal_psram_free(sample);
 
     // 按约 24KB 且对齐到 '>' 边界切分 HTML 大文件
     const uint32_t slice_target = 24576U;
@@ -2200,9 +2211,10 @@ bool pp_book_peek_metadata(const char *path, char *out_title, size_t title_cap,
                                         out_author, author_cap, NULL) &&
              out_title && out_title[0] != '\0';
     } else if (fmt == PP_FMT_FB2 || fmt == PP_FMT_HTML) {
-        uint8_t hdr[4096];
-        if (fseek(fp, 0, SEEK_SET) == 0) {
-            size_t n = fread(hdr, 1, sizeof(hdr) - 1, fp);
+        const size_t hdr_cap = 4096U;
+        uint8_t *hdr = (uint8_t *)hal_psram_alloc(hdr_cap);
+        if (hdr && fseek(fp, 0, SEEK_SET) == 0) {
+            size_t n = fread(hdr, 1, hdr_cap - 1U, fp);
             hdr[n] = '\0';
             if (fmt == PP_FMT_FB2 && n >= 4 && le32(hdr) == 0x04034B50U) {
                 epub_zip_entry_t *ents = NULL;
@@ -2232,6 +2244,7 @@ bool pp_book_peek_metadata(const char *path, char *out_title, size_t title_cap,
             }
             ok = out_title && out_title[0] != '\0';
         }
+        hal_psram_free(hdr);
     } else if (fmt == PP_FMT_MD) {
         char head[1024];
         if (fseek(fp, 0, SEEK_SET) == 0) {
@@ -2359,11 +2372,17 @@ pp_book_doc_t *pp_book_open(const char *path, const pp_config_t *cfg,
         doc->cur_block_idx   = init_blk;
         doc->cur_cp_in_block = init_cp;
     } else {
-        uint8_t sample[4096];
+        const size_t sample_cap = 4096U;
+        uint8_t *sample = (uint8_t *)hal_psram_alloc(sample_cap);
+        if (!sample) {
+            pp_book_close(doc);
+            return NULL;
+        }
         size_t slen = 0;
-        if (fseek(doc->fp, 0, SEEK_SET) == 0) slen = fread(sample, 1, sizeof(sample), doc->fp);
+        if (fseek(doc->fp, 0, SEEK_SET) == 0) slen = fread(sample, 1, sample_cap, doc->fp);
         size_t bom = 0;
         doc->txt_enc     = (doc->fmt == PP_FMT_RTF) ? PP_ENC_UTF8 : pp_encoding_detect(sample, slen, &bom);
+        hal_psram_free(sample);
         doc->txt_bom_len = (uint32_t)bom;
         if (doc->fmt == PP_FMT_MD) {
             char fm_title[PP_MAX_NAME] = { 0 };
@@ -2520,15 +2539,17 @@ bool pp_book_prev_page(pp_book_doc_t *doc, uint16_t canvas_w, uint16_t canvas_h,
         }
 
         uint32_t probe = back, best_prev = back;
-        pp_typeset_page_t trial;
+        pp_typeset_page_t *trial = (pp_typeset_page_t *)hal_psram_alloc(sizeof(pp_typeset_page_t));
+        if (!trial) return false;
         for (int guard = 0; guard < 24 && probe < doc->cur_byte_off; ++guard) {
             best_prev = probe;
             if (!load_stream_window(doc, probe, cfg)) break;
             if (!pp_typeset_layout_page(doc->blocks, doc->block_count, 0, 0,
-                                        canvas_w, canvas_h, cfg, &trial)) break;
-            if (trial.next_offset >= doc->cur_byte_off || trial.next_offset <= probe) break;
-            probe = trial.next_offset;
+                                        canvas_w, canvas_h, cfg, trial)) break;
+            if (trial->next_offset >= doc->cur_byte_off || trial->next_offset <= probe) break;
+            probe = trial->next_offset;
         }
+        hal_psram_free(trial);
         doc->cur_byte_off = best_prev;
         return pp_book_layout_current(doc, canvas_w, canvas_h, cfg, out_page);
     }
@@ -2547,21 +2568,23 @@ bool pp_book_prev_page(pp_book_doc_t *doc, uint16_t canvas_w, uint16_t canvas_h,
 
     uint16_t b = 0, prev_b = 0;
     uint32_t c = 0, prev_c = 0;
-    pp_typeset_page_t trial;
+    pp_typeset_page_t *trial = (pp_typeset_page_t *)hal_psram_alloc(sizeof(pp_typeset_page_t));
+    if (!trial) return false;
     for (int guard = 0; guard < 256; ++guard) {
         prev_b = b;
         prev_c = c;
         if (!pp_typeset_layout_page(doc->blocks, doc->block_count, b, c,
-                                    canvas_w, canvas_h, cfg, &trial)) break;
-        if (!trial.has_more) break;
+                                    canvas_w, canvas_h, cfg, trial)) break;
+        if (!trial->has_more) break;
         if (!to_end_of_prev &&
-            (trial.next_block_idx > stop_blk ||
-             (trial.next_block_idx == stop_blk && trial.next_cp_in_block >= stop_cp))) {
+            (trial->next_block_idx > stop_blk ||
+             (trial->next_block_idx == stop_blk && trial->next_cp_in_block >= stop_cp))) {
             break;
         }
-        b = trial.next_block_idx;
-        c = trial.next_cp_in_block;
+        b = trial->next_block_idx;
+        c = trial->next_cp_in_block;
     }
+    hal_psram_free(trial);
     doc->cur_block_idx   = prev_b;
     doc->cur_cp_in_block = prev_c;
     return pp_book_layout_current(doc, canvas_w, canvas_h, cfg, out_page);

@@ -48,6 +48,14 @@ extern "C" {
 #define PP_MAX_PATH         256
 #define PP_MAX_NAME         96
 
+/* ---- 统一固件名称与版本标识 / Canonical Firmware Identity & Version ---- */
+#define PP_FW_NAME_ZH       "墨简"
+#define PP_FW_NAME_EN       "PicoPure"
+#define PP_FW_NAME_FULL     "墨简 (PicoPure)"
+#ifndef PP_FW_VERSION
+#define PP_FW_VERSION       "v2.1.1"
+#endif
+
 /// 矩形几何结构 / Integer rectangle
 typedef struct {
     int16_t x;

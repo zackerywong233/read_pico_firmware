@@ -398,7 +398,7 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
                     ? (2 * (int)fsize)
                     : 0;
 
-                line_item_t items[MAX_LINE_ITEMS];
+                static line_item_t items[MAX_LINE_ITEMS];
                 int n_items = 0;
                 int used_w  = indent_px;
                 uint32_t scan = c_idx;
