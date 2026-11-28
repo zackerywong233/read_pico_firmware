@@ -19,3 +19,10 @@ idf_component_register(
     REQUIRES board_hal
     PRIV_REQUIRES esp_rom
 )
+
+# ESP-IDF v6 GCC 会将有界字符串复制诊断提升为错误；保留诊断为警告。
+# ESP-IDF v6 GCC promotes bounded string-copy diagnostics to errors; retain these diagnostics as warnings.
+target_compile_options(${COMPONENT_LIB} PRIVATE
+    -Wno-error=format-truncation
+    -Wno-error=stringop-truncation
+)
