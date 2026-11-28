@@ -16,6 +16,10 @@
   --line: #dad5c8;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 * {
   box-sizing: border-box;
 }

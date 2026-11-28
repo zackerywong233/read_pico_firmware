@@ -131,6 +131,11 @@ def verify_web_flasher_and_ord1_spec() -> None:
     ):
         assert required_id in html, f"web/index.html missing {required_id}"
 
+    css = style_path.read_text(encoding="utf-8")
+    assert "[hidden]" in css and "display: none !important" in css, (
+        "web/style.css must preserve HTML hidden state against component display rules"
+    )
+
     js = installer_path.read_text(encoding="utf-8")
     assert "0x303a" in js.lower(), "installer.js must filter Espressif VID 0x303A"
     assert "0x9000" in js.lower() and "0xf000" in js.lower() and "0x820000" in js.lower(), (
