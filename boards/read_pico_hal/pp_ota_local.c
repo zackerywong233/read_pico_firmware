@@ -1,0 +1,88 @@
+/*
+ * SPDX-FileCopyrightText: 2026 mindreset
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * 中文：纯本地离线固件升级（从 /sdcard/update.bin 流式写入备用 OTA 槽位并带回滚保护重启）。
+ *
+ * English: Local offline firmware update streaming /sdcard/update.bin into the
+ * inactive OTA slot with automatic bootloader rollback protection.
+ *
+ * 冻结：零联网依赖；写入完成校验通过后才切换启动分区。
+ * Frozen: Zero network dependency; switch boot partition only after full image verification.
+ */
+
+#include "pp_board_read_pico.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_system.h"
+
+static const char *TAG = "pp_ota";
+
+bool pp_ota_impl_apply(const char *bin_path, char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap) err_buf[0] = '\0';
+    if (!bin_path || !bin_path[0]) return false;
+
+    FILE *fp = fopen(bin_path, "rb");
+    if (!fp) {
+        if (err_buf) snprintf(err_buf, err_cap, "未找到 update.bin");
+        return false;
+    }
+
+    const esp_partition_t *update_part = esp_ota_get_next_update_partition(NULL);
+    if (!update_part) {
+        fclose(fp);
+        if (err_buf) snprintf(err_buf, err_cap, "OTA 分区不可用");
+        return false;
+    }
+
+    const size_t chunk_sz = 32768U;
+    uint8_t *buf = (uint8_t *)hal_psram_alloc(chunk_sz);
+    if (!buf) {
+        fclose(fp);
+        if (err_buf) snprintf(err_buf, err_cap, "内存不足");
+        return false;
+    }
+
+    esp_ota_handle_t ota_hdl = 0;
+    esp_err_t err = esp_ota_begin(update_part, OTA_WITH_SEQUENTIAL_WRITES, &ota_hdl);
+    if (err != ESP_OK) {
+        hal_psram_free(buf);
+        fclose(fp);
+        if (err_buf) snprintf(err_buf, err_cap, "%s", esp_err_to_name(err));
+        return false;
+    }
+
+    size_t n;
+    while ((n = fread(buf, 1, chunk_sz, fp)) > 0) {
+        err = esp_ota_write(ota_hdl, buf, n);
+        if (err != ESP_OK) {
+            (void)esp_ota_abort(ota_hdl);
+            hal_psram_free(buf);
+            fclose(fp);
+            if (err_buf) snprintf(err_buf, err_cap, "%s", esp_err_to_name(err));
+            return false;
+        }
+    }
+    fclose(fp);
+    hal_psram_free(buf);
+
+    err = esp_ota_end(ota_hdl);
+    if (err != ESP_OK) {
+        if (err_buf) snprintf(err_buf, err_cap, "镜像校验失败");
+        return false;
+    }
+
+    err = esp_ota_set_boot_partition(update_part);
+    if (err != ESP_OK) {
+        if (err_buf) snprintf(err_buf, err_cap, "激活分区失败");
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Offline OTA complete; rebooting into %s", update_part->label);
+    esp_restart();
+    return true;
+}

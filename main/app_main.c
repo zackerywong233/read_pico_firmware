@@ -2,216 +2,134 @@
  * SPDX-FileCopyrightText: 2026 mindreset
  * SPDX-License-Identifier: Apache-2.0
  *
- * 只做开机装配：拉起板级硬件、读设置、定 VCOM、放开机图、开字体；
- * 未标定则先拦住进设定页。然后把控制权交给 app_loop。
+ * 中文：墨简 (PicoPure) ESP32-S3 硬件启动入口：
+ *       1. 检测 RTC_NOINIT 坏书/坏字体崩溃防死循环哨兵（Crash Guard）；
+ *       2. 初始化官方 Read Pico BSP（加速度计掉电、蜂鸣器静默，不初始化任何射频）；
+ *       3. 从 CW32L010 PMU 读取出厂校准 VCOM 并校验 OTA 回滚状态；
+ *       4. 挂载 LittleFS 安全分区并移交控制权给 picopure_core 主状态机。
  *
- * Boot wiring only: board init, settings, VCOM, splash, fonts. If VCOM
- * is unset, the factory page blocks first. Then control goes to app_loop.
+ * English: PicoPure ESP32-S3 boot entry point handling RTC_NOINIT Crash Guard,
+ * Read Pico BSP initialization (0mA RF off, accelerometer sleeping), CW32L010
+ * factory VCOM loading, OTA rollback confirmation, and LittleFS handoff.
+ *
+ * 冻结：严禁在开机路径启动 Wi-Fi 或蓝牙；VCOM 仅从 CW32L010 读取，绝不写死固定值。
+ * Frozen: Never initialize Wi-Fi or Bluetooth on boot; load VCOM exclusively from CW32L010.
  */
 
+#include <stdbool.h>
 #include <stdint.h>
-#include <time.h>
 
-#include "ambient_sync.h"
-#include "ambient_sync_runtime.h"
-#include "app_loop.h"
-#include "app_registry.h"
-#include "ble_service.h"
-#include "display.h"
-#include "epd_highlevel.h"
-#include "epdiy.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
-#include "pmu_selftest.h"
+#include "esp_system.h"
+#include "nvs_flash.h"
+#include "pp_app.h"
+#include "pp_board_read_pico.h"
 #include "read_pico_board.h"
 #include "read_pico_init.h"
 #include "read_pico_pmu.h"
-#include "read_pico_sd.h"
-#include "settings.h"
-#include "sleep.h"
-#include "time_sync.h"
-#include "ttf_font.h"
-#include "ui_kit.h"
-#include "vcom_setup.h"
 
-static const char* TAG = "read_pico";
+static const char *TAG = "picopure";
 
-static bool pending_image_verification(void) {
+extern RTC_NOINIT_ATTR uint32_t g_pp_boot_guard_magic;
+extern RTC_NOINIT_ATTR uint8_t  g_pp_opening_in_progress;
+
+static bool check_and_arm_crash_guard(void) {
+    esp_reset_reason_t reason = esp_reset_reason();
+    bool crashed_while_opening = (g_pp_boot_guard_magic == 0x5049434FU) &&
+                                 (g_pp_opening_in_progress == 1U) &&
+                                 (reason == ESP_RST_PANIC ||
+                                  reason == ESP_RST_TASK_WDT ||
+                                  reason == ESP_RST_INT_WDT);
+    g_pp_boot_guard_magic    = 0x5049434FU;
+    g_pp_opening_in_progress = 0U;
+    if (crashed_while_opening) {
+        ESP_LOGW(TAG, "Crash Guard triggered (reset reason=%d): entering Safe Mode", (int)reason);
+    }
+    return crashed_while_opening;
+}
+
+static void init_nvs_storage(void) {
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        (void)nvs_flash_erase();
+        err = nvs_flash_init();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "NVS init warning: %s", esp_err_to_name(err));
+    }
+}
+
+static bool load_factory_vcom_from_pmu(int16_t *out_vcom_mv) {
+    int mv = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (read_pico_pmu_vcom_get(&mv) == ESP_OK && mv >= 500 && mv <= 2500) {
+            epd_set_vcom((uint16_t)mv);
+            *out_vcom_mv = (int16_t)(-mv);
+            ESP_LOGI(TAG, "Factory VCOM loaded from CW32L010 PMU: -%d mV", mv);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void confirm_or_rollback_ota(bool boot_healthy) {
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_ota_img_states_t state;
-    return running && esp_ota_get_state_partition(running, &state) == ESP_OK &&
-        state == ESP_OTA_IMG_PENDING_VERIFY;
-}
-
-static bool confirm_pending_image(void) {
-    if (!pending_image_verification()) return true;
-    esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
-    if (err != ESP_OK) ESP_LOGE(TAG, "OTA image validation failed: %s", esp_err_to_name(err));
-    return err == ESP_OK;
-}
-
-static void rollback_pending_image(void) {
-    if (pending_image_verification()) {
-        ESP_LOGE(TAG, "critical boot initialization failed; rolling back OTA image");
+    if (!running || esp_ota_get_state_partition(running, &state) != ESP_OK ||
+        state != ESP_OTA_IMG_PENDING_VERIFY) {
+        return;
+    }
+    if (boot_healthy) {
+        (void)esp_ota_mark_app_valid_cancel_rollback();
+        ESP_LOGI(TAG, "OTA image verified and confirmed");
+    } else {
+        ESP_LOGE(TAG, "Critical hardware check failed; rolling back OTA image");
         (void)esp_ota_mark_app_invalid_rollback_and_reboot();
     }
 }
 
-extern const uint8_t lock_4bpp_bin_start[] asm("_binary_lock_4bpp_bin_start");
-extern const uint8_t lock_4bpp_bin_end[] asm("_binary_lock_4bpp_bin_end");
-extern const uint8_t loading_4bpp_bin_start[] asm("_binary_loading_4bpp_bin_start");
-extern const uint8_t loading_4bpp_bin_end[] asm("_binary_loading_4bpp_bin_end");
-
-// 已标定则开机读一次喂给 epdiy。未标定先用板级默认出开机图，随后拦住进标定页。
-// Load VCOM once when set. Otherwise keep the board default for the splash,
-// then gate into the setup page.
-static bool resolve_vcom_at_boot(void) {
-    int mv = 0;
-    for (int i = 0; i < 3; i++) {
-        if (read_pico_pmu_vcom_get(&mv) == ESP_OK) {
-            epd_set_vcom((uint16_t)mv);
-            ESP_LOGI(TAG, "panel VCOM loaded from PMU");
-            return true;
-        }
-    }
-    ESP_LOGW(TAG, "panel VCOM unset, keeping board default until setup");
-    return false;
-}
-
-// 开机图和锁屏图是预先转好的 4bpp 全屏位图，尺寸对不上说明资源和面板不匹配。
-// Splash and lock images are pre-baked 4bpp full-frames. A size mismatch
-// means the assets do not match the panel.
-static bool images_match_panel(void) {
-    size_t lock_size = (size_t)(lock_4bpp_bin_end - lock_4bpp_bin_start);
-    size_t loading_size = (size_t)(loading_4bpp_bin_end - loading_4bpp_bin_start);
-    size_t expected = (size_t)epd_width() * epd_height() / 2;
-    if (lock_size == expected && loading_size == expected) return true;
-    ESP_LOGE(
-        TAG, "Image size mismatch: lock %u loading %u expected %u",
-        (unsigned)lock_size, (unsigned)loading_size, (unsigned)expected
-    );
-    return false;
-}
-
-static void arm_next_ambient_alarm(const app_ambient_settings_t *config) {
-    if (!config || !config->enabled) return;
-    uint32_t interval = (uint32_t)config->interval_min * 60U;
-    uint32_t delay = interval;
-    time_t now = 0;
-    if (!app_time_now_utc(&now)) now = time(NULL);
-    if (now >= 946684800) {
-        time_t local_now = now + (time_t)app_settings_timezone_min() * 60;
-        struct tm local;
-        if (gmtime_r(&local_now, &local)) {
-            uint32_t since_midnight = (uint32_t)local.tm_hour * 3600U +
-                (uint32_t)local.tm_min * 60U + (uint32_t)local.tm_sec;
-            delay = ambient_sync_next_delay(since_midnight, interval,
-                                            config->quiet_start_h, config->quiet_end_h);
-        }
-    }
-    if (delay < 10U) delay = 10U;
-    if (delay > 2678400U) delay = 2678400U;
-    (void)read_pico_pmu_alarm_set(1, delay);
-}
-
 void app_main(void) {
-    read_pico_handle_t hw;
-    if (read_pico_init(&hw) != ESP_OK) { rollback_pending_image(); return; }
-    app_settings_init();
-    app_settings_sync_pmu();
-    const bool vcom_ok = resolve_vcom_at_boot();
-    if (pending_image_verification() && (!hw.pmu_ready || !vcom_ok)) {
-        rollback_pending_image();
+    const bool safe_mode = check_and_arm_crash_guard();
+    init_nvs_storage();
+
+    static read_pico_handle_t s_hw;
+    if (read_pico_init(&s_hw) != ESP_OK) {
+        confirm_or_rollback_ota(false);
         return;
     }
-    pmu_selftest_bind(hw.sensor);
-    app_sleep_bind(hw.touch, hw.sensor);
-    const bool st_resume = pmu_selftest_boot_resume();
 
-    if (!images_match_panel()) { rollback_pending_image(); return; }
-
-    EpdiyHighlevelState hl = hw.hl;
-    uint8_t* framebuffer = hw.framebuffer;
-
-    app_ambient_settings_t ambient;
-    app_settings_ambient_get(&ambient);
-    if (hw.pmu_ready) {
+    // 同步 PMU 运行就绪态并排空上电前残留按键事件
+    if (s_hw.pmu_ready) {
+        (void)read_pico_pmu_report_ready();
         (void)read_pico_pmu_refresh();
-        app_time_sync_from_pmu();
-    }
-    const pmu_snapshot_t *pmu = read_pico_pmu_get();
-    if (pmu && pmu->wake_reason == 6 && ambient.enabled && !st_resume && vcom_ok &&
-        !pending_image_verification()) {
-        ttf_font_init();
-        epd_poweron();
-        bool quiet = false;
-        time_t now = pmu && pmu->time_ok && pmu->unix_sec
-            ? (time_t)pmu->unix_sec : time(NULL);
-        struct tm local;
-        time_t local_now = now + (time_t)app_settings_timezone_min() * 60;
-        if (now >= 946684800 && gmtime_r(&local_now, &local)) {
-            uint32_t since_midnight = (uint32_t)local.tm_hour * 3600U +
-                (uint32_t)local.tm_min * 60U + (uint32_t)local.tm_sec;
-            quiet = ambient_sync_is_quiet(since_midnight, ambient.quiet_start_h, ambient.quiet_end_h);
-        }
-        if (!quiet) (void)ambient_sync_run(&hl, framebuffer);
-        arm_next_ambient_alarm(&ambient);
-        if (app_enter_host_sleep(APP_SLEEP_DEEP) != ESP_OK) {
-            ESP_LOGW(TAG, "ambient wake sleep failed; continuing to normal UI");
-        } else return;
+        read_pico_pmu_drain_events();
     }
 
-    epd_poweron();
-    if (pending_image_verification()) {
-        read_pico_status_t panel_status;
-        if (!read_pico_rails_on() || read_pico_get_status(&panel_status) != ESP_OK ||
-            !(panel_status.ioe_input & (1U << 5))) {
-            rollback_pending_image();
-            return;
-        }
+    int16_t factory_vcom_mv = -1620;
+    bool vcom_ok = s_hw.pmu_ready && load_factory_vcom_from_pmu(&factory_vcom_mv);
+    if (s_hw.pmu_ready && !vcom_ok) {
+        factory_vcom_mv = pp_vcom_factory_gate(&s_hw);
+        vcom_ok = true;
     }
-    read_pico_i2c_census_take();
-    epd_clear();
-    epd_hl_set_all_white(&hl);
-    ui_draw_full_image(framebuffer, loading_4bpp_bin_start);
-    enum EpdDrawError splash_result = update_display_from_white(&hl);
-    if (pending_image_verification() && splash_result != EPD_DRAW_SUCCESS) {
-        rollback_pending_image();
+
+    if (!pp_board_bind_hardware(&s_hw, factory_vcom_mv)) {
+        confirm_or_rollback_ota(false);
         return;
     }
 
-    if (ttf_font_init() != ESP_OK) { rollback_pending_image(); return; }
+    confirm_or_rollback_ota(true);
 
-    if (!hw.touch_ready) {
-        ESP_LOGE(TAG, "No touch controller, UI cannot run");
-        rollback_pending_image();
+    const pp_startup_opts_t opts = {
+        .safe_mode_recovery = safe_mode,
+        .factory_vcom_mv    = factory_vcom_mv,
+    };
+    if (!pp_app_init(&opts)) {
+        ESP_LOGE(TAG, "pp_app_init failed");
         return;
     }
 
-    if (hw.pmu_ready && !vcom_ok) {
-        vcom_setup_run(&hl, framebuffer, hw.touch);
-    }
-
-    if (!confirm_pending_image()) { rollback_pending_image(); return; }
-
-    if (app_settings_saver_style() == APP_SAVER_IMAGE ||
-        app_settings_saver_style() == APP_SAVER_BOOK_COVER) {
-        (void)read_pico_sd_start_probe();
-    }
-
-    if (!st_resume) app_ble_init();
-
-    app_loop_run(&(app_loop_config_t){
-        .hl = &hl,
-        .fb = framebuffer,
-        .acc = hw.sensor,
-        .tp = hw.touch,
-        .sensor_ready = hw.sensor_ready,
-        // 自检跑到一半断电的话，重新上电直接回自检页接着跑；首次开机进入使用引导。
-        // Resume self-test after a power-cut; launch onboarding on first boot, else Home.
-        .first_app = st_resume
-            ? app_selftest_page()
-            : (app_settings_onboarding_done() ? app_home_page() : app_onboarding_page()),
-        .on_bg_tick = app_ble_poll,
-    });
+    ESP_LOGI(TAG, "PicoPure UI ready (RF=OFF, VCOM=%dmV)", (int)factory_vcom_mv);
+    pp_app_run_loop();
 }

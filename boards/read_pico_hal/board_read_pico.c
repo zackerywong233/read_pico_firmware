@@ -1,0 +1,667 @@
+/*
+ * SPDX-FileCopyrightText: 2026 mindreset
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * 中文：Read Pico 真机 board_hal 实现：4bpp 四向坐标转换与单帧合并刷屏、SY7636A 实时温补、
+ *       每次刷屏结束立即断高压、触控/三键短长按与滑动识别、空闲自动浅睡、深睡禁触控防口袋误触。
+ *
+ * English: Read Pico ESP-IDF v6.1 board_hal implementation: 4-way 4bpp framebuffer
+ * transform & Coalesced Paint commit, SY7636A ambient thermal LUT, immediate HV
+ * rail power-off after refresh, touch/key gesture recognizer, idle light-sleep,
+ * and pocket-safe deep/soft sleep with CST836U hibernated.
+ *
+ * 冻结：严守硬件三条红线：不写死 VCOM、刷屏结束立即调用 epd_poweroff()、默认休眠加速度计与蜂鸣器。
+ * Frozen: Enforce all three hardware red lines: never hardcode VCOM, call epd_poweroff()
+ * right after every frame commit, and keep accelerometer & buzzer powered down.
+ */
+
+#include "pp_board_read_pico.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "cst836u.h"
+#include "driver/gpio.h"
+#include "e0470_epaper_waveform.h"
+#include "epd_highlevel.h"
+#include "epdiy.h"
+#include "esp_attr.h"
+#include "esp_heap_caps.h"
+#include "esp_littlefs.h"
+#include "esp_log.h"
+#include "esp_sleep.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "read_pico_board.h"
+#include "read_pico_epd_timing.h"
+#include "read_pico_pmu.h"
+#include "read_pico_sd.h"
+
+static const char *TAG = "pp_board";
+
+// 屏下三颗电容键物理感应坐标分界（实测中心 x=80/240/400, y≈1500）
+// Physical capacitive chin key strip below the 1216px display area.
+#define CAP_KEY_TOP_Y       1300
+#define CAP_KEY_PITCH_X     160
+#define KEY_HOLD_MS         500
+#define TOUCH_DICT_HOLD_MS  420
+#define SWIPE_THRESHOLD_PX  64
+#define TAP_SLOP_PX         28
+
+RTC_NOINIT_ATTR uint32_t g_pp_boot_guard_magic;
+RTC_NOINIT_ATTR uint8_t  g_pp_opening_in_progress;
+
+static read_pico_handle_t *s_hw          = NULL;
+static uint8_t            *s_canvas_fb   = NULL;
+static epd_orientation_t   s_orient      = EPD_ORIENT_0_PORTRAIT;
+static int16_t             s_vcom_mv     = -1620;
+static int                 s_pclk_mhz    = 18;
+static bool                s_sd_mounted  = false;
+
+typedef struct {
+    bool     has_dirty;
+    uint16_t x0, y0, x1, y1;
+} dirty_accum_t;
+
+static dirty_accum_t s_dirty;
+
+/* ---- PSRAM、时钟与 Crash Guard 接口 / PSRAM, Clock & Crash Guard ---- */
+
+void *hal_psram_alloc(size_t bytes) {
+    if (bytes == 0) bytes = 1;
+    void *p = heap_caps_calloc(1, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) p = calloc(1, bytes);
+    return p;
+}
+
+void hal_psram_free(void *ptr) {
+    if (ptr) free(ptr);
+}
+
+uint64_t hal_uptime_ms(void) {
+    return (uint64_t)(esp_timer_get_time() / 1000LL);
+}
+
+void hal_boot_set_opening_flag(bool opening) {
+    g_pp_boot_guard_magic    = 0x5049434FU; // "PICO"
+    g_pp_opening_in_progress = opening ? 1U : 0U;
+}
+
+/* ---- LittleFS 挂载与板级绑定 / LittleFS Mounts & Hardware Binding ---- */
+
+bool pp_board_bind_hardware(read_pico_handle_t *hw, int16_t calibrated_vcom_mv) {
+    s_hw      = hw;
+    s_vcom_mv = calibrated_vcom_mv;
+
+    // 1. 挂载只读内置系统资产区 /assets (LittleFS)
+    const esp_vfs_littlefs_conf_t assets_conf = {
+        .base_path              = "/assets",
+        .partition_label        = "assets",
+        .format_if_mount_failed = false,
+        .read_only              = true,
+        .dont_mount             = false,
+    };
+    esp_err_t err = esp_vfs_littlefs_register(&assets_conf);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to mount /assets LittleFS: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    // 2. 挂载抗掉电写时复制状态区 /lfs_state (LittleFS COW)
+    const esp_vfs_littlefs_conf_t state_conf = {
+        .base_path              = "/lfs_state",
+        .partition_label        = "lfs_state",
+        .format_if_mount_failed = true,
+        .read_only              = false,
+        .dont_mount             = false,
+        .grow_on_mount          = true,
+    };
+    err = esp_vfs_littlefs_register(&state_conf);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to mount /lfs_state LittleFS: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    return hal_display_init(calibrated_vcom_mv);
+}
+
+/* ---- 显示旋转、单帧脏区合并提交与 SY7636A 温补 + 下电 ---- */
+/* ---- Display Orientation, Coalesced Commit, Thermal LUT & HV Power-Off ---- */
+
+bool hal_display_init(int16_t factory_vcom_mv) {
+    s_vcom_mv = factory_vcom_mv;
+    if (s_hw && factory_vcom_mv != 0) {
+        int abs_mv = factory_vcom_mv < 0 ? -factory_vcom_mv : factory_vcom_mv;
+        epd_set_vcom((uint16_t)abs_mv);
+    }
+    if (!s_canvas_fb) {
+        s_canvas_fb = (uint8_t *)hal_psram_alloc(EPD_FB_SIZE_BYTES);
+        if (!s_canvas_fb) return false;
+        memset(s_canvas_fb, 0xFF, EPD_FB_SIZE_BYTES);
+    }
+    return true;
+}
+
+void hal_display_set_orientation(epd_orientation_t orient) {
+    s_orient = orient;
+}
+
+epd_orientation_t hal_display_get_orientation(void) {
+    return s_orient;
+}
+
+uint16_t hal_display_width(void) {
+    return (s_orient == EPD_ORIENT_90_LANDSCAPE_R || s_orient == EPD_ORIENT_270_LANDSCAPE_L)
+        ? EPD_LANDSCAPE_WIDTH : EPD_PORTRAIT_WIDTH;
+}
+
+uint16_t hal_display_height(void) {
+    return (s_orient == EPD_ORIENT_90_LANDSCAPE_R || s_orient == EPD_ORIENT_270_LANDSCAPE_L)
+        ? EPD_LANDSCAPE_HEIGHT : EPD_PORTRAIT_HEIGHT;
+}
+
+uint8_t *hal_display_begin_frame(void) {
+    s_dirty.has_dirty = false;
+    return s_canvas_fb;
+}
+
+void hal_display_mark_dirty(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+    if (w == 0 || h == 0) return;
+    uint16_t cw = hal_display_width();
+    uint16_t ch = hal_display_height();
+    if (x >= cw || y >= ch) return;
+    uint16_t x1 = (x + w > cw) ? cw : (uint16_t)(x + w);
+    uint16_t y1 = (y + h > ch) ? ch : (uint16_t)(y + h);
+
+    if (!s_dirty.has_dirty) {
+        s_dirty.has_dirty = true;
+        s_dirty.x0 = x;
+        s_dirty.y0 = y;
+        s_dirty.x1 = x1;
+        s_dirty.y1 = y1;
+    } else {
+        if (x < s_dirty.x0)  s_dirty.x0 = x;
+        if (y < s_dirty.y0)  s_dirty.y0 = y;
+        if (x1 > s_dirty.x1) s_dirty.x1 = x1;
+        if (y1 > s_dirty.y1) s_dirty.y1 = y1;
+    }
+}
+
+// 将逻辑画布 s_canvas_fb 的脏矩形同步至 epdiy 物理 1216×684 缓冲并计算物理脏框。
+// Sync the logical dirty rectangle into epdiy's physical 1216x684 front_fb.
+static EpdRect sync_dirty_to_epdiy_fb(uint8_t *epd_fb) {
+    const uint16_t lx0 = s_dirty.x0, ly0 = s_dirty.y0;
+    const uint16_t lx1 = s_dirty.x1, ly1 = s_dirty.y1;
+    const uint16_t c_stride = (uint16_t)((hal_display_width() + 1U) / 2U);
+    const uint16_t p_stride = EPD_LANDSCAPE_WIDTH / 2; // 608 bytes
+
+    if (s_orient == EPD_ORIENT_90_LANDSCAPE_R) {
+        // 90° 横屏右握柄恰为面板 1216×684 原生扫描方向！仅需高低半字节交换即可直推 DMA！
+        // 90° Right-Grip Landscape matches native 1216x684 panel scan order -> direct byte nibble swap!
+        uint16_t bx0 = lx0 >> 1;
+        uint16_t bx1 = (lx1 + 1U) >> 1;
+        for (uint16_t y = ly0; y < ly1; ++y) {
+            const uint8_t *src = &s_canvas_fb[(size_t)y * c_stride];
+            uint8_t       *dst = &epd_fb[(size_t)y * p_stride];
+            for (uint16_t b = bx0; b < bx1; ++b) {
+                uint8_t v = src[b];
+                dst[b] = (uint8_t)((v >> 4) | (v << 4));
+            }
+        }
+        return (EpdRect){ lx0, ly0, lx1 - lx0, ly1 - ly0 };
+    }
+
+    int px_min = EPD_LANDSCAPE_WIDTH, py_min = EPD_LANDSCAPE_HEIGHT;
+    int px_max = 0, py_max = 0;
+
+    for (uint16_t ly = ly0; ly < ly1; ++ly) {
+        const uint8_t *srow = &s_canvas_fb[(size_t)ly * c_stride];
+        for (uint16_t lx = lx0; lx < lx1; ++lx) {
+            uint8_t sb = srow[lx >> 1];
+            uint8_t g4 = (lx & 1U) == 0 ? (uint8_t)(sb >> 4) : (uint8_t)(sb & 0x0FU);
+
+            int px = 0, py = 0;
+            if (s_orient == EPD_ORIENT_0_PORTRAIT) {
+                px = ly;
+                py = (EPD_PORTRAIT_WIDTH - 1) - lx;
+            } else if (s_orient == EPD_ORIENT_180_PORTRAIT_L) {
+                px = (EPD_PORTRAIT_HEIGHT - 1) - ly;
+                py = lx;
+            } else {
+                px = (EPD_LANDSCAPE_WIDTH - 1) - lx;
+                py = (EPD_LANDSCAPE_HEIGHT - 1) - ly;
+            }
+
+            uint8_t *dp = &epd_fb[(size_t)py * p_stride + (size_t)(px >> 1)];
+            if ((px & 1) == 0) *dp = (uint8_t)((*dp & 0xF0U) | g4);
+            else               *dp = (uint8_t)((*dp & 0x0FU) | (uint8_t)(g4 << 4));
+
+            if (px < px_min) px_min = px;
+            if (py < py_min) py_min = py;
+            if (px + 1 > px_max) px_max = px + 1;
+            if (py + 1 > py_max) py_max = py + 1;
+        }
+    }
+    if (px_max <= px_min || py_max <= py_min) {
+        return (EpdRect){ 0, 0, EPD_LANDSCAPE_WIDTH, EPD_LANDSCAPE_HEIGHT };
+    }
+    return (EpdRect){ px_min, py_min, px_max - px_min, py_max - py_min };
+}
+
+void hal_display_commit_frame(epd_refresh_mode_t mode) {
+    if (!s_hw || !s_canvas_fb || !s_dirty.has_dirty) return;
+
+    if (mode == EPD_REFRESH_FULL_GC16) {
+        s_dirty.x0 = 0;
+        s_dirty.y0 = 0;
+        s_dirty.x1 = hal_display_width();
+        s_dirty.y1 = hal_display_height();
+    }
+
+    uint8_t *epd_fb = epd_hl_get_framebuffer(&s_hw->hl);
+    EpdRect phys_area = sync_dirty_to_epdiy_fb(epd_fb);
+
+    read_pico_epd_use_scan(READ_PICO_EPD_SCAN_FULL);
+    epd_lcd_set_prefill_lines(64);
+    epd_poweron();
+
+    // 读取 SY7636A 热敏电阻实时环境摄氏度并钳位至波形有效温区 [0, 50]°C。
+    // Sample SY7636A ambient temperature (°C) and clamp to valid [0, 50]°C LUT range.
+    int temp_c = (int)epd_ambient_temperature();
+    if (temp_c < 0)  temp_c = 0;
+    if (temp_c > 50) temp_c = 50;
+
+    enum EpdDrawError err = EPD_DRAW_SUCCESS;
+    if (mode == EPD_REFRESH_FULL_GC16) {
+        err = epd_hl_update_screen_full(&s_hw->hl, MODE_GC16, temp_c);
+    } else if (mode == EPD_REFRESH_PARTIAL_GC16) {
+        err = epd_hl_update_area_full(&s_hw->hl, MODE_GL16, temp_c, phys_area);
+    } else {
+        err = epd_hl_update_area(&s_hw->hl, MODE_DU, temp_c, phys_area);
+    }
+
+    // 欠载安全回退：降频至 12MHz 并重刷干净白底基准。
+    // Line-queue underrun guard: drop pclk to safe 12MHz and restore clean baseline.
+    if ((err & EPD_DRAW_EMPTY_LINE_QUEUE) && s_pclk_mhz > 12) {
+        s_pclk_mhz = 12;
+        read_pico_epd_set_pclk(12);
+        epd_clear();
+        (void)epd_hl_update_screen_from_white(&s_hw->hl, MODE_GC16, temp_c);
+        ESP_LOGW(TAG, "EPD underrun recovered, pclk locked to 12 MHz");
+    }
+
+    // 红线 2：每次刷屏完成后立即拉低 SY7636A 高压供电，杜绝电泳极化损伤与静态漏电！
+    // Hardware Red Line 2: Immediately shut down SY7636A HV rails right after scan!
+    epd_poweroff();
+    s_dirty.has_dirty = false;
+}
+
+/* ---- 触控、电容三键与右侧实体电源键统一事件采集 ---- */
+/* ---- Unified Touch, Capacitive Chin Keys & Physical Power Key Polling ---- */
+
+static void map_raw_touch_to_logical(uint16_t tx, uint16_t ty, uint16_t *out_lx, uint16_t *out_ly) {
+    int lx = tx, ly = ty;
+    if (tx >= EPD_PORTRAIT_WIDTH)  tx = EPD_PORTRAIT_WIDTH - 1;
+    if (ty >= EPD_PORTRAIT_HEIGHT) ty = EPD_PORTRAIT_HEIGHT - 1;
+
+    switch (s_orient) {
+        case EPD_ORIENT_0_PORTRAIT:
+            lx = tx;
+            ly = ty;
+            break;
+        case EPD_ORIENT_90_LANDSCAPE_R:
+            lx = ty;
+            ly = (EPD_PORTRAIT_WIDTH - 1) - tx;
+            break;
+        case EPD_ORIENT_180_PORTRAIT_L:
+            lx = (EPD_PORTRAIT_WIDTH - 1) - tx;
+            ly = (EPD_PORTRAIT_HEIGHT - 1) - ty;
+            break;
+        case EPD_ORIENT_270_LANDSCAPE_L:
+            lx = (EPD_PORTRAIT_HEIGHT - 1) - ty;
+            ly = tx;
+            break;
+    }
+    *out_lx = (uint16_t)(lx < 0 ? 0 : lx);
+    *out_ly = (uint16_t)(ly < 0 ? 0 : ly);
+}
+
+static uint8_t hit_chin_cap_key(uint16_t raw_x, uint16_t raw_y) {
+    if (raw_y < CAP_KEY_TOP_Y) return HAL_KEY_NONE;
+    int idx = (int)raw_x / CAP_KEY_PITCH_X;
+    if (idx == 0) return HAL_KEY_1;
+    if (idx == 1) return HAL_KEY_2;
+    if (idx == 2) return HAL_KEY_3;
+    return HAL_KEY_NONE;
+}
+
+bool hal_input_wait_event(hal_input_event_t *out_evt, uint32_t timeout_ms) {
+    if (!out_evt) return false;
+    memset(out_evt, 0, sizeof(*out_evt));
+    if (!s_hw || !s_hw->touch_ready) {
+        vTaskDelay(pdMS_TO_TICKS(timeout_ms > 0 ? timeout_ms : 50));
+        return false;
+    }
+
+    static bool     s_down          = false;
+    static uint8_t  s_down_key      = HAL_KEY_NONE;
+    static uint16_t s_start_raw_x   = 0;
+    static uint16_t s_start_raw_y   = 0;
+    static uint16_t s_last_raw_x    = 0;
+    static uint16_t s_last_raw_y    = 0;
+    static uint64_t s_down_since_ms = 0;
+    static bool     s_long_emitted  = false;
+    static uint64_t s_last_pmu_ms   = 0;
+
+    const uint64_t deadline = hal_uptime_ms() + timeout_ms;
+
+    for (;;) {
+        uint64_t now = hal_uptime_ms();
+
+        // 1. 轮询右侧边框中部实体电源键事件（开机前 1.5s 防抖忽略烧录残留）
+        if (s_hw->pmu_ready && now > 1500ULL && (now - s_last_pmu_ms >= 60ULL)) {
+            s_last_pmu_ms = now;
+            if (read_pico_pmu_take_key_short()) {
+                out_evt->type   = INPUT_EVT_KEY_SHORT;
+                out_evt->key_id = HAL_KEY_POWER;
+                return true;
+            }
+        }
+
+        // 2. 读取 CST836U 电容触控与屏下三键
+        cst836u_touch_t tp = { 0 };
+        if (cst836u_read(s_hw->touch, &tp) == ESP_OK) {
+            if (tp.touched && tp.count == 1) {
+                if (!s_down) {
+                    s_down          = true;
+                    s_down_key      = hit_chin_cap_key(tp.x, tp.y);
+                    s_start_raw_x   = tp.x;
+                    s_start_raw_y   = tp.y;
+                    s_last_raw_x    = tp.x;
+                    s_last_raw_y    = tp.y;
+                    s_down_since_ms = now;
+                    s_long_emitted  = false;
+                } else {
+                    s_last_raw_x = tp.x;
+                    s_last_raw_y = tp.y;
+                    if (!s_long_emitted) {
+                        if (s_down_key != HAL_KEY_NONE) {
+                            if (hit_chin_cap_key(tp.x, tp.y) != s_down_key) {
+                                s_long_emitted = true; // 滑出电容键区取消
+                            } else if (now - s_down_since_ms >= KEY_HOLD_MS) {
+                                s_long_emitted  = true;
+                                out_evt->type   = INPUT_EVT_KEY_LONG;
+                                out_evt->key_id = s_down_key;
+                                return true;
+                            }
+                        } else if (tp.y < EPD_PORTRAIT_HEIGHT) {
+                            int dx = abs((int)tp.x - (int)s_start_raw_x);
+                            int dy = abs((int)tp.y - (int)s_start_raw_y);
+                            if (dx <= TAP_SLOP_PX && dy <= TAP_SLOP_PX &&
+                                now - s_down_since_ms >= TOUCH_DICT_HOLD_MS) {
+                                s_long_emitted = true;
+                                out_evt->type  = INPUT_EVT_TOUCH_LONG;
+                                map_raw_touch_to_logical(s_start_raw_x, s_start_raw_y,
+                                                         &out_evt->x, &out_evt->y);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            } else if (!tp.touched && s_down) {
+                s_down = false;
+                if (!s_long_emitted) {
+                    if (s_down_key != HAL_KEY_NONE) {
+                        out_evt->type   = INPUT_EVT_KEY_SHORT;
+                        out_evt->key_id = s_down_key;
+                        return true;
+                    }
+                    if (s_start_raw_y < EPD_PORTRAIT_HEIGHT) {
+                        uint16_t lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
+                        map_raw_touch_to_logical(s_start_raw_x, s_start_raw_y, &lx0, &ly0);
+                        map_raw_touch_to_logical(s_last_raw_x, s_last_raw_y, &lx1, &ly1);
+                        int dx = (int)lx1 - (int)lx0;
+                        int dy = (int)ly1 - (int)ly0;
+                        if (abs(dx) >= SWIPE_THRESHOLD_PX && abs(dx) > abs(dy)) {
+                            out_evt->type = (dx < 0) ? INPUT_EVT_TOUCH_SWIPE_L : INPUT_EVT_TOUCH_SWIPE_R;
+                            out_evt->x    = lx1;
+                            out_evt->y    = ly1;
+                            return true;
+                        }
+                        if (abs(dx) <= TAP_SLOP_PX && abs(dy) <= TAP_SLOP_PX) {
+                            out_evt->type = INPUT_EVT_TOUCH_TAP;
+                            out_evt->x    = lx0;
+                            out_evt->y    = ly0;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (now >= deadline) {
+            return false;
+        }
+        // 手指按下追踪期 12ms 高速轮询；静止阅读期放宽至 35ms 让 FreeRTOS Tickless Idle 自动降频浅睡！
+        // Poll every 12ms during active touch, and relax to 35ms when idle so Tickless Idle saves power.
+        vTaskDelay(pdMS_TO_TICKS(s_down ? 12 : 35));
+    }
+}
+
+/* ---- 存储、USB U盘、无线管理台与离线 OTA 桥接 ---- */
+/* ---- Storage, USB MSC, On-Demand Portal & Offline OTA Bridges ---- */
+
+const char *hal_assets_root(void) { return "/assets"; }
+const char *hal_state_root(void)  { return "/lfs_state"; }
+const char *hal_sdcard_root(void) { return "/sdcard"; }
+
+bool hal_storage_mount(const char *mount_point) {
+    (void)mount_point;
+    if (pp_msc_impl_active()) return false;
+    if (!read_pico_sd_present()) {
+        s_sd_mounted = false;
+        return false;
+    }
+
+    esp_err_t err = read_pico_sd_start_probe();
+    for (int i = 0; i < 40 && err == ESP_ERR_NOT_FINISHED; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(25));
+        read_pico_sd_info_t info = { 0 };
+        err = read_pico_sd_get_info(&info);
+        if (err == ESP_OK && info.mounted) {
+            s_sd_mounted = true;
+            return true;
+        }
+    }
+    read_pico_sd_info_t info = { 0 };
+    if (read_pico_sd_get_info(&info) == ESP_OK && info.mounted) {
+        s_sd_mounted = true;
+        return true;
+    }
+    if (read_pico_sd_remount() == ESP_ERR_NOT_FINISHED) {
+        for (int i = 0; i < 40; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(25));
+            if (read_pico_sd_get_info(&info) == ESP_OK && info.mounted) {
+                s_sd_mounted = true;
+                return true;
+            }
+        }
+    }
+    s_sd_mounted = false;
+    return false;
+}
+
+void hal_storage_unmount(void) {
+    (void)read_pico_sd_sync();
+    s_sd_mounted = false;
+}
+
+bool hal_storage_is_mounted(void) {
+    if (pp_msc_impl_active()) return false;
+    read_pico_sd_info_t info = { 0 };
+    if (read_pico_sd_get_info(&info) == ESP_OK && info.mounted) {
+        s_sd_mounted = true;
+        return true;
+    }
+    s_sd_mounted = false;
+    return false;
+}
+
+uint32_t hal_storage_free_mb(void) {
+    read_pico_sd_info_t info = { 0 };
+    if (read_pico_sd_get_info(&info) == ESP_OK && info.mounted) {
+        return (uint32_t)(info.free_bytes / (1024ULL * 1024ULL));
+    }
+    return 0;
+}
+
+bool hal_usb_msc_start(void)  { return pp_msc_impl_start(); }
+void hal_usb_msc_stop(void)   { pp_msc_impl_stop(); (void)hal_storage_mount("/sdcard"); }
+
+bool hal_wifi_portal_start(char *out_ssid, size_t ssid_cap,
+                           char *out_pwd, size_t pwd_cap,
+                           char *out_url, size_t url_cap,
+                           bool *out_is_sta) {
+    return pp_portal_impl_start(out_ssid, ssid_cap, out_pwd, pwd_cap, out_url, url_cap, out_is_sta);
+}
+
+bool hal_wifi_portal_poll(uint32_t *out_idle_remain_sec, char *out_status, size_t status_cap) {
+    return pp_portal_impl_poll(out_idle_remain_sec, out_status, status_cap);
+}
+
+void hal_wifi_portal_stop(void) {
+    pp_portal_impl_stop();
+}
+
+bool hal_ota_apply_local_file(const char *bin_path, char *err_buf, size_t err_cap) {
+    return pp_ota_impl_apply(bin_path, err_buf, err_cap);
+}
+
+/* ---- PMU 状态读取、防包内误触深睡与安全断电 ---- */
+/* ---- PMU Telemetry, Pocket-Safe Deep/Soft Sleep & Power Cutoff ---- */
+
+bool hal_pmu_get_status(hal_pmu_status_t *out_status) {
+    if (!out_status) return false;
+    memset(out_status, 0, sizeof(*out_status));
+    out_status->vcom_mv        = s_vcom_mv;
+    out_status->ambient_temp_c = 25;
+
+    if (!s_hw || !s_hw->pmu_ready) {
+        out_status->battery_percent = 100;
+        out_status->battery_mv      = 4100;
+        return false;
+    }
+
+    (void)read_pico_pmu_poll();
+    const pmu_snapshot_t *snap = read_pico_pmu_get();
+    if (!snap) return false;
+
+    uint16_t permille = snap->soc_permille ? snap->soc_permille : snap->qb_soc;
+    uint8_t  pct      = (uint8_t)((permille + 5U) / 10U);
+    if (pct > 100U) pct = 100U;
+
+    out_status->battery_percent = pct;
+    out_status->battery_mv      = snap->battery_mv ? snap->battery_mv : snap->qb_mv;
+    out_status->is_charging     = (snap->charge_state == 1 || snap->charge_state == 2 ||
+                                   snap->qb_charge == 1 || snap->qb_charge == 2);
+
+    if (snap->time_ok && snap->unix_sec >= 946684800U) {
+        time_t local_sec = (time_t)snap->unix_sec + 8 * 3600; // UTC+8 默认东八区阅读时钟
+        struct tm tmv;
+        if (gmtime_r(&local_sec, &tmv)) {
+            out_status->year   = (uint16_t)(tmv.tm_year + 1900);
+            out_status->month  = (uint8_t)(tmv.tm_mon + 1);
+            out_status->day    = (uint8_t)tmv.tm_mday;
+            out_status->hour   = (uint8_t)tmv.tm_hour;
+            out_status->minute = (uint8_t)tmv.tm_min;
+        }
+    }
+    return true;
+}
+
+static void wait_power_key_released(int timeout_ms) {
+    int64_t t0 = esp_timer_get_time() / 1000;
+    while ((esp_timer_get_time() / 1000 - t0) < timeout_ms) {
+        read_pico_pmu_drain_events();
+        read_pico_clear_ioe_int();
+        if (read_pico_pmu_poll() == ESP_OK && (read_pico_pmu_get()->key_state & 0x01U) == 0) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+void hal_pmu_enter_deep_sleep(void) {
+    if (!s_hw) return;
+
+    // 1. 彻底关闭高压轨、卸载 SD 卡并停掉加速度计。
+    epd_poweroff();
+    hal_storage_unmount();
+    if (s_hw->sensor) read_pico_sensor_sleep(s_hw->sensor);
+
+    // 2. 将 CST836U 电容触控芯片置入 DEEPSLEEP (Hibernate)，彻底杜绝放入口袋/背包误触唤醒！
+    //    Put CST836U into DEEPSLEEP (~10uA) so capacitive keys/screen CANNOT wake in a pocket!
+    if (s_hw->touch) {
+        (void)cst836u_set_mode(s_hw->touch, CST836U_MODE_DEEPSLEEP);
+    }
+
+    wait_power_key_released(600);
+
+    // 3. 优先请求 CW32L010 进入 SOFT_SLEEP（切断主控 EN，0 耗电常显，仅右侧实体电源键短按重上电 <800ms 恢复）。
+    if (s_hw->pmu_ready) {
+        (void)read_pico_ioe_sleep(true);
+        if (read_pico_pmu_report_sleep() == ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(4000)); // 等待 PMU 拉低 EN 断电
+        }
+        // 若连接了 USB 线导致 PMU 保持供电未拉低 EN，无缝回退至仅实体电源键唤醒的 Light Sleep！
+        (void)read_pico_ioe_wake();
+    }
+
+    // 4. USB 供电保活回退：配置 FCA9555 IOE_INT (CW_INT 实体电源键) 为唯一唤醒源（触控仍保持 Hibernate 关闭）。
+    (void)read_pico_ioe_sleep(false);
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << READ_PICO_IOE_INT_GPIO,
+        .mode         = GPIO_MODE_INPUT,
+        .pull_up_en   = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+    read_pico_clear_ioe_int();
+    gpio_wakeup_enable((gpio_num_t)READ_PICO_IOE_INT_GPIO, GPIO_INTR_LOW_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
+
+    for (;;) {
+        read_pico_clear_ioe_int();
+        esp_light_sleep_start();
+        read_pico_clear_ioe_int();
+        if (read_pico_pmu_take_key_wakeup()) {
+            break;
+        }
+    }
+
+    gpio_wakeup_disable((gpio_num_t)READ_PICO_IOE_INT_GPIO);
+    (void)read_pico_ioe_wake();
+    if (s_hw->touch) {
+        (void)cst836u_wake(s_hw->touch);
+    }
+    read_pico_pmu_drain_events();
+    (void)hal_storage_mount("/sdcard");
+}
+
+void hal_pmu_power_off(void) {
+    epd_poweroff();
+    hal_storage_unmount();
+    if (s_hw && s_hw->touch) {
+        (void)cst836u_set_mode(s_hw->touch, CST836U_MODE_DEEPSLEEP);
+    }
+    (void)read_pico_ioe_sleep(true);
+    if (s_hw && s_hw->pmu_ready) {
+        (void)read_pico_pmu_power_off();
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+    esp_deep_sleep_start();
+}

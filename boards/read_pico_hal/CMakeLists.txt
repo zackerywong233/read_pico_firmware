@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2026 mindreset
+# SPDX-License-Identifier: Apache-2.0
+
+idf_component_register(
+    SRCS
+        "board_read_pico.c"
+        "pp_wifi_portal.c"
+        "pp_usb_msc.c"
+        "pp_ota_local.c"
+        "pp_vcom_gate.c"
+    INCLUDE_DIRS "include"
+    REQUIRES board_hal read_pico read_pico_pmu epdiy e0470_epaper_waveform cst836u
+    PRIV_REQUIRES
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_server
+        nvs_flash
+        app_update
+        esp_timer
+        esp_hw_support
+        esp_system
+        heap
+        esp_driver_gpio
+        esp_driver_sdmmc
+        sdmmc
+        fatfs
+)

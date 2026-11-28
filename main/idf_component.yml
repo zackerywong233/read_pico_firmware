@@ -1,4 +1,4 @@
+## IDF Component Manager Manifest File
 dependencies:
-  espressif/mqtt: "1.1.0"
-  espressif/qrcode: "0.2.0"
-  espressif/mdns: "1.8.2"
+  idf: ">=6.1.0"
+  joltwallet/littlefs: "^1.20.0"

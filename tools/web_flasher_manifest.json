@@ -1,0 +1,16 @@
+{
+  "name": "小纸 Pico · 墨简 PicoPure",
+  "version": "v1.0.0",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "./picopure-merged.bin",
+          "offset": 0
+        }
+      ]
+    }
+  ]
+}

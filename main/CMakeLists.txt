@@ -1,107 +1,13 @@
-set(main_requires
-    read_pico
-    read_pico_ble
-    read_pico_transfer
-    read_pico_search
-    espressif__qrcode
-    espressif__mqtt
-    espressif__mdns
-    espressif__cjson
-    esp_event
-    continuous_du
-    e0470_epaper_waveform
-    read_pico_pmu
-    fatfs
-    wear_levelling
-    bootloader_support
-    app_update
-    spi_flash
-    heap
-    nvs_flash
-    esp_http_client
-    esp-tls
-    mbedtls
-    esp_hw_support
-    esp_rom
-    esp_driver_gpio
-    esp_driver_usb_serial_jtag
-    esp_app_format
-)
+# SPDX-FileCopyrightText: 2026 mindreset
+# SPDX-License-Identifier: Apache-2.0
+
 idf_component_register(
-    SRCS
-        "app_main.c"
-        "ble_service.c"
-        "ota_update.c"
-        "ambient_sync.c"
-        "ambient_sync_runtime.c"
-        "display.c"
-        "sleep.c"
-        "settings.c"
-        "reading_stats.c"
-        "time_sync.c"
-        "web_bookmarks.c"
-        "files_ops.c"
-        "feeds_store.c"
-        "app/app_loop.c"
-        "app/app_registry.c"
-        "ui/ui_kit.c"
-        "ui/ui_icons.c"
-        "ui/ui_gesture.c"
-        "ui/ui_wifi_qr.c"
-        "ui/datamatrix.c"
-        "ui/ui_menu.c"
-        "ui/ui_quick_menu.c"
-        "ui/ui_time_edit.c"
-        "ui/ui_heatmap.c"
-        "apps/app_home.c"
-        "apps/app_personal.c"
-        "apps/app_pico_home.c"
-        "apps/app_onboarding.c"
-        "apps/app_files.c"
-        "apps/app_settings.c"
-        "apps/app_refresh.c"
-        "apps/app_reading.c"
-        "apps/app_book.c"
-        "apps/app_transfer.c"
-        "apps/app_web.c"
-        "apps/app_agent.c"
-        "apps/app_feeds.c"
-        "apps/app_sketch.c"
-        "apps/app_focus.c"
-        "book/book_store.c"
-        "book/book_cover.c"
-        "book/book_progress.c"
-        "book/book_notes.c"
-        "book/book_source.c"
-        "book/book_txt.c"
-        "book/book_md.c"
-        "book/book_cbz.c"
-        "book/book_epub.c"
-        "book/book_image.c"
-        "book/vendor/tjpgd.c"
-        "book/zip_reader.c"
-        "book/xml_tok.c"
-        "book/html_text.c"
-        "book/book_layout.c"
-        "book/gbk.c"
-        "apps/app_touch.c"
-        "apps/app_axis.c"
-        "apps/app_power.c"
-        "apps/app_ioe.c"
-        "apps/app_pmu.c"
-        "apps/app_sd.c"
-        "apps/app_font_pick.c"
-        "apps/app_sleep.c"
-        "apps/app_selftest.c"
-        "apps/app_key.c"
-        "font/ttf_font.c"
-        "factory/pmu_selftest.c"
-        "factory/vcom_setup.c"
-    REQUIRES ${main_requires}
-    INCLUDE_DIRS "." "app" "apps" "font" "ui" "factory" "book"
-    EMBED_FILES
-        "assets/lock_4bpp.bin"
-        "assets/loading_4bpp.bin"
-        "assets/builtin.ttf"
-        "assets/reading.md"
+    SRCS "app_main.c"
+    INCLUDE_DIRS "."
+    REQUIRES picopure_core read_pico_hal read_pico read_pico_pmu
+    PRIV_REQUIRES nvs_flash app_update esp_system esp_app_format
 )
+
+# 将内置资产目录打包为只读 LittleFS 镜像并纳入烧录目标。
+# Pack the built-in assets folder into a LittleFS partition image and include it in flash targets.
+littlefs_create_partition_image(assets "${PROJECT_DIR}/assets" FLASH_IN_PROJECT)
