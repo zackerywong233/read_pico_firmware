@@ -286,7 +286,10 @@ async function loadManifestMetadata() {
     }
     const partPath = data?.builds?.[0]?.parts?.[0]?.path;
     if (partPath) {
-      state.firmwareUrl = partPath;
+      const verTag = encodeURIComponent(data.version || state.firmwareVersion || "");
+      state.firmwareUrl = verTag
+        ? `${partPath}${partPath.includes("?") ? "&" : "?"}v=${verTag}`
+        : partPath;
     }
   } catch (err) {
     appendLog(`读取 manifest.json 提示：${err?.message || err}`);
