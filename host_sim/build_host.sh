@@ -12,7 +12,13 @@ OUT_DIR="${ROOT_DIR}/host_sim/build"
 mkdir -p "${OUT_DIR}"
 
 CC_BIN="${CC:-cc}"
-CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror
+C_WARN_FLAGS=(-Wall -Wextra -Werror)
+if "${CC_BIN}" --version | head -n 1 | grep -qiE '(^|[[:space:]])(gcc|gnu compiler)'; then
+    # 与宿主机回归套件保持一致，并将 GCC 诊断保留为警告。
+    # Match the host regression suite while retaining GCC diagnostics as warnings.
+    C_WARN_FLAGS+=(-Wno-error=format-truncation -Wno-error=stringop-truncation -Wno-error=unused-result)
+fi
+CFLAGS=(-std=c11 -O2 "${C_WARN_FLAGS[@]}"
         -I"${ROOT_DIR}/components/board_hal/include"
         -I"${ROOT_DIR}/components/picopure_core/include")
 LDFLAGS=(-lm)

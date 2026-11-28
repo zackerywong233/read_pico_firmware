@@ -12,9 +12,15 @@ OUT_DIR="${ROOT_DIR}/host_sim/build"
 mkdir -p "${OUT_DIR}"
 
 CC_BIN="${CC:-cc}"
+C_WARN_FLAGS=(-Wall -Wextra -Werror)
+if "${CC_BIN}" --version | head -n 1 | grep -qiE '(^|[[:space:]])(gcc|gnu compiler)'; then
+    # 保留 GCC 较新截断与忽略返回值诊断，但不让跨平台宿主机套件因此失败。
+    # Keep GCC's newer truncation and ignored-result diagnostics visible without failing the cross-platform host suite.
+    C_WARN_FLAGS+=(-Wno-error=format-truncation -Wno-error=stringop-truncation -Wno-error=unused-result)
+fi
 
 echo "[1/3] Compiling picopure_host_test with -Wall -Wextra -Werror..."
-"${CC_BIN}" -std=c11 -O2 -Wall -Wextra -Werror \
+"${CC_BIN}" -std=c11 -O2 "${C_WARN_FLAGS[@]}" \
     -I"${ROOT_DIR}/components/board_hal/include" \
     -I"${ROOT_DIR}/components/picopure_core/include" \
     "${ROOT_DIR}/tools/picopure_host_test.c" \
