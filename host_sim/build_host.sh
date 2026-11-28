@@ -13,7 +13,8 @@ mkdir -p "${OUT_DIR}"
 
 CC_BIN="${CC:-cc}"
 C_WARN_FLAGS=(-Wall -Wextra -Werror)
-if "${CC_BIN}" --version | head -n 1 | grep -qiE '(^|[[:space:]])(gcc|gnu compiler)'; then
+if "${CC_BIN}" -dM -E -x c /dev/null | grep -q '__GNUC__' &&
+   ! "${CC_BIN}" -dM -E -x c /dev/null | grep -q '__clang__'; then
     # 与宿主机回归套件保持一致，并将 GCC 诊断保留为警告。
     # Match the host regression suite while retaining GCC diagnostics as warnings.
     C_WARN_FLAGS+=(-Wno-error=format-truncation -Wno-error=stringop-truncation -Wno-error=unused-result)
