@@ -1,0 +1,59 @@
+name: deploy browser flasher
+
+on:
+  push:
+    branches: [pico-os]
+    paths:
+      - ".github/workflows/deploy-pages.yml"
+      - "web/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare browser flasher with latest released firmware
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name')"
+          mkdir -p dist public
+          gh release download "$release_tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "pico-os-${release_tag}-full.bin" \
+            --dir dist
+          cp -R web/. public/
+          python3 - "$release_tag" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          manifest_path = pathlib.Path("public/manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          manifest["version"] = sys.argv[1]
+          manifest_path.write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          cp "dist/pico-os-${release_tag}-full.bin" public/pico-os-merged.bin
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+      - name: Deploy browser flasher
+        uses: actions/deploy-pages@v4

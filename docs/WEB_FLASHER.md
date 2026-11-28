@@ -17,7 +17,11 @@ The guided browser installer (`web/index.html` + `web/installer.js`) uses WebSer
 2. `.github/workflows/release-firmware.yml` 在 `espressif/idf:v6.1` 容器中以产品配置 `sdkconfig.defaults` 构建固件，生成整包镜像 `pico-os-merged.bin` 与离线升级包 `pico-os-app.bin`（设备同时识别 `/sdcard/update.bin` 与 `/sdcard/pico-os-app.bin`）。
 3. 工作流将产物上传至 GitHub Releases，并将 `web/` 与 `pico-os-merged.bin` 同源发布到 GitHub Pages。
 
+刷机页前端有独立修复时，推送 `web/` 变更会触发 `.github/workflows/deploy-pages.yml`：它从最新 GitHub Release 取回已发布的整包固件，只更新 Pages，不重新编译或发布固件；也可在 Actions 页面手动运行该工作流。
+
 Create and push a version tag such as `v2.1.0`. `release-firmware.yml` builds with ESP-IDF v6.1 and product `sdkconfig.defaults`, publishing `pico-os-merged.bin` and `pico-os-app.bin` to GitHub Releases while deploying `web/` alongside `pico-os-merged.bin` to GitHub Pages.
+
+For an independent flasher frontend fix, pushing changes under `web/` triggers `.github/workflows/deploy-pages.yml`. It downloads the already released full firmware image and updates Pages without rebuilding or releasing firmware; the workflow can also be run manually from Actions.
 
 ## 首次刷入与后续免刷机升级 / First Install & Offline Updates
 
