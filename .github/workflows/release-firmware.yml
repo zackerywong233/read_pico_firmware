@@ -22,23 +22,21 @@ jobs:
           . "$IDF_PATH/export.sh"
           idf.py set-target esp32s3
           idf.py build
-          idf.py merge-bin -o picopure-merged.bin
           python3 tools/build_firmware.py --build-dir build --out-dir dist --version "$GITHUB_REF_NAME"
-          cp build/picopure-merged.bin "dist/picopure_${GITHUB_REF_NAME}_full.bin"
-          cp build/picopure.bin dist/update.bin
-          (cd dist && sha256sum "picopure_${GITHUB_REF_NAME}_full.bin" update.bin > SHA256SUMS.txt)
+          cp dist/pico-os-merged.bin "dist/pico-os-${GITHUB_REF_NAME}-full.bin"
+          (cd dist && sha256sum "pico-os-${GITHUB_REF_NAME}-full.bin" pico-os-app.bin > SHA256SUMS.txt)
           mkdir -p public
           cp -R web/. public/
           python3 -c 'import json,sys; p="public/manifest.json"; d=json.load(open(p)); d["version"]=sys.argv[1]; json.dump(d,open(p,"w"),ensure_ascii=False,indent=2); print()' "$GITHUB_REF_NAME"
-          cp build/picopure-merged.bin public/picopure-merged.bin
+          cp dist/pico-os-merged.bin public/pico-os-merged.bin
 
       - name: Publish firmware asset
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            dist/picopure_${{ github.ref_name }}_full.bin
-            dist/update.bin
+            dist/pico-os-${{ github.ref_name }}-full.bin
+            dist/pico-os-app.bin
             dist/SHA256SUMS.txt
 
       - uses: actions/configure-pages@v5

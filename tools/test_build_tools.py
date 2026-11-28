@@ -70,7 +70,7 @@ def verify_build_firmware_packager() -> None:
         (bdir / "bootloader" / "bootloader.bin").write_bytes(b"\xE9\x01" + b"\xAA" * 254)
         (bdir / "partition_table" / "partition-table.bin").write_bytes(b"\xAA\x50" + b"\x00" * 254)
         (bdir / "ota_data_initial.bin").write_bytes(b"\xFF" * 8192)
-        (bdir / "picopure.bin").write_bytes(b"\xE9\x02" + b"\x55" * 4094)
+        (bdir / "Read_Pico.bin").write_bytes(b"\xE9\x02" + b"\x55" * 4094)
         (bdir / "assets.bin").write_bytes(b"LFS!" + b"\x11" * 1020)
 
         dist = pathlib.Path(tmp) / "dist"
@@ -87,8 +87,8 @@ def verify_build_firmware_packager() -> None:
             ],
             check=True,
         )
-        merged = dist / "picopure_v1.0.0-test_full.bin"
-        ota_bin = dist / "update.bin"
+        merged = dist / "pico-os-merged.bin"
+        ota_bin = dist / "pico-os-app.bin"
         sha_txt = dist / "SHA256SUMS.txt"
         assert merged.is_file() and ota_bin.is_file() and sha_txt.is_file()
         raw = merged.read_bytes()
@@ -117,7 +117,7 @@ def verify_web_flasher_and_ord1_spec() -> None:
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["builds"][0]["chipFamily"] == "ESP32-S3"
-    assert manifest["builds"][0]["parts"][0]["path"] == "./picopure-merged.bin"
+    assert manifest["builds"][0]["parts"][0]["path"] == "./pico-os-merged.bin"
 
     html = index_path.read_text(encoding="utf-8")
     for required_id in (

@@ -34,7 +34,7 @@ export const LFS_STATE_OFFSET     = 0x820000;
 
 const state = {
   manifest: null,
-  firmwareUrl: "./picopure-merged.bin",
+  firmwareUrl: "./pico-os-merged.bin",
   firmwareVersion: "v1.1.0",
   installMode: "clean_erase", // "clean_erase" | "keep_settings"
   port: null,
@@ -352,7 +352,7 @@ async function connectAndIdentifyDevice(useFilteredPorts = true) {
 async function downloadFirmwareWithProgress(url) {
   const resp = await fetch(url, { cache: "no-store" });
   if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status} (${url}) — 请确认发布页已生成 picopure-merged.bin`);
+    throw new Error(`HTTP ${resp.status} (${url}) — 请确认发布页已生成合并固件镜像`);
   }
   const total = Number(resp.headers.get("content-length")) || 0;
   if (!resp.body || !total) {

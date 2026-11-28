@@ -1771,6 +1771,10 @@ static void cycle_setting_row(int row, int touch_x) {
             char up_path[PP_MAX_PATH], err[96] = { 0 };
             snprintf(up_path, sizeof(up_path), "%s/update.bin", hal_sdcard_root());
             FILE *fu = fopen(up_path, "rb");
+            if (!fu) {
+                snprintf(up_path, sizeof(up_path), "%s/pico-os-app.bin", hal_sdcard_root());
+                fu = fopen(up_path, "rb");
+            }
             if (fu) {
                 fclose(fu);
                 (void)hal_ota_apply_local_file(up_path, err, sizeof(err));

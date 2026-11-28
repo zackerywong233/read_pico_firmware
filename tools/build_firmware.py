@@ -16,7 +16,7 @@ DEFAULT_PARTS = [
     (0x000000, "bootloader/bootloader.bin"),
     (0x008000, "partition_table/partition-table.bin"),
     (0x00F000, "ota_data_initial.bin"),
-    (0x020000, "picopure.bin"),
+    (0x020000, "Read_Pico.bin"),
     (0x620000, "assets.bin"),
 ]
 
@@ -27,6 +27,8 @@ def parse_flash_args(build_dir: Path) -> list[tuple[int, Path]]:
         parts: list[tuple[int, Path]] = []
         for offset, rel in DEFAULT_PARTS:
             fp = build_dir / rel
+            if not fp.is_file() and rel == "Read_Pico.bin" and (build_dir / "picopure.bin").is_file():
+                fp = build_dir / "picopure.bin"
             if fp.is_file():
                 parts.append((offset, fp))
         return parts
@@ -83,9 +85,9 @@ def main() -> int:
 
     if args.out_dir is not None:
         out_dir = args.out_dir
-        merged_out = args.out or (out_dir / f"picopure_{args.version}_full.bin")
+        merged_out = args.out or (out_dir / "pico-os-merged.bin")
     else:
-        merged_out = args.out or Path(f"dist/picopure_{args.version}_full.bin")
+        merged_out = args.out or Path("dist/pico-os-merged.bin")
         out_dir = merged_out.parent
 
     try:
@@ -93,9 +95,11 @@ def main() -> int:
         total = merge_parts(parts, merged_out)
         outputs = [merged_out]
 
-        app_bin = args.build_dir / "picopure.bin"
+        app_bin = args.build_dir / "Read_Pico.bin"
+        if not app_bin.is_file():
+            app_bin = args.build_dir / "picopure.bin"
         if app_bin.is_file():
-            ota_out = out_dir / "update.bin"
+            ota_out = out_dir / "pico-os-app.bin"
             shutil.copy2(app_bin, ota_out)
             outputs.append(ota_out)
 

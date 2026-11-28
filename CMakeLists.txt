@@ -14,7 +14,7 @@ set(EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/boards")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(MINIMAL_BUILD ON)
-project(picopure)
+project(Read_Pico)
 
 # 固件构建时间戳统一采用 UTC。
 # Normalize firmware app-description timestamps to UTC.
