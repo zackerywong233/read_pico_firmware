@@ -30,6 +30,11 @@ jobs:
         run: |
           set -euo pipefail
           release_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name')"
+          source_version="$(python3 -c 'import json; print(json.load(open("web/manifest.json", encoding="utf-8"))["version"])')"
+          if [[ "$source_version" != "$release_tag" ]]; then
+            echo "Skipping Pages deploy: source manifest is $source_version; latest release is $release_tag. The release workflow deploys the new version after publishing it."
+            exit 0
+          fi
           mkdir -p dist public
           gh release download "$release_tag" \
             --repo "$GITHUB_REPOSITORY" \
