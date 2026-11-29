@@ -40,6 +40,7 @@ typedef enum {
     PP_VIEW_READING_STATS,             ///< 双签专页：阅读记录、26周热力图与金句摘录簿 / Reading stats & heatmap
     PP_VIEW_IMAGE_LIGHTBOX,            ///< 灯箱态：1216×684 横向全屏高清看图 (1x/2x) / Landscape image lightbox
     PP_VIEW_TOC,                       ///< 目录态：整页翻页章节目录 / Paginated chapter TOC
+    PP_VIEW_CHAPTER_SEARCH,            ///< 检索态：本章关键词搜索与一键直跳浮层 / Chapter keyword search view
     PP_VIEW_SETTINGS,                  ///< 视图四：单页 6 项极简设置 / Single-page 6-item settings
     PP_VIEW_WIFI_TRANSFER,             ///< 协同态：按需双二维码扫码无线传书（5分自关） / On-demand QR portal
     PP_VIEW_USB_MSC,                   ///< 协同态：电脑 USB-C 免拔卡 U 盘模式 / Driverless USB MSC

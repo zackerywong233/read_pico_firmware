@@ -126,6 +126,18 @@ void hal_display_commit_frame(epd_refresh_mode_t mode);
 /// Commit a single fast DU wake-in-progress hint without consuming the cold-boot clear baseline.
 void hal_display_commit_wake_hint(void);
 
+/// 提交开屏/唤醒短过渡动画单帧（使用 8 帧短跟随 DU 波形，不消耗冷启清屏基准，结束后立即断高压）。
+/// Commit one short ink-transition frame using the 8-frame follow DU waveform, then power off HV rails.
+void hal_display_commit_boot_anim_frame(void);
+
+/// 启用或关闭硬件输出级深色反色模式（4bpp 像素反相输出，不改核心画布语义）。
+/// Enable or disable output-stage 4bpp dark/inverted display mode.
+void hal_display_set_dark_mode(bool enabled);
+
+/// 启用或关闭 8 灰阶速刷波形档位（30 相 ~360ms；关闭为默认 16 灰阶 36 相 ~430ms）。
+/// Switch between fast 8-gray (30-phase) and default 16-gray (36-phase) panel waveforms.
+void hal_display_set_gray8_mode(bool enabled);
+
 /* ---- 2. 内存与系统时钟接口 / PSRAM & Monotonic Clock ---- */
 
 /// 在 8MB Octal PSRAM（或宿主堆）一次性分配清零大块缓冲区。
@@ -204,6 +216,14 @@ bool hal_wifi_portal_poll(uint32_t *out_idle_remain_sec,
 /// Stop HTTP server and completely power down and deinitialize Wi-Fi RF.
 void hal_wifi_portal_stop(void);
 
+/// 配置无线传书是否启用 6 位会话配对码保护（在 start 前或运行期间均可更新）。
+/// Enable or disable 6-digit session PIN protection for the Wi-Fi portal.
+void hal_wifi_portal_set_pin_required(bool required);
+
+/// 获取当前无线传书会话的 6 位随机配对码（未启动或空时输出空串）。
+/// Query the active 6-digit random session PIN for the Wi-Fi portal.
+bool hal_wifi_portal_get_pin(char *out_pin, size_t cap);
+
 /// 从本地文件（如 "/sdcard/update.bin"）执行双槽位安全离线 OTA 升级并重启。
 /// Perform local offline OTA firmware update from bin_path with rollback protection.
 bool hal_ota_apply_local_file(const char *bin_path, char *err_buf, size_t err_cap);
@@ -213,6 +233,29 @@ bool hal_ota_apply_local_file(const char *bin_path, char *err_buf, size_t err_ca
 /// 读取 CW32L010 电量、充电态、VCOM、SY7636A 温度与硬件 RTC。
 /// Sample battery SOC, voltage, VCOM, SY7636A temperature, and RTC from CW32L010.
 bool hal_pmu_get_status(hal_pmu_status_t *out_status);
+
+/// 同步 UTC 时间与本地时区偏移（分钟，-720..+840）并写入 CW32L010 硬件 RTC。
+/// Synchronize UTC time and local timezone offset (minutes) into the CW32L010 RTC.
+bool hal_pmu_set_time(uint64_t unix_sec, int16_t tz_offset_min);
+
+/// 更新本地时区偏移（分钟，-720..+840，默认 +480 东八区），不改写硬件 RTC 秒数。
+/// Set local timezone offset in minutes (-720..+840, default +480) without altering RTC seconds.
+void hal_pmu_set_timezone(int16_t tz_offset_min);
+
+/// 开启或关闭 CW32L010 充电指示灯（夜间床头充电防刺眼）。
+/// Enable or disable the CW32L010 charging status LED (night-friendly toggle).
+bool hal_pmu_set_charge_led(bool enabled);
+
+/// 休眠电源策略模式 / Sleep power-management strategy
+typedef enum {
+    HAL_SLEEP_MODE_HYBRID = 0,     ///< 两级阶梯：先 Light Sleep 秒醒，超时后转 CW32 断电深睡 / Hybrid light->deep
+    HAL_SLEEP_MODE_LIGHT  = 1,     ///< 快速睡眠：仅 Light Sleep（禁触控防误触，电源键瞬醒回原页） / Fast light sleep
+    HAL_SLEEP_MODE_DEEP   = 2,     ///< 深度关机：立即请求 CW32 SOFT_SLEEP 零耗电断电 / Immediate zero-power sleep
+} hal_sleep_mode_t;
+
+/// 按指定策略进入休眠（防口袋误触，仅右侧电源键唤醒；HYBRID 模式到达 hybrid_timeout_sec 后自动转断电）。
+/// Enter pocket-safe sleep according to mode; HYBRID auto-transitions to zero-power sleep after timeout.
+void hal_pmu_enter_sleep_ex(hal_sleep_mode_t mode, uint32_t hybrid_timeout_sec);
 
 /// 关闭 SY7636A、将 CST836U 置入休眠禁触控防口袋误触，仅保留右侧电源键唤醒进入深睡/软睡。
 /// Shut down EPD rails, hibernate CST836U touch against pocket taps, and sleep until Power key.
@@ -225,6 +268,16 @@ void hal_pmu_power_off(void);
 /// 控制 CW32L010 板载白灯作为唤醒/加载期即时硬件指示（active=false 释放主机覆盖恢复充电指示）。
 /// Drive CW32L010 onboard white LED for instant wake/load feedback (false clears host override).
 void hal_pmu_set_wake_led(bool active);
+
+/* ---- 6. 加速度计按需自动旋转（默认休眠零功耗） / On-Demand Accelerometer Auto-Rotate ---- */
+
+/// 启用或关闭加速度计自动旋转采样（false 时立即休眠 SC7A20H 至 ~0.5 uA）。
+/// Enable or disable accelerometer sampling for auto-rotation (false powers down SC7A20H).
+void hal_sensor_set_auto_rotate(bool enabled);
+
+/// 轮询当前机身重力朝向；仅在已启用且机身明确立起（非平放）时返回 true 并输出目标方向。
+/// Poll gravity orientation; returns true with candidate orientation when enabled and held upright.
+bool hal_sensor_poll_orientation(epd_orientation_t *out_orient);
 
 #ifdef __cplusplus
 }

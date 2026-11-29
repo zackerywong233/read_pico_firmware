@@ -165,8 +165,10 @@ typedef struct {
     uint8_t       *gray_dst;
     uint16_t       dst_w;
     uint16_t       dst_h;
-    uint16_t       scaled_w;
-    uint16_t       scaled_h;
+    uint16_t       crop_x;
+    uint16_t       crop_y;
+    uint16_t       crop_w;
+    uint16_t       crop_h;
 } tjpgd_ctx_t;
 
 static size_t tjpgd_in_func(JDEC *jd, uint8_t *buff, size_t nbyte) {
@@ -184,28 +186,38 @@ static int tjpgd_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
     const int bw = (int)(rect->right - rect->left + 1);
     const int bh = (int)(rect->bottom - rect->top + 1);
 
-    int dy0 = (int)(((uint32_t)rect->top * ctx->dst_h) / ctx->scaled_h);
-    int dy1 = (int)((((uint32_t)rect->bottom + 1U) * ctx->dst_h + ctx->scaled_h - 1U) / ctx->scaled_h);
-    int dx0 = (int)(((uint32_t)rect->left * ctx->dst_w) / ctx->scaled_w);
-    int dx1 = (int)((((uint32_t)rect->right + 1U) * ctx->dst_w + ctx->scaled_w - 1U) / ctx->scaled_w);
+    int rx0 = (int)rect->left;
+    int rx1 = (int)rect->right + 1;
+    int ry0 = (int)rect->top;
+    int ry1 = (int)rect->bottom + 1;
+    if (rx0 < (int)ctx->crop_x) rx0 = (int)ctx->crop_x;
+    if (ry0 < (int)ctx->crop_y) ry0 = (int)ctx->crop_y;
+    if (rx1 > (int)(ctx->crop_x + ctx->crop_w)) rx1 = (int)(ctx->crop_x + ctx->crop_w);
+    if (ry1 > (int)(ctx->crop_y + ctx->crop_h)) ry1 = (int)(ctx->crop_y + ctx->crop_h);
+    if (rx0 >= rx1 || ry0 >= ry1) return 1;
+
+    int dy0 = (int)(((uint32_t)(ry0 - (int)ctx->crop_y) * ctx->dst_h) / ctx->crop_h);
+    int dy1 = (int)((((uint32_t)(ry1 - (int)ctx->crop_y) * ctx->dst_h) + ctx->crop_h - 1U) / ctx->crop_h);
+    int dx0 = (int)(((uint32_t)(rx0 - (int)ctx->crop_x) * ctx->dst_w) / ctx->crop_w);
+    int dx1 = (int)((((uint32_t)(rx1 - (int)ctx->crop_x) * ctx->dst_w) + ctx->crop_w - 1U) / ctx->crop_w);
     if (dy1 > ctx->dst_h) dy1 = ctx->dst_h;
     if (dx1 > ctx->dst_w) dx1 = ctx->dst_w;
     if (dy0 >= dy1 || dx0 >= dx1) return 1;
 
-    // 使用 16.16 定点步进替代每像素 32 位整数除法，加速基线 JPEG 下采样缩放。
-    // Use 16.16 fixed-point stepping instead of per-pixel integer division for faster JPEG scaling.
-    const uint32_t step_x = ((uint32_t)ctx->scaled_w << 16) / ctx->dst_w;
-    const uint32_t x_init = ((uint32_t)dx0 * (uint32_t)ctx->scaled_w << 16) / ctx->dst_w;
+    // 使用 16.16 定点步进替代每像素 32 位整数除法，同时支持 Aspect-Fit 与 Aspect-Fill 居中裁切。
+    // Use 16.16 fixed-point stepping for both Aspect-Fit and Aspect-Fill center-cropped JPEG scaling.
+    const uint32_t step_x = ((uint32_t)ctx->crop_w << 16) / ctx->dst_w;
+    const uint32_t x_init = ((uint32_t)dx0 * (uint32_t)ctx->crop_w << 16) / ctx->dst_w;
 
     for (int dy = dy0; dy < dy1; ++dy) {
-        int sy = (int)(((uint32_t)dy * ctx->scaled_h) / ctx->dst_h) - (int)rect->top;
+        int sy = (int)ctx->crop_y + (int)(((uint32_t)dy * ctx->crop_h) / ctx->dst_h) - (int)rect->top;
         if (sy < 0) sy = 0;
         if (sy >= bh) sy = bh - 1;
         const uint8_t *srow = &rgb[(size_t)sy * (size_t)bw * 3U];
         uint8_t       *drow = &ctx->gray_dst[(size_t)dy * ctx->dst_w];
         uint32_t sx_fp = x_init;
         for (int dx = dx0; dx < dx1; ++dx) {
-            int sx = (int)(sx_fp >> 16) - (int)rect->left;
+            int sx = (int)ctx->crop_x + (int)(sx_fp >> 16) - (int)rect->left;
             sx_fp += step_x;
             if (sx < 0) sx = 0;
             if (sx >= bw) sx = bw - 1;
@@ -214,6 +226,29 @@ static int tjpgd_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
         }
     }
     return 1;
+}
+
+static void compute_aspect_cover_crop(uint16_t src_w, uint16_t src_h,
+                                      uint16_t dst_w, uint16_t dst_h,
+                                      uint16_t *out_cx, uint16_t *out_cy,
+                                      uint16_t *out_cw, uint16_t *out_ch) {
+    if ((uint64_t)src_w * (uint64_t)dst_h >= (uint64_t)src_h * (uint64_t)dst_w) {
+        uint32_t cw = (uint32_t)(((uint64_t)src_h * (uint64_t)dst_w) / dst_h);
+        if (cw < 1U) cw = 1U;
+        if (cw > src_w) cw = src_w;
+        *out_cx = (uint16_t)((src_w - cw) / 2U);
+        *out_cy = 0;
+        *out_cw = (uint16_t)cw;
+        *out_ch = src_h;
+    } else {
+        uint32_t ch = (uint32_t)(((uint64_t)src_w * (uint64_t)dst_h) / dst_w);
+        if (ch < 1U) ch = 1U;
+        if (ch > src_h) ch = src_h;
+        *out_cx = 0;
+        *out_cy = (uint16_t)((src_h - ch) / 2U);
+        *out_cw = src_w;
+        *out_ch = (uint16_t)ch;
+    }
 }
 
 static void compute_aspect_fit(uint16_t src_w, uint16_t src_h,
@@ -396,11 +431,14 @@ static void clamp_fit_arena(uint16_t *io_w, uint16_t *io_h, size_t cap_4bpp) {
     }
 }
 
-bool pp_image_decode_to_4bpp(const uint8_t *encoded, size_t encoded_len,
-                             uint16_t max_w, uint16_t max_h,
-                             bool binary_halftone_only,
-                             pp_decoded_image_t *out_img) {
-    if (!encoded || encoded_len < 16 || !out_img || !s_img_arena || s_img_cap < 4096) return false;
+static bool decode_image_to_4bpp_impl(const uint8_t *encoded, size_t encoded_len,
+                                      uint16_t max_w, uint16_t max_h,
+                                      bool binary_halftone_only,
+                                      bool cover_crop,
+                                      pp_decoded_image_t *out_img) {
+    if (!encoded || encoded_len < 16 || !out_img || !s_img_arena || s_img_cap < 4096 || max_w == 0 || max_h == 0) {
+        return false;
+    }
     memset(out_img, 0, sizeof(*out_img));
 
     uint16_t dst_w = 0, dst_h = 0;
@@ -418,19 +456,40 @@ bool pp_image_decode_to_4bpp(const uint8_t *encoded, size_t encoded_len,
             tjpgd_ctx_t ctx = { .src = encoded, .len = encoded_len, .pos = 0 };
             if (jd_prepare(&jd, tjpgd_in_func, work, (size_t)work_sz, &ctx) == JDR_OK &&
                 jd.width > 0 && jd.height > 0) {
-                compute_aspect_fit(jd.width, jd.height, max_w, max_h, &dst_w, &dst_h);
+                if (cover_crop) {
+                    dst_w = max_w;
+                    dst_h = max_h;
+                } else {
+                    compute_aspect_fit(jd.width, jd.height, max_w, max_h, &dst_w, &dst_h);
+                }
                 clamp_fit_arena(&dst_w, &dst_h, s_img_cap);
+
+                uint16_t full_cx = 0, full_cy = 0, full_cw = jd.width, full_ch = jd.height;
+                if (cover_crop) {
+                    compute_aspect_cover_crop(jd.width, jd.height, dst_w, dst_h,
+                                              &full_cx, &full_cy, &full_cw, &full_ch);
+                }
                 uint8_t scale = 0;
-                while (scale < 3 && (jd.width >> (scale + 1)) >= dst_w &&
-                       (jd.height >> (scale + 1)) >= dst_h) {
+                while (scale < 3 && (full_cw >> (scale + 1)) >= dst_w &&
+                       (full_ch >> (scale + 1)) >= dst_h) {
                     scale++;
                 }
-                ctx.dst_w    = dst_w;
-                ctx.dst_h    = dst_h;
-                ctx.scaled_w = (uint16_t)(jd.width >> scale);
-                ctx.scaled_h = (uint16_t)(jd.height >> scale);
-                if (ctx.scaled_w < 1) ctx.scaled_w = 1;
-                if (ctx.scaled_h < 1) ctx.scaled_h = 1;
+                uint16_t scaled_w = (uint16_t)(jd.width >> scale);
+                uint16_t scaled_h = (uint16_t)(jd.height >> scale);
+                if (scaled_w < 1) scaled_w = 1;
+                if (scaled_h < 1) scaled_h = 1;
+
+                ctx.dst_w = dst_w;
+                ctx.dst_h = dst_h;
+                if (cover_crop) {
+                    compute_aspect_cover_crop(scaled_w, scaled_h, dst_w, dst_h,
+                                              &ctx.crop_x, &ctx.crop_y, &ctx.crop_w, &ctx.crop_h);
+                } else {
+                    ctx.crop_x = 0;
+                    ctx.crop_y = 0;
+                    ctx.crop_w = scaled_w;
+                    ctx.crop_h = scaled_h;
+                }
 
                 gray_buf = (uint8_t *)hal_psram_alloc((size_t)dst_w * dst_h);
                 if (gray_buf) {
@@ -458,22 +517,35 @@ bool pp_image_decode_to_4bpp(const uint8_t *encoded, size_t encoded_len,
             if (pix) stbi_image_free(pix);
             return false;
         }
-        compute_aspect_fit((uint16_t)sw, (uint16_t)sh, max_w, max_h, &dst_w, &dst_h);
+        if (cover_crop) {
+            dst_w = max_w;
+            dst_h = max_h;
+        } else {
+            compute_aspect_fit((uint16_t)sw, (uint16_t)sh, max_w, max_h, &dst_w, &dst_h);
+        }
         clamp_fit_arena(&dst_w, &dst_h, s_img_cap);
+
+        uint16_t cx = 0, cy = 0, cw_src = (uint16_t)sw, ch_src = (uint16_t)sh;
+        if (cover_crop) {
+            compute_aspect_cover_crop((uint16_t)sw, (uint16_t)sh, dst_w, dst_h, &cx, &cy, &cw_src, &ch_src);
+        }
+
         gray_buf = (uint8_t *)hal_psram_alloc((size_t)dst_w * dst_h);
         if (!gray_buf) {
             stbi_image_free(pix);
             return false;
         }
-        const uint32_t step_x = ((uint32_t)sw << 16) / dst_w;
+        const uint32_t step_x = ((uint32_t)cw_src << 16) / dst_w;
         for (uint16_t dy = 0; dy < dst_h; ++dy) {
-            uint32_t sy = ((uint32_t)dy * (uint32_t)sh) / dst_h;
+            uint32_t sy = (uint32_t)cy + ((uint32_t)dy * (uint32_t)ch_src) / dst_h;
+            if (sy >= (uint32_t)sh) sy = (uint32_t)sh - 1U;
             uint8_t *drow = &gray_buf[(size_t)dy * dst_w];
-            uint32_t sx_fp = 0;
+            uint32_t sx_fp = (uint32_t)cx << 16;
             if (req_ch == 1) {
                 const uint8_t *srow = &pix[(size_t)sy * (size_t)sw];
                 for (uint16_t dx = 0; dx < dst_w; ++dx) {
                     uint32_t sx = sx_fp >> 16;
+                    if (sx >= (uint32_t)sw) sx = (uint32_t)sw - 1U;
                     sx_fp += step_x;
                     drow[dx] = srow[sx];
                 }
@@ -481,6 +553,7 @@ bool pp_image_decode_to_4bpp(const uint8_t *encoded, size_t encoded_len,
                 const uint8_t *srow = &pix[(size_t)sy * (size_t)sw * 2U];
                 for (uint16_t dx = 0; dx < dst_w; ++dx) {
                     uint32_t sx = sx_fp >> 16;
+                    if (sx >= (uint32_t)sw) sx = (uint32_t)sw - 1U;
                     sx_fp += step_x;
                     const uint8_t *p = &srow[sx * 2U];
                     uint32_t alpha = p[1];
@@ -518,6 +591,22 @@ bool pp_image_decode_to_4bpp(const uint8_t *encoded, size_t encoded_len,
     out_img->is_grayscale_16 = !binary_halftone_only;
     out_img->pixels_4bpp     = s_img_arena;
     return true;
+}
+
+bool pp_image_decode_to_4bpp(const uint8_t *encoded, size_t encoded_len,
+                             uint16_t max_w, uint16_t max_h,
+                             bool binary_halftone_only,
+                             pp_decoded_image_t *out_img) {
+    return decode_image_to_4bpp_impl(encoded, encoded_len, max_w, max_h,
+                                     binary_halftone_only, false, out_img);
+}
+
+bool pp_image_decode_cover_4bpp(const uint8_t *encoded, size_t encoded_len,
+                                uint16_t target_w, uint16_t target_h,
+                                bool binary_halftone_only,
+                                pp_decoded_image_t *out_img) {
+    return decode_image_to_4bpp_impl(encoded, encoded_len, target_w, target_h,
+                                     binary_halftone_only, true, out_img);
 }
 
 bool pp_image_overlay_png_file(pp_canvas_t *c, const char *png_path) {

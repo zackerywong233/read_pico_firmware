@@ -49,6 +49,13 @@ bool pp_image_decode_to_4bpp(const uint8_t *encoded, size_t encoded_len,
                              bool binary_halftone_only,
                              pp_decoded_image_t *out_img);
 
+/// 锁屏壁纸与真书封专用：等比铺满目标尺寸并居中裁切（Aspect-Fill），彻底消除任意长宽比图片四周白边。
+/// Lockscreen wallpaper & cover decoder: aspect-fill center-crop to exact target dimensions with zero borders.
+bool pp_image_decode_cover_4bpp(const uint8_t *encoded, size_t encoded_len,
+                                uint16_t target_w, uint16_t target_h,
+                                bool binary_halftone_only,
+                                pp_decoded_image_t *out_img);
+
 /// 在当前画布上居中/对齐叠加半透明 PNG 图层（用于 /sdcard/Lockscreen 自定义定格休眠签名）。
 /// Alpha-composite a PNG file from disk onto the active 4bpp canvas (for Lockscreen overlays).
 bool pp_image_overlay_png_file(pp_canvas_t *c, const char *png_path);

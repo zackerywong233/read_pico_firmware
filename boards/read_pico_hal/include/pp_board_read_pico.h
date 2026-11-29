@@ -39,6 +39,8 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
                           bool *out_is_sta);
 bool pp_portal_impl_poll(uint32_t *out_idle_remain_sec, char *out_status, size_t status_cap);
 void pp_portal_impl_stop(void);
+void pp_portal_impl_set_pin_required(bool required);
+bool pp_portal_impl_get_pin(char *out_pin, size_t cap);
 
 /// TinyUSB MSC 内部实现。/ Internal TinyUSB MSC implementation.
 bool pp_msc_impl_start(void);

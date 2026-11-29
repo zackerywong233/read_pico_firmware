@@ -16,6 +16,7 @@
 #include "pp_store.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -107,12 +108,18 @@ void pp_store_ensure_sd_dirs(void) {
     const char *sd = hal_sdcard_root();
     if (!sd || !sd[0]) return;
     if (s_sd_dirs_ready && strcmp(s_sd_dirs_root, sd) == 0) {
-        return;
+        struct stat st_chk;
+        char chk_p[PP_MAX_PATH];
+        snprintf(chk_p, sizeof(chk_p), "%s/.picopure/cache", sd);
+        if (stat(chk_p, &st_chk) == 0) {
+            return;
+        }
+        s_sd_dirs_ready = false;
     }
     char p[PP_MAX_PATH];
 
     const char *dirs[] = {
-        "Books", "Fonts", "Dicts", "Lockscreen", "ReadingData",
+        "Books", "Fonts", "Dicts", "Lockscreen", "wallpapers", "ReadingData",
         ".picopure", ".picopure/covers", ".picopure/progress", ".picopure/cache"
     };
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
@@ -339,8 +346,21 @@ static bool read_config_file(const char *path, pp_config_t *cfg) {
     v = cfg->epub_image_mode;    find_json_int(buf, "epub_image_mode", &v);    cfg->epub_image_mode = (uint8_t)(v & 3);
     v = cfg->gc16_every_n_pages; find_json_int(buf, "gc16_every_n_pages", &v); cfg->gc16_every_n_pages = (uint8_t)v;
     v = cfg->sleep_timeout_min;  find_json_int(buf, "sleep_timeout_min", &v);  cfg->sleep_timeout_min = (uint8_t)v;
-    v = cfg->sleep_screen_style; find_json_int(buf, "sleep_screen_style", &v); cfg->sleep_screen_style = (uint8_t)(v % PP_SLEEP_STYLE_COUNT);
-    v = cfg->cjk_enhance_mode;   find_json_int(buf, "cjk_enhance_mode", &v);   cfg->cjk_enhance_mode = (uint8_t)(v % 3);
+    v = cfg->sleep_screen_style; find_json_int(buf, "sleep_screen_style", &v); cfg->sleep_screen_style = (uint8_t)((v >= 0 ? v : 0) % PP_SLEEP_STYLE_COUNT);
+    v = cfg->sleep_power_mode;   find_json_int(buf, "sleep_power_mode", &v);   cfg->sleep_power_mode = (uint8_t)((v >= 0 ? v : 0) % PP_SLEEP_POWER_MODE_COUNT);
+    find_json_bool(buf, "boot_anim_enabled", &cfg->boot_anim_enabled);
+    find_json_bool(buf, "dark_mode", &cfg->dark_mode);
+    find_json_bool(buf, "gray8_fast_mode", &cfg->gray8_fast_mode);
+    find_json_bool(buf, "power_key_page_turn", &cfg->power_key_page_turn);
+    find_json_bool(buf, "cbz_rtl_manga", &cfg->cbz_rtl_manga);
+    find_json_bool(buf, "charge_led_enabled", &cfg->charge_led_enabled);
+    find_json_bool(buf, "wifi_pin_required", &cfg->wifi_pin_required);
+    find_json_bool(buf, "auto_rotate", &cfg->auto_rotate);
+    v = cfg->tz_offset_min;      find_json_int(buf, "tz_offset_min", &v);
+    if (v >= -720 && v <= 840) cfg->tz_offset_min = (int16_t)v;
+    v = cfg->lib_sort_mode;      find_json_int(buf, "lib_sort_mode", &v);      cfg->lib_sort_mode = (uint8_t)((v >= 0 ? v : 0) % PP_LIB_SORT_COUNT);
+    v = cfg->wallpaper_index;    find_json_int(buf, "wallpaper_index", &v);    cfg->wallpaper_index = (uint16_t)(v >= 0 ? v : 0);
+    v = cfg->cjk_enhance_mode;   find_json_int(buf, "cjk_enhance_mode", &v);   cfg->cjk_enhance_mode = (uint8_t)((v >= 0 ? v : 0) % 3);
     v = cfg->active_preset;      find_json_int(buf, "active_preset", &v);      cfg->active_preset = (int8_t)v;
 
     find_json_str(buf, "font_file", cfg->style.font_file, sizeof(cfg->style.font_file));
@@ -383,6 +403,18 @@ static bool write_config_file(const char *path, const pp_config_t *cfg) {
         "  \"gc16_every_n_pages\": %u,\n"
         "  \"sleep_timeout_min\": %u,\n"
         "  \"sleep_screen_style\": %u,\n"
+        "  \"sleep_power_mode\": %u,\n"
+        "  \"boot_anim_enabled\": %s,\n"
+        "  \"dark_mode\": %s,\n"
+        "  \"gray8_fast_mode\": %s,\n"
+        "  \"power_key_page_turn\": %s,\n"
+        "  \"cbz_rtl_manga\": %s,\n"
+        "  \"charge_led_enabled\": %s,\n"
+        "  \"wifi_pin_required\": %s,\n"
+        "  \"auto_rotate\": %s,\n"
+        "  \"tz_offset_min\": %d,\n"
+        "  \"lib_sort_mode\": %u,\n"
+        "  \"wallpaper_index\": %u,\n"
         "  \"cjk_enhance_mode\": %u,\n"
         "  \"active_preset\": %d,\n"
         "  \"current_style\": {\n"
@@ -412,6 +444,18 @@ static bool write_config_file(const char *path, const pp_config_t *cfg) {
         (unsigned)cfg->gc16_every_n_pages,
         (unsigned)cfg->sleep_timeout_min,
         (unsigned)cfg->sleep_screen_style,
+        (unsigned)cfg->sleep_power_mode,
+        cfg->boot_anim_enabled ? "true" : "false",
+        cfg->dark_mode ? "true" : "false",
+        cfg->gray8_fast_mode ? "true" : "false",
+        cfg->power_key_page_turn ? "true" : "false",
+        cfg->cbz_rtl_manga ? "true" : "false",
+        cfg->charge_led_enabled ? "true" : "false",
+        cfg->wifi_pin_required ? "true" : "false",
+        cfg->auto_rotate ? "true" : "false",
+        (int)cfg->tz_offset_min,
+        (unsigned)cfg->lib_sort_mode,
+        (unsigned)cfg->wallpaper_index,
         (unsigned)cfg->cjk_enhance_mode,
         (int)cfg->active_preset,
         cfg->style.font_file,
@@ -1572,4 +1616,195 @@ void pp_store_draw_fullscreen_heatmap(pp_canvas_t *c, const pp_stats_overview_t 
     int fw = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, foot);
     pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 2, PP_GRAY_DARK,
                       (c->width - (fw < bw - 48 ? fw : bw - 48)) / 2, my + bh - 48, bw - 48, foot);
+}
+
+/* ---- 4bpp 预渲染锁屏缓存与书籍收藏持久化 / 4bpp Lockscreen Cache & Favorites Store ---- */
+
+#define PP_LOCK_CACHE_MAGIC   0x50504C43U // "PPLC"
+#define PP_LOCK_CACHE_VERSION 1U
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint16_t width;
+    uint16_t height;
+    uint8_t  style;
+    uint8_t  reserved[3];
+    uint32_t key_hash;
+    uint32_t payload_bytes;
+} lock_cache_hdr_t;
+
+bool pp_store_lock_cache_load(uint8_t *dst_fb, uint16_t width, uint16_t height,
+                              uint8_t style, uint32_t key_hash) {
+    if (!dst_fb || !hal_storage_is_mounted()) return false;
+    const size_t expected = (size_t)((width + 1U) / 2U) * (size_t)height;
+    if (expected == 0 || expected > EPD_FB_SIZE_BYTES) return false;
+
+    char path[PP_MAX_PATH];
+    snprintf(path, sizeof(path), "%s/.picopure/cache/lock_cache.raw", hal_sdcard_root());
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+
+    lock_cache_hdr_t hdr;
+    bool ok = false;
+    if (fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr) &&
+        hdr.magic == PP_LOCK_CACHE_MAGIC &&
+        hdr.version == PP_LOCK_CACHE_VERSION &&
+        hdr.width == width &&
+        hdr.height == height &&
+        hdr.style == style &&
+        hdr.key_hash == key_hash &&
+        hdr.payload_bytes == (uint32_t)expected) {
+        ok = (fread(dst_fb, 1, expected, f) == expected);
+    }
+    fclose(f);
+    return ok;
+}
+
+bool pp_store_lock_cache_save(const uint8_t *src_fb, uint16_t width, uint16_t height,
+                              uint8_t style, uint32_t key_hash) {
+    if (!src_fb || !hal_storage_is_mounted()) return false;
+    const size_t expected = (size_t)((width + 1U) / 2U) * (size_t)height;
+    if (expected == 0 || expected > EPD_FB_SIZE_BYTES) return false;
+
+    pp_store_ensure_sd_dirs();
+    char path[PP_MAX_PATH], tmp[PP_MAX_PATH + 8];
+    snprintf(path, sizeof(path), "%s/.picopure/cache/lock_cache.raw", hal_sdcard_root());
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return false;
+
+    lock_cache_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic         = PP_LOCK_CACHE_MAGIC;
+    hdr.version       = PP_LOCK_CACHE_VERSION;
+    hdr.width         = width;
+    hdr.height        = height;
+    hdr.style         = style;
+    hdr.key_hash      = key_hash;
+    hdr.payload_bytes = (uint32_t)expected;
+
+    bool ok = (fwrite(&hdr, 1, sizeof(hdr), f) == sizeof(hdr)) &&
+              (fwrite(src_fb, 1, expected, f) == expected);
+    fclose(f);
+    if (!ok) {
+        remove(tmp);
+        return false;
+    }
+    remove(path);
+    return rename(tmp, path) == 0;
+}
+
+static int purge_dir_files(const char *dir_path) {
+    DIR *d = opendir(dir_path);
+    if (!d) return 0;
+    int removed = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char full[PP_MAX_PATH + 64];
+        snprintf(full, sizeof(full), "%s/%s", dir_path, e->d_name);
+        if (remove(full) == 0) removed++;
+    }
+    closedir(d);
+    return removed;
+}
+
+int pp_store_clear_visual_caches(void) {
+    if (!hal_storage_is_mounted()) return 0;
+    char dir_p[PP_MAX_PATH];
+    int total = 0;
+    snprintf(dir_p, sizeof(dir_p), "%s/.picopure/cache", hal_sdcard_root());
+    total += purge_dir_files(dir_p);
+    snprintf(dir_p, sizeof(dir_p), "%s/.picopure/covers", hal_sdcard_root());
+    total += purge_dir_files(dir_p);
+    return total;
+}
+
+static int read_favorites_file(const char *path, uint32_t *out_crcs, int max_count) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    int cnt = 0;
+    char line[64];
+    while (cnt < max_count && fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || line[0] == '\r' || line[0] == '\n') continue;
+        unsigned long v = strtoul(line, NULL, 16);
+        if (v == 0UL) continue;
+        uint32_t crc = (uint32_t)v;
+        bool dup = false;
+        for (int i = 0; i < cnt; ++i) {
+            if (out_crcs[i] == crc) { dup = true; break; }
+        }
+        if (!dup) out_crcs[cnt++] = crc;
+    }
+    fclose(f);
+    return cnt;
+}
+
+static bool write_favorites_file(const char *path, const uint32_t *crcs, int count) {
+    char tmp[PP_MAX_PATH + 8];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return false;
+    fprintf(f, "# PicoPure Favorites (ORD-1 book_id hex list)\n");
+    for (int i = 0; i < count; ++i) {
+        if (crcs[i] != 0U) fprintf(f, "%08x\n", (unsigned)crcs[i]);
+    }
+    fclose(f);
+    remove(path);
+    return rename(tmp, path) == 0;
+}
+
+int pp_store_load_favorites(uint32_t *out_crcs, int max_count) {
+    if (!out_crcs || max_count <= 0) return 0;
+    char path[PP_MAX_PATH];
+    if (hal_storage_is_mounted()) {
+        snprintf(path, sizeof(path), "%s/ReadingData/favorites.txt", hal_sdcard_root());
+        int n = read_favorites_file(path, out_crcs, max_count);
+        if (n >= 0) return n;
+    }
+    snprintf(path, sizeof(path), "%s/favorites.txt", hal_state_root());
+    int n = read_favorites_file(path, out_crcs, max_count);
+    return n > 0 ? n : 0;
+}
+
+bool pp_store_is_favorite(uint32_t book_crc32) {
+    if (book_crc32 == 0U) return false;
+    uint32_t list[PP_MAX_BOOK_RECORDS];
+    int n = pp_store_load_favorites(list, PP_MAX_BOOK_RECORDS);
+    for (int i = 0; i < n; ++i) {
+        if (list[i] == book_crc32) return true;
+    }
+    return false;
+}
+
+bool pp_store_toggle_favorite(uint32_t book_crc32) {
+    if (book_crc32 == 0U) return false;
+    uint32_t list[PP_MAX_BOOK_RECORDS];
+    int n = pp_store_load_favorites(list, PP_MAX_BOOK_RECORDS);
+    int found = -1;
+    for (int i = 0; i < n; ++i) {
+        if (list[i] == book_crc32) { found = i; break; }
+    }
+    bool now_fav = false;
+    if (found >= 0) {
+        for (int i = found; i + 1 < n; ++i) list[i] = list[i + 1];
+        n--;
+        now_fav = false;
+    } else if (n < PP_MAX_BOOK_RECORDS) {
+        list[n++] = book_crc32;
+        now_fav = true;
+    }
+
+    char path[PP_MAX_PATH];
+    make_dir_if_missing(hal_state_root());
+    snprintf(path, sizeof(path), "%s/favorites.txt", hal_state_root());
+    (void)write_favorites_file(path, list, n);
+    if (hal_storage_is_mounted()) {
+        pp_store_ensure_sd_dirs();
+        snprintf(path, sizeof(path), "%s/ReadingData/favorites.txt", hal_sdcard_root());
+        (void)write_favorites_file(path, list, n);
+    }
+    return now_fav;
 }

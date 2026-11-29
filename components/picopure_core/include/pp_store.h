@@ -195,6 +195,34 @@ void pp_store_draw_heatmap_box(pp_canvas_t *c, int x, int y, int w, int h,
 void pp_store_draw_fullscreen_heatmap(pp_canvas_t *c, const pp_stats_overview_t *stats,
                                       const char *active_book_title);
 
+/* ---- 4bpp 预渲染锁屏缓存与书籍收藏持久化 / 4bpp Lockscreen Cache & Favorites Store ---- */
+
+/// 尝试从 TF 卡预渲染缓存读取匹配的 4bpp 整屏锁屏帧缓冲（零解码瞬间锁屏）。
+/// Load a matching pre-rendered 4bpp lockscreen framebuffer from SD cache if valid.
+bool pp_store_lock_cache_load(uint8_t *dst_fb, uint16_t width, uint16_t height,
+                              uint8_t style, uint32_t key_hash);
+
+/// 将渲染好的 4bpp 锁屏帧缓冲原子写入 TF 卡缓存（供下次秒级锁屏复用）。
+/// Atomically cache a rendered 4bpp lockscreen framebuffer to SD for instant reuse.
+bool pp_store_lock_cache_save(const uint8_t *src_fb, uint16_t width, uint16_t height,
+                              uint8_t style, uint32_t key_hash);
+
+/// 清理 TF 卡锁屏与微缩封面缓存，返回删除文件数。
+/// Purge cached lockscreen raw frames and mini cover files; returns number removed.
+int pp_store_clear_visual_caches(void);
+
+/// 一次性读取全部收藏书籍 CRC32 指纹（双备份于 /ReadingData/favorites.txt 与 /lfs_state/favorites.txt）。
+/// Load all favorited book CRC32 IDs from SD/LittleFS dual-backup favorites list.
+int pp_store_load_favorites(uint32_t *out_crcs, int max_count);
+
+/// 查询指定书籍 CRC32 是否已收藏。
+/// Check whether a book CRC32 is currently marked as favorite.
+bool pp_store_is_favorite(uint32_t book_crc32);
+
+/// 切换指定书籍的收藏状态并双备份落盘，返回切换后的收藏状态。
+/// Toggle a book's favorite status and persist to dual-backup storage; returns new state.
+bool pp_store_toggle_favorite(uint32_t book_crc32);
+
 #ifdef __cplusplus
 }
 #endif

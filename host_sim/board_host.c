@@ -37,6 +37,8 @@ static uint8_t           s_fb[EPD_FB_SIZE_BYTES];
 static epd_orientation_t s_orient       = EPD_ORIENT_0_PORTRAIT;
 static int16_t           s_vcom_mv      = -1620;
 static bool              s_has_dirty    = false;
+static bool              s_dark_mode    = false;
+static bool              s_gray8_mode   = false;
 static uint16_t          s_dx0, s_dy0, s_dx1, s_dy1;
 static uint32_t          s_commit_count = 0;
 
@@ -125,7 +127,7 @@ static bool save_frame_pgm(const char *path) {
     for (uint16_t y = 0; y < h; ++y) {
         const uint8_t *src = s_fb + (size_t)y * stride;
         for (uint16_t x = 0; x + 1 < w; x += 2) {
-            uint8_t b = src[x >> 1];
+            uint8_t b = (uint8_t)(src[x >> 1] ^ (s_dark_mode ? 0xFFU : 0x00U));
             row[x]     = (uint8_t)((b >> 4) * 17U);
             row[x + 1] = (uint8_t)((b & 0x0FU) * 17U);
         }
@@ -159,7 +161,8 @@ static void sdl_present_eink(epd_refresh_mode_t mode) {
         const uint8_t *src = s_fb + (size_t)y * stride;
         uint32_t *dst = s_argb + (size_t)y * w;
         for (uint16_t x = 0; x < w; ++x) {
-            uint8_t v4 = (x & 1U) ? (src[x >> 1] & 0x0FU) : (src[x >> 1] >> 4);
+            uint8_t raw = (uint8_t)(src[x >> 1] ^ (s_dark_mode ? 0xFFU : 0x00U));
+            uint8_t v4 = (x & 1U) ? (raw & 0x0FU) : (raw >> 4);
             uint8_t r = (uint8_t)(25 + (v4 * (245 - 25)) / 15);
             uint8_t g = (uint8_t)(25 + (v4 * (242 - 25)) / 15);
             uint8_t b = (uint8_t)(24 + (v4 * (234 - 24)) / 15);
@@ -259,6 +262,26 @@ void hal_display_commit_wake_hint(void) {
 #ifdef PP_USE_SDL2
     if (!s_headless) sdl_present_eink(EPD_REFRESH_FAST_DU);
 #endif
+}
+
+void hal_display_commit_boot_anim_frame(void) {
+    if (!s_has_dirty) return;
+    s_has_dirty = false;
+#ifdef PP_USE_SDL2
+    if (!s_headless) {
+        sdl_present_eink(EPD_REFRESH_FAST_DU);
+        SDL_Delay(55);
+    }
+#endif
+}
+
+void hal_display_set_dark_mode(bool enabled) {
+    s_dark_mode = enabled;
+}
+
+void hal_display_set_gray8_mode(bool enabled) {
+    s_gray8_mode = enabled;
+    (void)s_gray8_mode;
 }
 
 /* ---- 2. 内存与时钟接口 / PSRAM & Clock ---- */
@@ -503,8 +526,24 @@ bool hal_wifi_portal_poll(uint32_t *out_idle_remain_sec,
     return true;
 }
 
+static bool s_portal_pin_req = false;
+static char s_portal_pin[8]  = "482915";
+static int16_t s_sim_tz_min  = 480;
+static bool s_sim_charge_led = true;
+static bool s_sim_auto_rot   = false;
+
 void hal_wifi_portal_stop(void) {
     s_portal_on = false;
+}
+
+void hal_wifi_portal_set_pin_required(bool required) {
+    s_portal_pin_req = required;
+}
+
+bool hal_wifi_portal_get_pin(char *out_pin, size_t cap) {
+    if (!out_pin || cap == 0) return false;
+    snprintf(out_pin, cap, "%s", s_portal_pin);
+    return true;
 }
 
 bool hal_ota_apply_local_file(const char *bin_path, char *err_buf, size_t err_cap) {
@@ -536,12 +575,18 @@ bool hal_pmu_get_status(hal_pmu_status_t *out_status) {
     return true;
 }
 
-void hal_pmu_enter_deep_sleep(void) {
-    printf("[SIM] Entering pocket-safe Deep Sleep (CST836U=HIBERNATE, Wake=PowerKey).\n");
+void hal_pmu_enter_sleep_ex(hal_sleep_mode_t mode, uint32_t hybrid_timeout_sec) {
+    static const char *const k_m[3] = { "HYBRID", "LIGHT", "DEEP" };
+    printf("[SIM] Entering pocket-safe %s Sleep (timeout=%us, CST836U=HIBERNATE, Wake=PowerKey).\n",
+           k_m[(unsigned)mode % 3U], (unsigned)hybrid_timeout_sec);
     if (s_headless) {
         pp_app_shutdown();
         exit(0);
     }
+}
+
+void hal_pmu_enter_deep_sleep(void) {
+    hal_pmu_enter_sleep_ex(HAL_SLEEP_MODE_DEEP, 0U);
 }
 
 void hal_pmu_power_off(void) {
@@ -554,6 +599,36 @@ void hal_pmu_power_off(void) {
 
 void hal_pmu_set_wake_led(bool active) {
     (void)active;
+}
+
+bool hal_pmu_set_time(uint64_t unix_sec, int16_t tz_offset_min) {
+    if (unix_sec < 1577836800ULL || unix_sec > 4102444800ULL) return false;
+    hal_pmu_set_timezone(tz_offset_min);
+    return true;
+}
+
+void hal_pmu_set_timezone(int16_t tz_offset_min) {
+    if (tz_offset_min < -720) tz_offset_min = -720;
+    if (tz_offset_min > 840)  tz_offset_min = 840;
+    s_sim_tz_min = tz_offset_min;
+}
+
+bool hal_pmu_set_charge_led(bool enabled) {
+    s_sim_charge_led = enabled;
+    return true;
+}
+
+void hal_sensor_set_auto_rotate(bool enabled) {
+    s_sim_auto_rot = enabled;
+}
+
+bool hal_sensor_poll_orientation(epd_orientation_t *out_orient) {
+    (void)out_orient;
+    (void)s_sim_auto_rot;
+    (void)s_sim_tz_min;
+    (void)s_sim_charge_led;
+    (void)s_portal_pin_req;
+    return false;
 }
 
 /* ---- 命令行脚本解析与主函数 / CLI Parser & Entry ---- */

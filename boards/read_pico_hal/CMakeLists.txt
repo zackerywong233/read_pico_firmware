@@ -26,6 +26,7 @@ idf_component_register(
         esp_driver_sdmmc
         sdmmc
         fatfs
+        espressif__mdns
 )
 
 # ESP-IDF v6 GCC promotes bounded string-copy diagnostics to errors; retain these diagnostics as warnings.

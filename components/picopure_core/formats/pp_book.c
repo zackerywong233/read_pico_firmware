@@ -3452,6 +3452,139 @@ bool pp_book_step_pages(pp_book_doc_t *doc, int delta_pages,
     return true;
 }
 
+bool pp_book_jump_percent(pp_book_doc_t *doc, uint8_t pct,
+                          uint16_t canvas_w, uint16_t canvas_h,
+                          const pp_config_t *cfg, pp_jump_anchor_t *out_undo,
+                          pp_typeset_page_t *out_page) {
+    if (!doc) return false;
+    if (pct > 100U) pct = 100U;
+    capture_jump_anchor(doc, out_undo);
+    doc->hist_top = 0;
+
+    if (is_byte_stream_fmt(doc->fmt)) {
+        uint32_t span = (doc->file_size > doc->txt_bom_len) ? (doc->file_size - doc->txt_bom_len) : 0U;
+        uint32_t target = doc->txt_bom_len + (uint32_t)(((uint64_t)span * pct) / 100ULL);
+        if (doc->file_size > doc->txt_bom_len && target >= doc->file_size) {
+            target = doc->file_size > 256U ? doc->file_size - 256U : doc->txt_bom_len;
+        }
+        // UTF-8 续字节边界微调，避免切在多字节汉字中间。
+        // Align onto a UTF-8 lead byte so byte-seek never splits a multibyte CJK character.
+        if (doc->txt_enc == PP_ENC_UTF8 && doc->fp && target > doc->txt_bom_len && target < doc->file_size) {
+            uint8_t probe[4] = { 0 };
+            if (fseek(doc->fp, (long)target, SEEK_SET) == 0) {
+                size_t got = fread(probe, 1, sizeof(probe), doc->fp);
+                size_t skip = 0;
+                while (skip < got && (probe[skip] & 0xC0U) == 0x80U) skip++;
+                if (target + (uint32_t)skip < doc->file_size) target += (uint32_t)skip;
+            }
+        }
+        doc->cur_byte_off = target;
+    } else {
+        if (doc->spine_count == 0) return false;
+        uint32_t sp = ((uint32_t)pct * (uint32_t)doc->spine_count) / 100U;
+        if (sp >= doc->spine_count) sp = doc->spine_count - 1U;
+        if (!book_load_spine_section(doc, (uint16_t)sp)) return false;
+        // 在目标 Spine 内部根据余数微调块索引，使单章/少章 EPUB 也能平滑按百分比直跳。
+        // Fine-tune block index inside the target spine for smooth seeking in few-chapter EPUBs.
+        uint32_t sub_num = ((uint32_t)pct * (uint32_t)doc->spine_count) % 100U;
+        uint16_t blk = (doc->block_count > 1U)
+                           ? (uint16_t)((sub_num * (uint32_t)(doc->block_count - 1U)) / 100U)
+                           : 0U;
+        doc->cur_block_idx   = blk;
+        doc->cur_cp_in_block = 0;
+    }
+    return pp_book_layout_current(doc, canvas_w, canvas_h, cfg, out_page);
+}
+
+static uint32_t fold_ascii_lower(uint32_t cp) {
+    return (cp >= 'A' && cp <= 'Z') ? (cp + 32U) : cp;
+}
+
+static size_t encode_utf8_cp(uint32_t cp, char *dst, size_t cap) {
+    if (cp < 0x80U) {
+        if (cap < 1U) return 0;
+        dst[0] = (char)cp;
+        return 1U;
+    } else if (cp < 0x800U) {
+        if (cap < 2U) return 0;
+        dst[0] = (char)(0xC0U | (cp >> 6));
+        dst[1] = (char)(0x80U | (cp & 0x3FU));
+        return 2U;
+    } else if (cp < 0x10000U) {
+        if (cap < 3U) return 0;
+        dst[0] = (char)(0xE0U | (cp >> 12));
+        dst[1] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+        dst[2] = (char)(0x80U | (cp & 0x3FU));
+        return 3U;
+    } else if (cp <= 0x10FFFFU) {
+        if (cap < 4U) return 0;
+        dst[0] = (char)(0xF0U | (cp >> 18));
+        dst[1] = (char)(0x80U | ((cp >> 12) & 0x3FU));
+        dst[2] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+        dst[3] = (char)(0x80U | (cp & 0x3FU));
+        return 4U;
+    }
+    return 0;
+}
+
+int pp_book_search_chapter(const pp_book_doc_t *doc, const char *query_utf8,
+                           pp_search_hit_t *out_hits, int max_hits) {
+    if (!doc || !query_utf8 || !query_utf8[0] || !out_hits || max_hits <= 0) return 0;
+
+    uint32_t q_cps[32];
+    size_t q_len = 0;
+    const char *qp = query_utf8;
+    while (*qp && q_len < 32U) {
+        uint32_t cp = pp_utf8_next(&qp);
+        if (cp == 0) break;
+        q_cps[q_len++] = fold_ascii_lower(cp);
+    }
+    if (q_len == 0) return 0;
+
+    int found = 0;
+    const bool stream_fmt = is_byte_stream_fmt(doc->fmt);
+    for (uint16_t bi = 0; bi < doc->block_count && found < max_hits; ++bi) {
+        const pp_rich_block_t *blk = &doc->blocks[bi];
+        if (!blk->codepoints || blk->cp_count < q_len) continue;
+        for (size_t ci = 0; ci + q_len <= blk->cp_count && found < max_hits; ++ci) {
+            bool match = true;
+            for (size_t k = 0; k < q_len; ++k) {
+                if (fold_ascii_lower(blk->codepoints[ci + k]) != q_cps[k]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) continue;
+
+            pp_search_hit_t *h = &out_hits[found++];
+            memset(h, 0, sizeof(*h));
+            h->spine_index = doc->loaded_spine;
+            h->block_index = bi;
+            h->offset      = (stream_fmt && blk->cp_byte_offsets)
+                                 ? blk->cp_byte_offsets[ci]
+                                 : (stream_fmt ? blk->src_offset : (uint32_t)ci);
+
+            // 提取命中点前后上下文摘录（自动清洗换行并保留合法 UTF-8 边界）。
+            // Build a clean UTF-8 context snippet around the match without splitting characters.
+            size_t s0 = (ci > 8U) ? (ci - 8U) : 0U;
+            size_t s1 = (ci + q_len + 18U < blk->cp_count) ? (ci + q_len + 18U) : blk->cp_count;
+            size_t out_n = 0;
+            if (s0 > 0U && sizeof(h->snippet) > 4U) {
+                memcpy(h->snippet, "…", 3U);
+                out_n = 3U;
+            }
+            for (size_t k = s0; k < s1 && out_n + 5U < sizeof(h->snippet); ++k) {
+                uint32_t cp = blk->codepoints[k];
+                if (cp == '\n' || cp == '\r' || cp == '\t') cp = ' ';
+                out_n += encode_utf8_cp(cp, h->snippet + out_n, sizeof(h->snippet) - 1U - out_n);
+            }
+            h->snippet[out_n] = '\0';
+            ci += q_len - 1U; // 避免重叠重复命中 / Avoid overlapping duplicate hits
+        }
+    }
+    return found;
+}
+
 bool pp_book_restore_jump(pp_book_doc_t *doc, const pp_jump_anchor_t *undo,
                           uint16_t canvas_w, uint16_t canvas_h,
                           const pp_config_t *cfg, pp_typeset_page_t *out_page) {
@@ -3535,10 +3668,10 @@ const char *pp_book_get_footnote(const pp_book_doc_t *doc, uint8_t fn_id) {
     return doc->footnotes[fn_id].text;
 }
 
-bool pp_book_fetch_image(void *doc_ptr, uint16_t zip_entry_idx,
-                         uint16_t target_w, uint16_t target_h,
-                         bool binary_only, pp_decoded_image_t *out_img) {
-    pp_book_doc_t *doc = (pp_book_doc_t *)doc_ptr;
+static bool book_fetch_image_impl(pp_book_doc_t *doc, uint16_t zip_entry_idx,
+                                  uint16_t target_w, uint16_t target_h,
+                                  bool binary_only, bool cover_crop,
+                                  pp_decoded_image_t *out_img) {
     if (!doc || !s_arenas) return false;
 
     if (doc->fmt == PP_FMT_FB2 && (zip_entry_idx & 0x8000U)) {
@@ -3552,7 +3685,9 @@ bool pp_book_fetch_image(void *doc_ptr, uint16_t zip_entry_idx,
         if (!dec) return false;
         size_t dlen = base64_decode_buf((const char *)s_arenas->epub_inflate_pool + bin->b64_off,
                                         bin->b64_len, dec, (bin->b64_len * 3U) / 4U + 8U);
-        bool ok = (dlen > 16) && pp_image_decode_to_4bpp(dec, dlen, target_w, target_h, binary_only, out_img);
+        bool ok = (dlen > 16) && (cover_crop
+                                      ? pp_image_decode_cover_4bpp(dec, dlen, target_w, target_h, binary_only, out_img)
+                                      : pp_image_decode_to_4bpp(dec, dlen, target_w, target_h, binary_only, out_img));
         hal_psram_free(dec);
         doc->spine_ready = false; // 触发下一次排版时重填当前章缓冲
         return ok;
@@ -3568,9 +3703,18 @@ bool pp_book_fetch_image(void *doc_ptr, uint16_t zip_entry_idx,
     if (!enc) return false;
     size_t len = 0;
     bool ok = epub_zip_extract_to(doc->fp, ent, enc, ent->uncomp_size, &len) &&
-              pp_image_decode_to_4bpp(enc, len, target_w, target_h, binary_only, out_img);
+              (cover_crop
+                   ? pp_image_decode_cover_4bpp(enc, len, target_w, target_h, binary_only, out_img)
+                   : pp_image_decode_to_4bpp(enc, len, target_w, target_h, binary_only, out_img));
     hal_psram_free(enc);
     return ok;
+}
+
+bool pp_book_fetch_image(void *doc_ptr, uint16_t zip_entry_idx,
+                         uint16_t target_w, uint16_t target_h,
+                         bool binary_only, pp_decoded_image_t *out_img) {
+    return book_fetch_image_impl((pp_book_doc_t *)doc_ptr, zip_entry_idx,
+                                 target_w, target_h, binary_only, false, out_img);
 }
 
 bool pp_book_has_cover(const pp_book_doc_t *doc) {
@@ -3588,11 +3732,11 @@ bool pp_book_fetch_cover(pp_book_doc_t *doc, uint16_t target_w, uint16_t target_
                          pp_decoded_image_t *out_img) {
     if (!doc || !out_img || !pp_book_has_cover(doc)) return false;
     if (doc->fmt == PP_FMT_FB2) {
-        return pp_book_fetch_image(doc, (uint16_t)(0x8000U | (uint8_t)doc->fb2_cover_bin_idx),
-                                   target_w, target_h, false, out_img);
+        return book_fetch_image_impl(doc, (uint16_t)(0x8000U | (uint8_t)doc->fb2_cover_bin_idx),
+                                     target_w, target_h, false, true, out_img);
     }
-    return pp_book_fetch_image(doc, (uint16_t)doc->cover_zip_idx,
-                               target_w, target_h, false, out_img);
+    return book_fetch_image_impl(doc, (uint16_t)doc->cover_zip_idx,
+                                 target_w, target_h, false, true, out_img);
 }
 
 bool pp_book_fetch_cover_from_path(const char *path, uint16_t target_w, uint16_t target_h,

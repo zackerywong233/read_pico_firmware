@@ -118,40 +118,86 @@ static void sha256_compress(uint32_t state[8], const uint8_t block[64]) {
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
-void pp_sha256(const uint8_t *data, size_t len, uint8_t out_digest[32]) {
-    uint32_t state[8] = {
-        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
-        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
-    };
+void pp_sha256_init(pp_sha256_ctx_t *ctx) {
+    if (!ctx) return;
+    ctx->state[0] = 0x6a09e667U;
+    ctx->state[1] = 0xbb67ae85U;
+    ctx->state[2] = 0x3c6ef372U;
+    ctx->state[3] = 0xa54ff53aU;
+    ctx->state[4] = 0x510e527fU;
+    ctx->state[5] = 0x9b05688cU;
+    ctx->state[6] = 0x1f83d9abU;
+    ctx->state[7] = 0x5be0cd19U;
+    ctx->total_len = 0ULL;
+    ctx->buf_len   = 0U;
+}
 
-    size_t off = 0;
+void pp_sha256_update(pp_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
+    if (!ctx || (!data && len > 0U)) return;
+    ctx->total_len += (uint64_t)len;
+    size_t off = 0U;
+    if (ctx->buf_len > 0U) {
+        size_t need = 64U - ctx->buf_len;
+        size_t take = (len < need) ? len : need;
+        memcpy(ctx->buf + ctx->buf_len, data, take);
+        ctx->buf_len += take;
+        off += take;
+        if (ctx->buf_len == 64U) {
+            sha256_compress(ctx->state, ctx->buf);
+            ctx->buf_len = 0U;
+        }
+    }
     while (len - off >= 64U) {
-        sha256_compress(state, data + off);
+        sha256_compress(ctx->state, data + off);
         off += 64U;
     }
+    if (off < len) {
+        size_t rem = len - off;
+        memcpy(ctx->buf, data + off, rem);
+        ctx->buf_len = rem;
+    }
+}
 
+void pp_sha256_final(pp_sha256_ctx_t *ctx, uint8_t out_digest[32]) {
+    if (!ctx || !out_digest) return;
     uint8_t tail[64];
     memset(tail, 0, sizeof(tail));
-    size_t rem = len - off;
-    if (rem > 0U && data) {
-        memcpy(tail, data + off, rem);
+    if (ctx->buf_len > 0U) {
+        memcpy(tail, ctx->buf, ctx->buf_len);
     }
-    tail[rem] = 0x80U;
-    if (rem >= 56U) {
-        sha256_compress(state, tail);
+    tail[ctx->buf_len] = 0x80U;
+    if (ctx->buf_len >= 56U) {
+        sha256_compress(ctx->state, tail);
         memset(tail, 0, sizeof(tail));
     }
-
-    uint64_t bit_len = (uint64_t)len * 8ULL;
+    uint64_t bit_len = ctx->total_len * 8ULL;
     store_be32(tail + 56, (uint32_t)(bit_len >> 32));
     store_be32(tail + 60, (uint32_t)(bit_len & 0xFFFFFFFFULL));
-    sha256_compress(state, tail);
-
+    sha256_compress(ctx->state, tail);
     for (int i = 0; i < 8; ++i) {
-        store_be32(out_digest + (size_t)i * 4U, state[i]);
+        store_be32(out_digest + (size_t)i * 4U, ctx->state[i]);
     }
-    secure_zero(state, sizeof(state));
+    secure_zero(ctx, sizeof(*ctx));
     secure_zero(tail, sizeof(tail));
+}
+
+void pp_sha256(const uint8_t *data, size_t len, uint8_t out_digest[32]) {
+    pp_sha256_ctx_t ctx;
+    pp_sha256_init(&ctx);
+    pp_sha256_update(&ctx, data, len);
+    pp_sha256_final(&ctx, out_digest);
+}
+
+bool pp_validate_font_magic(const uint8_t *hdr, size_t hdr_len, size_t file_size) {
+    if (!hdr || hdr_len < 4U || file_size < 1024U) return false;
+    // 明确拦截 WOFF / WOFF2 网页压缩字体（stb_truetype 仅支持原生 TTF/OTF/TTC）。
+    // Reject WOFF / WOFF2 compressed web fonts unsupported by stb_truetype.
+    if (memcmp(hdr, "wOFF", 4U) == 0 || memcmp(hdr, "wOF2", 4U) == 0) return false;
+    if (hdr[0] == 0x00U && hdr[1] == 0x01U && hdr[2] == 0x00U && hdr[3] == 0x00U) return true;
+    if (memcmp(hdr, "true", 4U) == 0) return true;
+    if (memcmp(hdr, "OTTO", 4U) == 0) return true;
+    if (memcmp(hdr, "ttcf", 4U) == 0) return true;
+    return false;
 }
 
 /* ---- FIPS 197 AES-256 与 SP 800-38D GCM / AES-256-GCM ---- */

@@ -98,8 +98,30 @@ size_t pp_wifi_store_serialize(const pp_wifi_store_t *store, uint8_t *out_buf, s
 /// 从紧凑二进制缓冲区反序列化凭证表。/ Deserialize credential store from binary plaintext.
 bool pp_wifi_store_deserialize(const uint8_t *buf, size_t len, pp_wifi_store_t *out_store);
 
+/// 流式 FIPS 180-4 SHA-256 上下文（供无线 OTA 分块端到端校验复用）。
+/// Streaming FIPS 180-4 SHA-256 context (reused by LAN OTA chunked verification).
+typedef struct {
+    uint32_t state[8];
+    uint64_t total_len;
+    uint8_t  buf[64];
+    size_t   buf_len;
+} pp_sha256_ctx_t;
+
+/// 初始化流式 SHA-256 上下文。/ Initialize streaming SHA-256 context.
+void pp_sha256_init(pp_sha256_ctx_t *ctx);
+
+/// 追加任意长度数据到流式 SHA-256 上下文。/ Feed arbitrary chunk into streaming SHA-256.
+void pp_sha256_update(pp_sha256_ctx_t *ctx, const uint8_t *data, size_t len);
+
+/// 结束流式 SHA-256 并输出 32 字节摘要。/ Finalize streaming SHA-256 into 32-byte digest.
+void pp_sha256_final(pp_sha256_ctx_t *ctx, uint8_t out_digest[32]);
+
 /// 标准 FIPS 180-4 SHA-256 哈希。/ Standard FIPS 180-4 SHA-256 hash.
 void pp_sha256(const uint8_t *data, size_t len, uint8_t out_digest[32]);
+
+/// 校验外置字体文件头魔数（接受 TTF/OTF/TTC，拒绝 WOFF/WOFF2/过小或损坏文件）。
+/// Validate external font file magic bytes (accept TTF/OTF/TTC, reject WOFF/WOFF2/corrupt files).
+bool pp_validate_font_magic(const uint8_t *hdr, size_t hdr_len, size_t file_size);
 
 /// 标准 NIST SP 800-38D AES-256-GCM 认证加解密（encrypt=true 加密生成 tag；false 验签解密）。
 /// Standard NIST SP 800-38D AES-256-GCM authenticated encryption / decryption.

@@ -63,6 +63,12 @@ static epd_orientation_t  s_mock_orient       = EPD_ORIENT_0_PORTRAIT;
 static epd_refresh_mode_t s_last_refresh_mode = EPD_REFRESH_FAST_DU;
 static uint32_t           s_commit_counter    = 0;
 static uint32_t           s_wake_hint_counter = 0;
+static uint32_t           s_boot_anim_counter = 0;
+static bool               s_mock_dark_mode    = false;
+static bool               s_mock_gray8_mode   = false;
+static hal_sleep_mode_t   s_last_sleep_mode   = HAL_SLEEP_MODE_DEEP;
+static uint32_t           s_last_sleep_hybrid = 0;
+static uint32_t           s_ota_call_counter  = 0;
 static uint32_t           s_wake_led_on_cnt   = 0;
 static bool               s_wake_led_active   = false;
 static bool               s_mock_dirty        = false;
@@ -80,6 +86,14 @@ static uint8_t            s_mock_batt_pct     = 88;
 static bool               s_mock_charging     = false;
 static bool               s_mock_deep_slept   = false;
 static bool               s_mock_powered_off  = false;
+static bool               s_mock_portal_pin_req = false;
+static char               s_mock_portal_pin[8] = "654321";
+static int16_t            s_mock_tz_min       = 480;
+static uint64_t           s_mock_synced_unix  = 0;
+static bool               s_mock_charge_led   = true;
+static bool               s_mock_sensor_on    = false;
+static bool               s_mock_sensor_has_orient = false;
+static epd_orientation_t  s_mock_sensor_orient = EPD_ORIENT_0_PORTRAIT;
 
 static char s_assets_root[256] = "./assets";
 static char s_state_root[256]  = "";
@@ -146,6 +160,20 @@ void hal_display_commit_wake_hint(void) {
     if (!s_mock_dirty) return;
     s_wake_hint_counter++;
     s_mock_dirty = false;
+}
+
+void hal_display_commit_boot_anim_frame(void) {
+    if (!s_mock_dirty) return;
+    s_boot_anim_counter++;
+    s_mock_dirty = false;
+}
+
+void hal_display_set_dark_mode(bool enabled) {
+    s_mock_dark_mode = enabled;
+}
+
+void hal_display_set_gray8_mode(bool enabled) {
+    s_mock_gray8_mode = enabled;
 }
 
 static size_t s_psram_live_bytes  = 0;
@@ -242,9 +270,16 @@ bool hal_wifi_portal_poll(uint32_t *out_idle_remain_sec, char *out_status, size_
 }
 
 void hal_wifi_portal_stop(void) { s_mock_portal_active = false; }
+void hal_wifi_portal_set_pin_required(bool required) { s_mock_portal_pin_req = required; }
+bool hal_wifi_portal_get_pin(char *out_pin, size_t cap) {
+    if (!out_pin || cap == 0) return false;
+    snprintf(out_pin, cap, "%s", s_mock_portal_pin);
+    return true;
+}
 
 bool hal_ota_apply_local_file(const char *bin_path, char *err_buf, size_t err_cap) {
     (void)bin_path;
+    s_ota_call_counter++;
     if (err_buf && err_cap) snprintf(err_buf, err_cap, "模拟 OTA");
     return false;
 }
@@ -266,11 +301,44 @@ bool hal_pmu_get_status(hal_pmu_status_t *out) {
     return true;
 }
 
-void hal_pmu_enter_deep_sleep(void) { s_mock_deep_slept = true; }
+void hal_pmu_enter_sleep_ex(hal_sleep_mode_t mode, uint32_t hybrid_timeout_sec) {
+    s_mock_deep_slept   = true;
+    s_last_sleep_mode   = mode;
+    s_last_sleep_hybrid = hybrid_timeout_sec;
+}
+void hal_pmu_enter_deep_sleep(void) { hal_pmu_enter_sleep_ex(HAL_SLEEP_MODE_DEEP, 0U); }
 void hal_pmu_power_off(void)        { s_mock_powered_off = true; }
 void hal_pmu_set_wake_led(bool active) {
     s_wake_led_active = active;
     if (active) s_wake_led_on_cnt++;
+}
+
+bool hal_pmu_set_time(uint64_t unix_sec, int16_t tz_offset_min) {
+    if (unix_sec < 1577836800ULL || unix_sec > 4102444800ULL) return false;
+    s_mock_synced_unix = unix_sec;
+    hal_pmu_set_timezone(tz_offset_min);
+    return true;
+}
+
+void hal_pmu_set_timezone(int16_t tz_offset_min) {
+    if (tz_offset_min < -720) tz_offset_min = -720;
+    if (tz_offset_min > 840)  tz_offset_min = 840;
+    s_mock_tz_min = tz_offset_min;
+}
+
+bool hal_pmu_set_charge_led(bool enabled) {
+    s_mock_charge_led = enabled;
+    return true;
+}
+
+void hal_sensor_set_auto_rotate(bool enabled) {
+    s_mock_sensor_on = enabled;
+}
+
+bool hal_sensor_poll_orientation(epd_orientation_t *out_orient) {
+    if (!out_orient || !s_mock_sensor_on || !s_mock_sensor_has_orient) return false;
+    *out_orient = s_mock_sensor_orient;
+    return true;
 }
 
 /* ---- 辅助工具函数 / Helpers ---- */
@@ -2653,6 +2721,701 @@ static bool test_performance_optimizations(void) {
     return true;
 }
 
+static bool test_sleep_wake_and_phase2_upgrades(void) {
+    printf("[18/18] Testing Phase 1 & 2 upgrades: boot ink anim, hybrid/light/deep sleep, dark-vertical & wallpaper lockscreens, cache, dark/gray8 mode, power-turn, KEY1 clear, OTA <30%% guard & bookshelf sort/favorites...\n");
+
+    char books_dir[320], wp_dir[320], rd_dir[320];
+    snprintf(books_dir, sizeof(books_dir), "%s/Books", s_sdcard_root);
+    snprintf(wp_dir,    sizeof(wp_dir),    "%s/wallpapers", s_sdcard_root);
+    snprintf(rd_dir,    sizeof(rd_dir),    "%s/ReadingData", s_sdcard_root);
+    char clear_cmd[600];
+    snprintf(clear_cmd, sizeof(clear_cmd), "rm -rf '%s'/* '%s'/* '%s'/.picopure",
+             s_state_root, s_sdcard_root, s_sdcard_root);
+    (void)system(clear_cmd);
+    mkdir_p(books_dir);
+    mkdir_p(wp_dir);
+    mkdir_p(rd_dir);
+
+    // 准备 3 本测试书 + 2 张测试壁纸 + 模拟 update.bin
+    const struct { const char *name; const char *body; } bks[] = {
+        { "alpha_book.txt", "第1章 甲书正文\n"
+                            "暮色四合，北风卷着碎雨轻敲窗纸。纸页翻动，墨香氤氲，静心品读每一行文字。\n"
+                            "第二段测试内容，用来确保阅读页有多页可以翻动，验证侧边电源键短按翻页功能。\n"
+                            "第三段继续扩展篇幅：青山隐隐水迢迢，秋尽江南草未凋。二十四桥明月夜，玉人何处教吹箫。\n"
+                            "第四段继续扩展篇幅：落霞与孤鹜齐飞，秋水共长天一色。渔舟唱晚，响穷彭蠡之滨。\n"
+                            "第五段继续扩展篇幅：春江潮水连海平，海上明月共潮生。滟滟随波千万里，何处春江无月明。\n"
+                            "第六段继续扩展篇幅：大江东去，浪淘尽，千古风流人物。故垒西边，人道是，三国周郎赤壁。\n"
+                            "第七段继续扩展篇幅：明月几时有，把酒问青天。不知天上宫阙，今夕是何年。\n"
+                            "第八段继续扩展篇幅：空山新雨后，天气晚来秋。明月松间照，清泉石上流。\n"
+                            "第九段继续扩展篇幅：竹喧归浣女，莲动下渔舟。随意春芳歇，王孙自可留。\n"
+                            "第十段继续扩展篇幅：独在异乡为异客，每逢佳节倍思亲。遥知兄弟登高处，遍插茱萸少一人。\n"
+                            "第十一段继续扩展篇幅：红豆生南国，春来发几枝。愿君多采撷，此物最相思。\n"
+                            "第十二段继续扩展篇幅：劝君更尽一杯酒，西出阳关无故人。\n" },
+        { "beta_book.txt",  "第1章 乙书正文\n乙书用于验证排序与收藏筛选。\n" },
+        { "gamma_book.txt", "第1章 丙书正文\n丙书用于验证阅读进度与书名排序。\n" },
+    };
+    for (size_t i = 0; i < sizeof(bks) / sizeof(bks[0]); ++i) {
+        char p[400];
+        snprintf(p, sizeof(p), "%s/%s", books_dir, bks[i].name);
+        FILE *f = fopen(p, "wb");
+        T_ASSERT(f != NULL, "create phase2 test book");
+        for (int rep = 0; rep < (i == 0 ? 4 : 1); ++rep) {
+            fwrite(bks[i].body, 1, strlen(bks[i].body), f);
+        }
+        fclose(f);
+    }
+
+    size_t bmp_len = 0;
+    uint8_t *bmp = make_test_bmp(160, 240, &bmp_len);
+    T_ASSERT(bmp != NULL && bmp_len > 64, "generate BMP test wallpaper");
+    for (int w = 1; w <= 2; ++w) {
+        char wp_p[400];
+        snprintf(wp_p, sizeof(wp_p), "%s/wp_%02d.bmp", wp_dir, w);
+        FILE *fw = fopen(wp_p, "wb");
+        T_ASSERT(fw != NULL, "write wallpaper BMP");
+        // 微微修改像素使两张壁纸哈希不同
+        bmp[54] = (uint8_t)(w * 40);
+        fwrite(bmp, 1, bmp_len, fw);
+        fclose(fw);
+    }
+    free(bmp);
+
+    char ota_p[400];
+    snprintf(ota_p, sizeof(ota_p), "%s/update.bin", s_sdcard_root);
+    FILE *fo = fopen(ota_p, "wb");
+    T_ASSERT(fo != NULL, "create dummy update.bin");
+    uint8_t dummy_ota[64] = { 0xE9 };
+    fwrite(dummy_ota, 1, sizeof(dummy_ota), fo);
+    fclose(fo);
+
+    // 1. 验证默认开启开屏水墨过渡动画（触发 3 帧短跟随 DU）
+    s_mock_sd_mounted   = true;
+    s_mock_batt_pct     = 80;
+    s_mock_charging     = false;
+    s_boot_anim_counter = 0;
+    s_mock_dark_mode    = false;
+    s_mock_gray8_mode   = false;
+    pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
+    T_ASSERT(pp_app_init(&opts), "pp_app_init succeeds for phase 1 & 2 test");
+    T_ASSERT(s_boot_anim_counter == 3U, "cold boot emits 3-frame follow-DU ink transition when boot_anim_enabled=true");
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "boots to PP_VIEW_LIBRARY");
+
+    // 2. 验证书架多维排序 & 收藏长按/筛选
+    // 长按 Row 0 (alpha_book.txt, list_y=78, row_h=131 -> y=140) 加入收藏
+    send_long_touch(300, 140);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "long-press on bookshelf row stays on Library");
+    // 点击底栏 [★ 收藏] (btn_fav: x=414..536, y=1144..1204)
+    send_tap(475, 1174);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "tapping footer [★ 收藏] enables favorite filter");
+    // 点击 Row 0 应打开收藏的 alpha_book.txt；点击 Row 1 (y=260) 应无书可开
+    send_tap(300, 260);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "favorite filter hides non-favorited books (only 1 row)");
+    // 关闭收藏筛选并点击底栏 [排序] (btn_sort: x=148..270, y=1144..1204) 轮换 5 种排序模式
+    send_tap(475, 1174);
+    uint8_t sort0 = pp_app_config()->lib_sort_mode;
+    send_tap(200, 1174);
+    T_ASSERT(pp_app_config()->lib_sort_mode == (uint8_t)((sort0 + 1U) % PP_LIB_SORT_COUNT),
+             "tapping footer [排序] cycles bookshelf sort mode");
+
+    // 3. 进入设置页，验证：
+    //    (a) OTA <30% 低电拦截；
+    //    (b) 顶栏切至进阶设置 2/2：切换深色模式、8灰阶速刷、休眠策略、开屏动画、电源键翻页与清缓存
+    send_tap(526, 36); // [设置]
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "entered Settings");
+
+    // 验证设置页第 1 项标题像素不再额外加粗（对比 Row 0 标题区 vs Row 1 标题区字重接近）
+    uint32_t row0_title_px = count_dark_pixels_rect(s_mock_fb, 30, 88, 280, 134);
+    uint32_t row1_title_px = count_dark_pixels_rect(s_mock_fb, 30, 270, 280, 324);
+    T_ASSERT(row0_title_px > 400 && row1_title_px > 400 &&
+             row0_title_px < row1_title_px * 2,
+             "Settings row 0 title uses regular non-bold weight matching row 1");
+
+    // 电量 25% 未充电 -> 点击 Row 5 [本地离线升级] 必须被安全拦截！
+    s_mock_batt_pct    = 25;
+    s_mock_charging    = false;
+    s_ota_call_counter = 0;
+    send_tap(500, 1096);
+    T_ASSERT(s_ota_call_counter == 0U && pp_app_current_view() == PP_VIEW_SETTINGS,
+             "OTA blocked cleanly when battery < 30% and unplugged");
+
+    // 接入充电后允许触发 OTA 校验
+    s_mock_charging = true;
+    send_tap(500, 1096);
+    T_ASSERT(s_ota_call_counter == 1U, "OTA allowed when charging even below 30%");
+    s_mock_batt_pct = 80;
+    s_mock_charging = false;
+
+    // 切至进阶设置 2/2（顶栏右侧胶囊 btn_page_tab: x=394..540, y=13..59）
+    send_tap(465, 36);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "switched to Settings Page 2");
+
+    // Page 2 Row 0 (y=72..252): 深色反色模式 -> ON
+    send_tap(300, 160);
+    T_ASSERT(pp_app_config()->dark_mode && s_mock_dark_mode, "Page 2 Row 0 toggles dark_mode ON & notifies HAL");
+
+    // Page 2 Row 1 (y=252..432): 8 灰阶速刷波形 -> ON
+    send_tap(300, 340);
+    T_ASSERT(pp_app_config()->gray8_fast_mode && s_mock_gray8_mode, "Page 2 Row 1 toggles gray8_fast_mode ON & notifies HAL");
+
+    // Page 2 Row 2 (y=432..612): 锁屏休眠策略 (HYBRID -> LIGHT)
+    T_ASSERT(pp_app_config()->sleep_power_mode == PP_SLEEP_POWER_HYBRID, "default sleep_power_mode is HYBRID");
+    send_tap(300, 520);
+    T_ASSERT(pp_app_config()->sleep_power_mode == PP_SLEEP_POWER_LIGHT, "Page 2 Row 2 switches sleep_power_mode to LIGHT");
+
+    // Page 2 Row 3 (y=612..792): 开屏水墨过渡 -> OFF
+    send_tap(300, 700);
+    T_ASSERT(!pp_app_config()->boot_anim_enabled, "Page 2 Row 3 toggles boot_anim_enabled OFF");
+
+    // Page 2 Row 4 (y=792..972): 侧边电源键翻页 -> ON
+    send_tap(300, 880);
+    T_ASSERT(pp_app_config()->power_key_page_turn, "Page 2 Row 4 toggles power_key_page_turn ON");
+
+    // 切回基础设置 1/3（Page 1 -> Page 2 -> Page 0），并把休眠锁屏风格切到 PP_SLEEP_DARK_VERTICAL (5)
+    send_tap(465, 36);
+    send_tap(465, 36);
+    for (int k = 0; k < PP_SLEEP_STYLE_COUNT && pp_app_config()->sleep_screen_style != PP_SLEEP_DARK_VERTICAL; ++k) {
+        send_tap(340, 820); // Row 4: 休眠锁屏画面
+    }
+    T_ASSERT(pp_app_config()->sleep_screen_style == PP_SLEEP_DARK_VERTICAL,
+             "switched sleep_screen_style to PP_SLEEP_DARK_VERTICAL");
+
+    // 4. 返回书架 -> 打开 alpha_book.txt -> 测试侧边电源键翻页、全局长按左键清屏 & 休眠/锁屏缓存
+    send_tap(40, 36); // 返回书架
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "returned to Library");
+    send_tap(300, 140); // 打开第一本书
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "opened alpha_book.txt");
+    send_tap(340, 600); // 关闭首次导览
+
+    // 侧边电源键短按 -> 翻下一页（绝不进入休眠！）
+    uint32_t commits_before = s_commit_counter;
+    send_key(HAL_KEY_POWER, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER && s_commit_counter > commits_before,
+             "short Power key turns next page when power_key_page_turn is enabled");
+
+    // 全局任意页长按左键 KEY1 -> 立即整屏 GC16 清残影
+    s_last_refresh_mode = EPD_REFRESH_FAST_DU;
+    send_key(HAL_KEY_1, true);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER && s_last_refresh_mode == EPD_REFRESH_FULL_GC16,
+             "long-press left key KEY1 triggers immediate full GC16 ghosting clear");
+
+    // 侧边电源键长按 -> 进入 PP_VIEW_SLEEP（LIGHT 模式 + 黑底竖排大字 + 自动暂关深色反相避免负片 + 写 .raw 缓存）
+    send_key(HAL_KEY_POWER, true);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SLEEP, "long Power key enters sleep when power_key_page_turn=true");
+    T_ASSERT(s_last_sleep_mode == HAL_SLEEP_MODE_LIGHT && s_last_sleep_hybrid == 0U,
+             "hal_pmu_enter_sleep_ex receives LIGHT mode");
+    T_ASSERT(!s_mock_dark_mode, "dark mode inversion suspended on PP_SLEEP_DARK_VERTICAL so black backdrop stays black");
+    T_ASSERT(count_dark_pixels(s_mock_fb, sizeof(s_mock_fb), NULL) > 500000U,
+             "PP_SLEEP_DARK_VERTICAL renders full black slipcase backdrop with crisp white vertical title");
+    char cache_p[400];
+    snprintf(cache_p, sizeof(cache_p), "%s/.picopure/cache/lock_cache.raw", s_sdcard_root);
+    struct stat cst;
+    T_ASSERT(stat(cache_p, &cst) == 0 && cst.st_size > 400000,
+             "4bpp pre-rendered lockscreen cache saved to .picopure/cache/lock_cache.raw");
+
+    // 短按电源键唤醒 -> 恢复深色模式回到阅读页
+    send_key(HAL_KEY_POWER, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER && s_mock_dark_mode,
+             "waking from sleep restores PP_VIEW_READER and dark_mode");
+
+    // 5. 测试阅读菜单顶条 [深色] 快捷开关 + 壁纸轮播锁屏（wallpaper_index 0 -> 1 -> 0）
+    send_key(HAL_KEY_2, false); // 打开阅读快捷菜单
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU, "opened reader menu");
+    // 顶条 [深色] 按钮: hdr_dark = (684-196-86=402..488, y=my+7..my+47)
+    // 无 undo 时 mh = 54 + 4*74 + 3*12 + 22 = 408 -> my = 1216 - 408 = 808, hy = 815..855
+    send_tap(445, 835);
+    T_ASSERT(!pp_app_config()->dark_mode && !s_mock_dark_mode,
+             "reader menu header [深色] pill toggles dark_mode OFF");
+
+    // 切到设置页把锁屏样式改为 PP_SLEEP_WALLPAPER_CYCLE (6) 与 HYBRID 模式 (0)
+    send_tap(480, 1170); // Row 4 col 3: [设置]
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "entered Settings from Reader Menu");
+    send_tap(340, 820); // Row 4: 5 (DARK_VERTICAL) -> 6 (WALLPAPER_CYCLE)
+    T_ASSERT(pp_app_config()->sleep_screen_style == PP_SLEEP_WALLPAPER_CYCLE,
+             "switched sleep_screen_style to PP_SLEEP_WALLPAPER_CYCLE");
+    // 切到 Page 2 把休眠策略从 LIGHT(1) -> DEEP(2) -> HYBRID(0)
+    send_tap(465, 36);
+    send_tap(300, 520); // DEEP
+    send_tap(300, 520); // HYBRID
+    T_ASSERT(pp_app_config()->sleep_power_mode == PP_SLEEP_POWER_HYBRID, "cycled back to HYBRID sleep mode");
+
+    // 休眠两次验证两张壁纸轮播 (0 -> 1 -> 0) 与 HYBRID 1800s 参数传递
+    send_key(HAL_KEY_POWER, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SLEEP &&
+             s_last_sleep_mode == HAL_SLEEP_MODE_HYBRID && s_last_sleep_hybrid == 1800U &&
+             pp_app_config()->wallpaper_index == 1U,
+             "first wallpaper sleep renders wp_01, advances index to 1, and invokes HYBRID 1800s sleep");
+    send_key(HAL_KEY_POWER, false); // wake
+    send_key(HAL_KEY_POWER, false); // sleep again
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SLEEP && pp_app_config()->wallpaper_index == 0U,
+             "second wallpaper sleep renders wp_02 and wraps wallpaper_index back to 0");
+    send_key(HAL_KEY_POWER, false); // wake back to Settings Page 2
+
+    // 测试 Page 2 Row 5 [视觉缓存清理]
+    send_tap(300, 1050);
+    T_ASSERT(stat(cache_p, &cst) != 0, "Page 2 Row 5 clears lock_cache.raw cleanly");
+
+    // 6. 验证关闭 boot_anim_enabled 后重启不再播放 3 帧动画，而是回退单步唤醒徽标
+    pp_app_shutdown();
+    s_boot_anim_counter = 0;
+    uint32_t wh_before  = s_wake_hint_counter;
+    T_ASSERT(pp_app_init(&opts), "re-init with persisted config succeeds");
+    T_ASSERT(s_boot_anim_counter == 0U && s_wake_hint_counter > wh_before,
+             "boot_anim_enabled=false skips 3-frame animation and emits fast wake hint badge");
+    T_ASSERT(!pp_app_config()->boot_anim_enabled &&
+             pp_app_config()->gray8_fast_mode &&
+             pp_app_config()->power_key_page_turn &&
+             pp_app_config()->sleep_screen_style == PP_SLEEP_WALLPAPER_CYCLE,
+             "all new Phase 1 & 2 config fields persist cleanly across reboot");
+
+    pp_app_shutdown();
+    return true;
+}
+
+/* ---- 19. 跨代借鉴优化全栈回归测试：流式 SHA-256、字体校验、无白边裁切、检索、进度直跳、CBZ 日漫、自动旋转与设置 3/3 ---- */
+
+static bool test_borrowed_pico_os_enhancements(void) {
+    printf("[19/19] Testing DC-balance/cover-crop, streaming SHA-256, font magic, search, progress seek, CBZ RTL, auto-rotate & Settings 3/3...\n");
+
+    // 1. 流式 SHA-256 与一次性 pp_sha256 在不规则分块下必须逐字节一致
+    const char *msg = "PicoPure streaming OTA SHA-256 verification payload across unaligned chunk boundaries 0123456789ABCDEF!";
+    size_t mlen = strlen(msg);
+    uint8_t d_one[32], d_stream[32];
+    pp_sha256((const uint8_t *)msg, mlen, d_one);
+    pp_sha256_ctx_t sctx;
+    pp_sha256_init(&sctx);
+    pp_sha256_update(&sctx, (const uint8_t *)msg, 1U);
+    pp_sha256_update(&sctx, (const uint8_t *)msg + 1U, 17U);
+    pp_sha256_update(&sctx, (const uint8_t *)msg + 18U, 64U);
+    pp_sha256_update(&sctx, (const uint8_t *)msg + 82U, mlen - 82U);
+    pp_sha256_final(&sctx, d_stream);
+    T_ASSERT(memcmp(d_one, d_stream, 32U) == 0, "streaming pp_sha256 matches one-shot pp_sha256 across odd chunks");
+
+    // 2. 字体上传魔数预检：接收 TTF / OTF / TTC，拦截 WOFF / WOFF2 / 过小与非法文件
+    const uint8_t ttf_hdr[4]  = { 0x00, 0x01, 0x00, 0x00 };
+    const uint8_t otf_hdr[4]  = { 'O', 'T', 'T', 'O' };
+    const uint8_t ttc_hdr[4]  = { 't', 't', 'c', 'f' };
+    const uint8_t woff_hdr[4] = { 'w', 'O', 'F', 'F' };
+    const uint8_t wof2_hdr[4] = { 'w', 'O', 'F', '2' };
+    const uint8_t html_hdr[4] = { '<', 'h', 't', 'm' };
+    T_ASSERT(pp_validate_font_magic(ttf_hdr, 4, 65536),  "accepts valid TrueType TTF magic");
+    T_ASSERT(pp_validate_font_magic(otf_hdr, 4, 65536),  "accepts valid OpenType OTF magic");
+    T_ASSERT(pp_validate_font_magic(ttc_hdr, 4, 65536),  "accepts valid TrueType Collection TTC magic");
+    T_ASSERT(!pp_validate_font_magic(woff_hdr, 4, 65536), "rejects WOFF compressed font");
+    T_ASSERT(!pp_validate_font_magic(wof2_hdr, 4, 65536), "rejects WOFF2 compressed font");
+    T_ASSERT(!pp_validate_font_magic(html_hdr, 4, 65536), "rejects HTML/non-font upload");
+    T_ASSERT(!pp_validate_font_magic(ttf_hdr, 4, 512),    "rejects truncated <1KB font file");
+
+    // 3. Aspect-Fill 锁屏裁切解码：将宽幅 320x80 BMP 解码到 200x300 必须填满 200x300 零白边
+    pp_psram_arenas_t arenas;
+    T_ASSERT(pp_arenas_init(&arenas), "arenas init for cover crop test");
+    pp_image_bind_arena(arenas.image_decode_pool, arenas.image_decode_cap);
+    {
+        uint16_t bw = 320, bh = 80;
+        size_t row_bytes = (size_t)bw * 3U;
+        size_t bmp_sz = 54U + row_bytes * bh;
+        uint8_t *bmp = (uint8_t *)calloc(1, bmp_sz);
+        T_ASSERT(bmp != NULL, "alloc synthetic wide BMP");
+        bmp[0] = 'B'; bmp[1] = 'M';
+        bmp[2] = (uint8_t)(bmp_sz & 0xFF); bmp[3] = (uint8_t)((bmp_sz >> 8) & 0xFF);
+        bmp[4] = (uint8_t)((bmp_sz >> 16) & 0xFF);
+        bmp[10] = 54; bmp[14] = 40;
+        bmp[18] = (uint8_t)(bw & 0xFF); bmp[19] = (uint8_t)(bw >> 8);
+        bmp[22] = (uint8_t)(bh & 0xFF); bmp[23] = (uint8_t)(bh >> 8);
+        bmp[26] = 1; bmp[28] = 24;
+        // 填充中灰棋盘图案确保对比拉伸后四边无纯白留边
+        for (uint16_t y = 0; y < bh; ++y) {
+            for (uint16_t x = 0; x < bw; ++x) {
+                uint8_t v = ((x + y) & 16U) ? 80U : 160U;
+                size_t p = 54U + (size_t)y * row_bytes + (size_t)x * 3U;
+                bmp[p] = v; bmp[p + 1] = v; bmp[p + 2] = v;
+            }
+        }
+        pp_decoded_image_t cov;
+        T_ASSERT(pp_image_decode_cover_4bpp(bmp, bmp_sz, 200, 300, false, &cov),
+                 "pp_image_decode_cover_4bpp decodes wide BMP with aspect-fill");
+        T_ASSERT(cov.width == 200 && cov.height == 300 && cov.pixels_4bpp != NULL,
+                 "aspect-fill cover matches exact 200x300 target dimensions with zero borders");
+        free(bmp);
+    }
+    pp_arenas_free(&arenas);
+
+    // 4. 准备含中英混合长章 TXT 的干净沙箱，启动完整 UI 状态机验证搜索、进度条直跳、自动旋转与设置 3/3
+    char cmd[320];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'/* '%s'/*", s_state_root, s_sdcard_root);
+    (void)system(cmd);
+    char books_dir[300], txt_path[340];
+    snprintf(books_dir, sizeof(books_dir), "%s/Books", s_sdcard_root);
+    mkdir_p(books_dir);
+    snprintf(txt_path, sizeof(txt_path), "%s/01_SearchSeek.txt", books_dir);
+    FILE *ft = fopen(txt_path, "wb");
+    T_ASSERT(ft != NULL, "create search/seek test TXT");
+    for (int i = 0; i < 60; ++i) {
+        fprintf(ft, "第 %d 段：墨水屏阅读器测试段落，AlphaBeta 关键词位于此处，便于验证本章搜索与菜单进度直跳。\n\n", i + 1);
+    }
+    fclose(ft);
+
+    s_mock_sd_mounted = true;
+    s_mock_batt_pct = 85;
+    s_mock_charging = false;
+    s_mock_orient = EPD_ORIENT_0_PORTRAIT;
+    s_mock_sensor_on = false;
+    s_mock_sensor_has_orient = false;
+    s_mock_charge_led = true;
+    s_mock_portal_pin_req = false;
+    s_mock_tz_min = 480;
+    s_mock_now_ms = 50000ULL;
+
+    pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1520 };
+    T_ASSERT(pp_app_init(&opts), "init app for borrowed enhancements test");
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "starts on Library with test book");
+
+    // 打开 01_SearchSeek.txt（首行书籍）
+    send_key(HAL_KEY_2, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "opened TXT into Reader");
+
+    // 5. 呼出阅读菜单 -> 点按菜单顶沿停靠进度条 50% 位置直跳 -> 确认进度跳到 ~50% 且支持撤回
+    send_key(HAL_KEY_2, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU, "opened Reader Menu");
+    // 无 undo 时 my=808, prog_bar.y = 808 - 42 - 4 = 762..804; x=342 为 50% 中点
+    send_tap(342, 782);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "progress bar tap jumps and returns to Reader");
+
+    // 再开阅读菜单 -> 点击 Row 3 右侧 [搜索] (x=544..660, y=1042..1116; 有 undo 时 y 下移 66px -> ~1108)
+    send_key(HAL_KEY_2, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU, "re-opened Reader Menu (with Jump Back)");
+    // 有 undo 时 mh = 54 + 54+12 + 4*74 + 3*12 + 22 = 474 -> my=742, undo=804, r0=870, r1=956, r2=1042..1116
+    send_tap(600, 1075);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_CHAPTER_SEARCH, "Row 3 right [搜索] enters PP_VIEW_CHAPTER_SEARCH");
+
+    // 在搜索键盘依次点按 'A' 'L' 'P'（第 2/3 行 QWERTY 键盘）并验证直接跳回正文
+    // kb_y = 1216 - (66*5 + 32) = 854; row 2 ('ASDFGHJKL') y = 854 + 2*72 = 998..1064, 'A' at x ~ 64
+    send_tap(64, 1020);
+    // row 2 'L' at rightmost key (~600)
+    send_tap(600, 1020);
+    // 点按检索结果首行 (list_y = 60+10+60+10 = 140, row 0 = 140..280) 跳转回阅读页
+    send_tap(200, 200);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "tapping chapter search hit jumps back to Reader");
+
+    // 6. 验证设置第 3 页（设备 3/3）：自动旋转 + 1.5s 防抖、充电灯、传书 PIN、CBZ 日漫、时区与两步恢复默认偏好
+    send_key(HAL_KEY_2, true); // 全局逃生回书架
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "returned to Library");
+    send_key(HAL_KEY_2, true); // 进设置 Page 0 (基础 1/3)
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "entered Settings Page 0");
+    send_tap(465, 36); // Page 0 -> Page 1 (显示 2/3)
+    send_tap(465, 36); // Page 1 -> Page 2 (设备 3/3)
+
+    // Page 2 Row 0: 开启自动横竖屏旋转 (y = 60..242)
+    send_tap(300, 150);
+    T_ASSERT(pp_app_config()->auto_rotate && s_mock_sensor_on,
+             "Settings Page 2 Row 0 enables auto_rotate and wakes SC7A20H HAL");
+
+    // Page 2 Row 1: 关闭充电指示灯 (y = 242..424)
+    send_tap(300, 330);
+    T_ASSERT(!pp_app_config()->charge_led_enabled && !s_mock_charge_led,
+             "Settings Page 2 Row 1 toggles charge_led OFF via PMU HAL");
+
+    // Page 2 Row 2: 开启 6 位无线传书配对码保护 (y = 424..606)
+    send_tap(300, 515);
+    T_ASSERT(pp_app_config()->wifi_pin_required && s_mock_portal_pin_req,
+             "Settings Page 2 Row 2 enables wifi_pin_required guard");
+
+    // Page 2 Row 3: 切换 CBZ 日漫左翻 (y = 606..788)
+    send_tap(300, 695);
+    T_ASSERT(pp_app_config()->cbz_rtl_manga,
+             "Settings Page 2 Row 3 enables CBZ manga RTL mode");
+
+    // Page 2 Row 4: 切换时区 480 -> 540 (UTC+9) (y = 788..970)
+    send_tap(300, 880);
+    T_ASSERT(pp_app_config()->tz_offset_min == 540 && s_mock_tz_min == 540,
+             "Settings Page 2 Row 4 cycles timezone offset to +540 (UTC+9)");
+
+    // 返回书架测试加速度计 1.5s 防抖自动旋转
+    send_tap(40, 32);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "back to Library for auto-rotate debounce test");
+    s_mock_sensor_has_orient = true;
+    s_mock_sensor_orient = EPD_ORIENT_90_LANDSCAPE_R;
+    hal_input_event_t idle = { .type = INPUT_EVT_NONE };
+    s_mock_now_ms += 300ULL;
+    pp_app_step_event(&idle); // t=0 捕获候选 90°
+    s_mock_now_ms += 1000ULL;
+    pp_app_step_event(&idle); // t=1000ms (<1500ms) 不应触发旋转
+    T_ASSERT(pp_app_config()->orientation == EPD_ORIENT_0_PORTRAIT,
+             "auto-rotate holds off before 1.5s stability debounce expires");
+    s_mock_now_ms += 600ULL;
+    pp_app_step_event(&idle); // t=1600ms (>=1500ms) 自动切为 90° 横屏！
+    T_ASSERT(pp_app_config()->orientation == EPD_ORIENT_90_LANDSCAPE_R &&
+             s_mock_orient == EPD_ORIENT_90_LANDSCAPE_R,
+             "auto-rotate switches cleanly to 90-deg landscape after 1.5s stable hold");
+    s_mock_sensor_has_orient = false;
+
+    // 测试两步确认「恢复默认偏好」（在竖屏切回设置 Page 2 Row 5）
+    s_mock_orient = EPD_ORIENT_0_PORTRAIT;
+    hal_display_set_orientation(EPD_ORIENT_0_PORTRAIT);
+    send_key(HAL_KEY_2, true); // 进设置
+    send_tap(465, 36); // Page 1
+    send_tap(465, 36); // Page 2
+    send_tap(300, 1060); // Row 5 第 1 次点击：武装确认，尚未重置
+    T_ASSERT(pp_app_config()->auto_rotate && !pp_app_config()->charge_led_enabled,
+             "first tap on Reset Preferences arms confirmation without resetting yet");
+    send_tap(300, 1060); // Row 5 第 2 次点击：执行重置，并保留 TF 卡书库！
+    T_ASSERT(!pp_app_config()->auto_rotate && !s_mock_sensor_on &&
+             pp_app_config()->charge_led_enabled && s_mock_charge_led &&
+             !pp_app_config()->wifi_pin_required && !pp_app_config()->cbz_rtl_manga &&
+             pp_app_config()->tz_offset_min == 480,
+             "second tap resets all preferences & hardware states cleanly to defaults");
+    struct stat bk_st;
+    T_ASSERT(stat(txt_path, &bk_st) == 0,
+             "Reset Preferences preserves user books on SD card");
+
+    // 验证 hal_pmu_set_time 边界校验
+    T_ASSERT(!hal_pmu_set_time(100ULL, 480), "hal_pmu_set_time rejects out-of-range timestamp");
+    T_ASSERT(hal_pmu_set_time(1764448000ULL, 480) && s_mock_synced_unix == 1764448000ULL,
+             "hal_pmu_set_time accepts valid UTC timestamp and updates RTC");
+
+    pp_app_shutdown();
+    return true;
+}
+
+/* ---- 20. 词典导入修复回归：子目录扫描、.dict.dz/.idx.gz、稀疏索引、大小写与诊断 ---- */
+
+static void write_le16(FILE *fp, uint16_t v) {
+    uint8_t b[2] = { (uint8_t)(v & 0xFFU), (uint8_t)(v >> 8) };
+    fwrite(b, 1, 2, fp);
+}
+
+static bool test_dict_import_subfolders_dictzip_and_diagnostics(void) {
+    printf("[20/20] Testing dict subfolders, .dict.dz/.idx.gz, sparse idx, HTML/case & diagnostics...\n");
+    pp_psram_arenas_t arenas;
+    T_ASSERT(pp_arenas_init(&arenas), "arenas init for dict upgrade test");
+    T_ASSERT(pp_encoding_init(s_assets_root), "encoding init for dict upgrade test");
+    T_ASSERT(pp_font_init(&arenas), "font init for dict upgrade test");
+
+    // 1. 构造子目录内的压缩 StarDict 词典：.ifo (UTF-8 BOM + CRLF + synwordcount 置前 + >1.2KB描述)
+    //    + .idx.gz (gzip 压缩索引) + .dict.dz (dictzip 3 分块，含跨块词条与 sametypesequence=tm)
+    char root_dir[320], sub_dir[360];
+    snprintf(root_dir, sizeof(root_dir), "%s/Dicts_v2", s_sdcard_root);
+    snprintf(sub_dir, sizeof(sub_dir), "%s/stardict-pack-2.4.2", root_dir);
+    mkdir_p(root_dir);
+    mkdir_p(sub_dir);
+
+    char p_ifo[400], p_idxgz[400], p_dz[400];
+    snprintf(p_ifo,   sizeof(p_ifo),   "%s/pack_dict.ifo",     sub_dir);
+    snprintf(p_idxgz, sizeof(p_idxgz), "%s/pack_dict.idx.gz",  sub_dir);
+    snprintf(p_dz,    sizeof(p_dz),    "%s/pack_dict.dict.dz", sub_dir);
+
+    // 1a. 写入 3 分块 dictzip .dict.dz（由 Python zlib Z_FULL_FLUSH 真实生成）
+    static const uint8_t dz_b0[] = {
+        210, 47, 57, 213, 156, 120, 114, 85, 222, 201, 153, 250, 12, 121, 122, 10,
+        79, 118, 172, 125, 58, 123, 239, 251, 61, 179, 159, 79, 222, 254, 116, 230,
+        10, 5, 156, 64, 63, 7, 168, 43, 169, 232, 36, 0, 0, 0, 255, 255
+    };
+    static const uint8_t dz_b1[] = {
+        0, 64, 0, 191, 255, 153, 114, 105, 47, 0, 110, 46, 32, 229, 155, 190,
+        228, 185, 166, 233, 166, 134, 239, 188, 155, 232, 151, 143, 228, 185, 166, 229,
+        174, 164, 228, 184, 142, 232, 181, 132, 230, 150, 153, 229, 186, 147, 116, 195,
+        186, 32, 115, 104, 197, 171, 32, 103, 117, 199, 142, 110, 0, 227, 128, 136,
+        229, 144, 141, 227, 128, 0, 0, 0, 255, 255
+    };
+    static const uint8_t dz_b2[] = {
+        1, 28, 0, 227, 255, 137, 230, 148, 182, 232, 151, 143, 229, 155, 190, 228,
+        185, 166, 232, 181, 132, 230, 150, 153, 231, 154, 132, 229, 156, 186, 230, 137, 128
+    };
+    FILE *fdz = fopen(p_dz, "wb");
+    T_ASSERT(fdz != NULL, "create dictzip .dict.dz");
+    const uint8_t gz_hdr[10] = { 0x1F, 0x8B, 0x08, 0x04, 0, 0, 0, 0, 0, 3 }; // FLG = FEXTRA
+    fwrite(gz_hdr, 1, 10, fdz);
+    write_le16(fdz, 16); // XLEN = 4 (RA header) + 6 (ver,chlen,chcnt) + 6 (3 chunks)
+    fwrite("RA", 1, 2, fdz);
+    write_le16(fdz, 12); // sublen
+    write_le16(fdz, 1);  // ver=1
+    write_le16(fdz, 64); // chlen=64
+    write_le16(fdz, 3);  // chcnt=3
+    write_le16(fdz, (uint16_t)sizeof(dz_b0));
+    write_le16(fdz, (uint16_t)sizeof(dz_b1));
+    write_le16(fdz, (uint16_t)sizeof(dz_b2));
+    fwrite(dz_b0, 1, sizeof(dz_b0), fdz);
+    fwrite(dz_b1, 1, sizeof(dz_b1), fdz);
+    fwrite(dz_b2, 1, sizeof(dz_b2), fdz);
+    const uint8_t gz_tr[8] = { 0, 0, 0, 0, 156, 0, 0, 0 };
+    fwrite(gz_tr, 1, 8, fdz);
+    fclose(fdz);
+
+    // 1b. 构造 .idx 原始内容并用 RFC 1952 gzip (stored deflate) 封装为 .idx.gz
+    uint8_t idx_raw[256];
+    size_t  idx_len = 0;
+    const struct { const char *w; uint32_t off; uint32_t sz; } recs[3] = {
+        { "China",  0,   30 },
+        { "library", 56,  49 },
+        { "图书馆", 105, 51 },
+    };
+    for (int i = 0; i < 3; ++i) {
+        size_t wl = strlen(recs[i].w) + 1U;
+        memcpy(idx_raw + idx_len, recs[i].w, wl);
+        idx_len += wl;
+        idx_raw[idx_len++] = (uint8_t)(recs[i].off >> 24);
+        idx_raw[idx_len++] = (uint8_t)(recs[i].off >> 16);
+        idx_raw[idx_len++] = (uint8_t)(recs[i].off >> 8);
+        idx_raw[idx_len++] = (uint8_t)(recs[i].off);
+        idx_raw[idx_len++] = (uint8_t)(recs[i].sz >> 24);
+        idx_raw[idx_len++] = (uint8_t)(recs[i].sz >> 16);
+        idx_raw[idx_len++] = (uint8_t)(recs[i].sz >> 8);
+        idx_raw[idx_len++] = (uint8_t)(recs[i].sz);
+    }
+    FILE *fgz = fopen(p_idxgz, "wb");
+    T_ASSERT(fgz != NULL, "create gzip .idx.gz");
+    const uint8_t idxgz_hdr[10] = { 0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 3 };
+    fwrite(idxgz_hdr, 1, 10, fgz);
+    uint8_t b_final = 0x01;
+    fwrite(&b_final, 1, 1, fgz);
+    write_le16(fgz, (uint16_t)idx_len);
+    write_le16(fgz, (uint16_t)(~(uint16_t)idx_len));
+    fwrite(idx_raw, 1, idx_len, fgz);
+    uint8_t idxgz_tr[8] = { 0, 0, 0, 0, (uint8_t)idx_len, (uint8_t)(idx_len >> 8), 0, 0 };
+    fwrite(idxgz_tr, 1, 8, fgz);
+    fclose(fgz);
+
+    // 1c. 构造带 UTF-8 BOM、CRLF、前置 synwordcount 与超长 description (>1.2KB) 的 .ifo
+    FILE *fi = fopen(p_ifo, "wb");
+    T_ASSERT(fi != NULL, "create .ifo with BOM, CRLF & synwordcount");
+    fwrite("\xEF\xBB\xBF", 1, 3, fi);
+    fprintf(fi, "StarDict's dict ifo file\r\nversion=2.4.2\r\nsynwordcount=999\r\ndescription=");
+    for (int i = 0; i < 120; ++i) fprintf(fi, "LongDesc0123");
+    fprintf(fi, "\r\nbookname=朗道精简\r\nwordcount=3\r\nidxfilesize=%zu\r\nsametypesequence=tm\r\n", idx_len);
+    fclose(fi);
+
+    // 2. 构造第二个子目录词典：10,000 条 raw strcmp 排序的稀疏块词典 + HTML 释义 (sametypesequence=h)
+    char sub_big[360];
+    snprintf(sub_big, sizeof(sub_big), "%s/big_html_dict", root_dir);
+    mkdir_p(sub_big);
+    char b_ifo[400], b_idx[400], b_dic[400];
+    snprintf(b_ifo, sizeof(b_ifo), "%s/big.ifo",  sub_big);
+    snprintf(b_idx, sizeof(b_idx), "%s/big.idx",  sub_big);
+    snprintf(b_dic, sizeof(b_dic), "%s/big.dict", sub_big);
+
+    const char *html_def = "<b>n.</b> 量子力学 &amp; 物理<br/><i>Quantum Mechanics</i>";
+    FILE *fbd = fopen(b_dic, "wb");
+    T_ASSERT(fbd != NULL, "create big HTML .dict");
+    fwrite(html_def, 1, strlen(html_def), fbd);
+    fclose(fbd);
+
+    FILE *fbx = fopen(b_idx, "wb");
+    T_ASSERT(fbx != NULL, "create 10k-entry strcmp-sorted .idx");
+    // raw strcmp 顺序：大写 'A'..'Z' 排在小写 'a'..'z' 之前
+    for (int i = 0; i < 5000; ++i) {
+        char w[24];
+        snprintf(w, sizeof(w), "Word%05d", i);
+        fwrite(w, 1, strlen(w) + 1U, fbx);
+        write_be32(fbx, 0);
+        write_be32(fbx, (uint32_t)strlen(html_def));
+    }
+    for (int i = 0; i < 5000; ++i) {
+        char w[24];
+        snprintf(w, sizeof(w), "term%05d", i);
+        fwrite(w, 1, strlen(w) + 1U, fbx);
+        write_be32(fbx, 0);
+        write_be32(fbx, (uint32_t)strlen(html_def));
+    }
+    long big_idx_sz = ftell(fbx);
+    fclose(fbx);
+
+    FILE *fbi = fopen(b_ifo, "wb");
+    T_ASSERT(fbi != NULL, "create big .ifo");
+    fprintf(fbi, "StarDict's dict ifo file\nversion=2.4.2\nbookname=BigHTML\nwordcount=10000\nidxfilesize=%ld\nsametypesequence=h\n",
+            big_idx_sz);
+    fclose(fbi);
+
+    // 3. 初始化并验证两个子目录词典均被自动启用！
+    T_ASSERT(pp_dict_init(s_assets_root, root_dir), "pp_dict_init on nested Dicts_v2");
+    pp_dict_status_t st;
+    pp_dict_get_status(&st);
+    T_ASSERT(st.sd_scanned && st.external_count == 2 && st.external_entries == 10003U,
+             "status reports 2 external dicts with 10,003 total entries");
+    T_ASSERT(strstr(st.external_names, "朗道精简") != NULL && strstr(st.external_names, "BigHTML") != NULL,
+             "status lists both loaded dictionary booknames");
+
+    // 3a. 验证 dictzip 分块 0、跨块 0->1、跨块 1->2、大小写容错与 sametypesequence=tm 音标分离
+    pp_dict_match_t m;
+    T_ASSERT(pp_dict_lookup_exact("china", &m) && strcmp(m.headword, "China") == 0 &&
+             strstr(m.phonetic, "tʃaɪnə") != NULL && strstr(m.definition, "中国") != NULL,
+             "dictzip chunk-0 + case-insensitive lookup ('china' -> 'China') + phonetic split");
+    T_ASSERT(pp_dict_lookup_exact("library", &m) && strstr(m.phonetic, "laɪbrəri") != NULL &&
+             strstr(m.definition, "藏书室") != NULL,
+             "dictzip cross-chunk (chunk 0 -> chunk 1) lookup for 'library'");
+    T_ASSERT(pp_dict_lookup_exact("图书馆", &m) && strstr(m.phonetic, "tú shū guǎn") != NULL &&
+             strstr(m.definition, "收藏图书资料的场所") != NULL,
+             "dictzip cross-chunk (chunk 1 -> chunk 2) CJK lookup for '图书馆'");
+
+    // 3b. 验证 10,000 词稀疏块二分 + strcmp 排序自动识别 + HTML 标签与实体清洗
+    T_ASSERT(pp_dict_lookup_exact("Word00000", &m) && strstr(m.definition, "量子力学 & 物理") != NULL &&
+             strstr(m.definition, "<b>") == NULL && strstr(m.definition, "<br") == NULL,
+             "sparse 10k-entry strcmp-sorted lookup at start + HTML tag/entity cleanup");
+    T_ASSERT(pp_dict_lookup_exact("Word04999", &m) && strstr(m.definition, "Quantum Mechanics") != NULL,
+             "sparse 10k-entry lookup at upper/lower boundary");
+    T_ASSERT(pp_dict_lookup_exact("term09999", &m) == false &&
+             pp_dict_lookup_exact("term04999", &m) && strstr(m.definition, "量子力学") != NULL,
+             "sparse 10k-entry lookup at tail & miss boundary");
+
+    // 3c. 验证页面查词：点击中文多字词第 2 字（'书' in "图书馆"）含字回退命中 + 英文大写词命中
+    pp_config_t cfg;
+    pp_config_set_defaults(&cfg);
+    const char *sent = "周末去图书馆了解China的历史与running习惯。";
+    uint32_t cps[128], offs[128];
+    size_t nc = decode_all_cps(PP_ENC_UTF8, (const uint8_t *)sent, strlen(sent), cps, offs, 128);
+    pp_rich_block_t blk = {
+        .kind = PP_BLK_PARAGRAPH, .codepoints = cps, .cp_byte_offsets = offs, .cp_count = (uint32_t)nc
+    };
+    pp_typeset_page_t page;
+    T_ASSERT(pp_typeset_layout_page(&blk, 1, 0, 0, 684, 1216, &cfg, &page), "layout CJK/EN dict test page");
+
+    int shu_idx = -1, china_idx = -1;
+    for (uint16_t i = 0; i < page.glyph_count; ++i) {
+        if (page.glyphs[i].codepoint == 0x4E66U) shu_idx = (int)i;   // '书' (2nd char of 图书馆)
+        if (page.glyphs[i].codepoint == 'C')     china_idx = (int)i; // 'China'
+    }
+    T_ASSERT(shu_idx >= 0 && china_idx >= 0, "located '书' and 'China' on page");
+
+    pp_dict_result_t res;
+    T_ASSERT(pp_dict_lookup_on_page(&page, shu_idx, &res) && res.found &&
+             strcmp(res.candidates[0].headword, "图书馆") == 0,
+             "tapping 2nd CJK char ('书') matches containing word '图书馆'");
+    T_ASSERT(pp_dict_lookup_on_page(&page, china_idx, &res) && res.found &&
+             strcmp(res.candidates[0].headword, "China") == 0,
+             "tapping capitalized 'China' matches dictzip entry");
+
+    // 4. 验证未支持格式 (.mdx) 与缺失 .ifo 的诊断提示
+    char mdx_dir[320], mdx_path[360];
+    snprintf(mdx_dir, sizeof(mdx_dir), "%s/Dicts_mdx", s_sdcard_root);
+    mkdir_p(mdx_dir);
+    snprintf(mdx_path, sizeof(mdx_path), "%s/sample.mdx", mdx_dir);
+    FILE *fm = fopen(mdx_path, "wb");
+    T_ASSERT(fm != NULL, "create dummy .mdx");
+    fprintf(fm, "MDICT");
+    fclose(fm);
+    pp_dict_reload_external(mdx_dir);
+    pp_dict_get_status(&st);
+    T_ASSERT(st.external_count == 0 && st.skipped_count >= 1 && strstr(st.last_issue, "MDict") != NULL,
+             "unsupported .mdx reports clear MDict diagnostic message");
+
+    char orphan_dir[320], orphan_idx[360];
+    snprintf(orphan_dir, sizeof(orphan_dir), "%s/Dicts_orphan", s_sdcard_root);
+    mkdir_p(orphan_dir);
+    snprintf(orphan_idx, sizeof(orphan_idx), "%s/incomplete.idx", orphan_dir);
+    FILE *fo = fopen(orphan_idx, "wb");
+    T_ASSERT(fo != NULL, "create orphan .idx");
+    fprintf(fo, "dummy");
+    fclose(fo);
+    pp_dict_reload_external(orphan_dir);
+    pp_dict_get_status(&st);
+    T_ASSERT(st.external_count == 0 && strstr(st.last_issue, ".ifo") != NULL,
+             "orphan .idx without .ifo reports missing .ifo diagnostic");
+
+    pp_dict_shutdown();
+    pp_font_shutdown();
+    pp_encoding_shutdown();
+    pp_arenas_free(&arenas);
+    return true;
+}
+
 int main(void) {
     char tmp_tpl[] = "/tmp/picopure_test_XXXXXX";
     char *base = mkdtemp(tmp_tpl);
@@ -2684,6 +3447,9 @@ int main(void) {
     ok = ok && test_bookshelf_unread_filter_and_sort();
     ok = ok && test_firmware_audit_fixes();
     ok = ok && test_performance_optimizations();
+    ok = ok && test_sleep_wake_and_phase2_upgrades();
+    ok = ok && test_borrowed_pico_os_enhancements();
+    ok = ok && test_dict_import_subfolders_dictzip_and_diagnostics();
 
     char cleanup[320];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", base);

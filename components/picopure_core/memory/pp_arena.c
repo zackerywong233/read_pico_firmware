@@ -85,6 +85,18 @@ void pp_config_set_defaults(pp_config_t *cfg) {
     cfg->gc16_every_n_pages    = 10;
     cfg->sleep_timeout_min     = 15;
     cfg->sleep_screen_style    = PP_SLEEP_RETAIN_PAGE;
+    cfg->sleep_power_mode      = PP_SLEEP_POWER_HYBRID;
+    cfg->boot_anim_enabled     = true;
+    cfg->dark_mode             = false;
+    cfg->gray8_fast_mode       = false;
+    cfg->power_key_page_turn   = false;
+    cfg->cbz_rtl_manga         = false;
+    cfg->charge_led_enabled    = true;
+    cfg->wifi_pin_required     = false;
+    cfg->auto_rotate           = false;
+    cfg->tz_offset_min         = 480;
+    cfg->lib_sort_mode         = PP_LIB_SORT_STATUS;
+    cfg->wallpaper_index       = 0;
     cfg->cjk_enhance_mode      = PP_CJK_FULL_ENHANCE;
     cfg->active_preset         = 0;
 

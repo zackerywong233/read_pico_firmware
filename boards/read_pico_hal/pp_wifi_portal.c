@@ -35,11 +35,15 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_ota_ops.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/task.h"
+#include "mdns.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -65,6 +69,11 @@ static httpd_handle_t      s_httpd            = NULL;
 static bool                s_portal_up        = false;
 static bool                s_portal_is_sta    = false;
 static bool                s_scan_busy        = false;
+static bool                s_mdns_started     = false;
+static bool                s_pin_required     = false;
+static char                s_session_pin[8]   = { 0 };
+static uint8_t             s_pin_fail_cnt     = 0;
+static uint64_t            s_pin_lockout_ms   = 0;
 static uint64_t            s_last_req_ms      = 0;
 static volatile uint8_t    s_last_disconn_rsn = 0;
 static char                s_sta_ip[32]       = { 0 };
@@ -197,6 +206,93 @@ static void extract_json_field(const char *json, const char *key, char *out, siz
         }
     }
     out[i] = '\0';
+}
+
+static bool extract_json_i64(const char *json, const char *key, int64_t *out_val) {
+    if (!json || !key || !out_val) return false;
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '-' && !isdigit((unsigned char)*p)) return false;
+    char *endp = NULL;
+    long long v = strtoll(p, &endp, 10);
+    if (endp == p) return false;
+    *out_val = (int64_t)v;
+    return true;
+}
+
+static bool parse_hex_sha256(const char *hex, uint8_t out[32]) {
+    if (!hex || strlen(hex) != 64U) return false;
+    for (size_t i = 0; i < 32U; ++i) {
+        char hi = hex[i * 2U];
+        char lo = hex[i * 2U + 1U];
+        if (!isxdigit((unsigned char)hi) || !isxdigit((unsigned char)lo)) return false;
+        char pair[3] = { hi, lo, '\0' };
+        out[i] = (uint8_t)strtoul(pair, NULL, 16);
+    }
+    return true;
+}
+
+static bool send_json_status(httpd_req_t *req, const char *status, const char *json_body) {
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_sendstr(req, json_body);
+    return true;
+}
+
+// 校验可选 6 位会话配对码（支持 X-Pico-Pin 请求头或 ?pin= 查询参数，连续错 3 次冷却 3 秒防爆破）。
+// Enforce optional 6-digit session PIN (header X-Pico-Pin or ?pin= query) with 3-attempt / 3s cooldown.
+static bool check_portal_pin(httpd_req_t *req) {
+    if (!s_pin_required || !s_session_pin[0]) return true;
+    uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
+    if (s_pin_lockout_ms > now_ms) {
+        send_json_status(req, "429 Too Many Requests",
+                         "{\"error\":\"配对码尝试过于频繁，请 3 秒后重试\",\"pin_required\":true}");
+        return false;
+    }
+
+    char got[16] = { 0 };
+    if (httpd_req_get_hdr_value_str(req, "X-Pico-Pin", got, sizeof(got)) != ESP_OK) {
+        char qbuf[256] = { 0 };
+        if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK) {
+            (void)httpd_query_key_value(qbuf, "pin", got, sizeof(got));
+        }
+    }
+    if (strlen(got) == 6U && memcmp(got, s_session_pin, 6U) == 0) {
+        s_pin_fail_cnt = 0;
+        return true;
+    }
+    s_pin_fail_cnt++;
+    if (s_pin_fail_cnt >= 3U) {
+        s_pin_lockout_ms = now_ms + 3000ULL;
+        s_pin_fail_cnt   = 0;
+    }
+    send_json_status(req, "401 Unauthorized",
+                     "{\"error\":\"需要 6 位配对码校验\",\"pin_required\":true}");
+    return false;
+}
+
+static bool is_fonts_upload_dir(const char *dec_dir) {
+    if (!dec_dir) return false;
+    while (*dec_dir == '/') dec_dir++;
+    return strncasecmp(dec_dir, "Fonts", 5) == 0 && (dec_dir[5] == '\0' || dec_dir[5] == '/');
+}
+
+void pp_portal_impl_set_pin_required(bool required) {
+    s_pin_required = required;
+}
+
+bool pp_portal_impl_get_pin(char *out_pin, size_t cap) {
+    if (!out_pin || cap == 0) return false;
+    out_pin[0] = '\0';
+    if (!s_session_pin[0]) return false;
+    snprintf(out_pin, cap, "%s", s_session_pin);
+    return true;
 }
 
 /* ---- 方案 B：NVS 主存 + TF 卡硬件绑定加密双写 / Dual NVS + Encrypted SD Vault ---- */
@@ -394,7 +490,7 @@ static esp_err_t handle_index(httpd_req_t *req) {
 
 static esp_err_t handle_api_list(httpd_req_t *req) {
     touch_activity(NULL);
-    char qbuf[256] = { 0 }, raw_dir[160] = "/Books", dec_dir[160] = "/Books";
+    char qbuf[512] = { 0 }, raw_dir[384] = "/Books", dec_dir[240] = "/Books";
     if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK) {
         (void)httpd_query_key_value(qbuf, "dir", raw_dir, sizeof(raw_dir));
         url_decode(raw_dir, dec_dir, sizeof(dec_dir));
@@ -407,8 +503,9 @@ static esp_err_t handle_api_list(httpd_req_t *req) {
     }
 
     httpd_resp_set_type(req, "application/json; charset=utf-8");
-    char hdr[96];
-    snprintf(hdr, sizeof(hdr), "{\"free_mb\":%u,\"items\":[", (unsigned)hal_storage_free_mb());
+    char hdr[144];
+    snprintf(hdr, sizeof(hdr), "{\"free_mb\":%u,\"pin_required\":%s,\"items\":[",
+             (unsigned)hal_storage_free_mb(), s_pin_required ? "true" : "false");
     httpd_resp_sendstr_chunk(req, hdr);
 
     DIR *d = opendir(full_dir);
@@ -440,14 +537,18 @@ static esp_err_t handle_api_list(httpd_req_t *req) {
 }
 
 static esp_err_t handle_api_upload(httpd_req_t *req) {
-    char qbuf[384] = { 0 }, raw_dir[160] = "/Books", raw_name[160] = { 0 };
-    char dec_dir[160] = "/Books", dec_name[160] = { 0 };
+    if (!check_portal_pin(req)) return ESP_OK;
+
+    char qbuf[768] = { 0 }, raw_dir[384] = "/Books", raw_name[384] = { 0 }, ov_str[8] = { 0 };
+    char dec_dir[240] = "/Books", dec_name[240] = { 0 };
     if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK) {
         (void)httpd_query_key_value(qbuf, "dir", raw_dir, sizeof(raw_dir));
         (void)httpd_query_key_value(qbuf, "name", raw_name, sizeof(raw_name));
+        (void)httpd_query_key_value(qbuf, "overwrite", ov_str, sizeof(ov_str));
         url_decode(raw_dir, dec_dir, sizeof(dec_dir));
         url_decode(raw_name, dec_name, sizeof(dec_name));
     }
+    const bool allow_overwrite = (ov_str[0] == '1');
 
     char base_dir[280];
     if (!dec_name[0] || strchr(dec_name, '/') || strstr(dec_name, "..") ||
@@ -457,9 +558,18 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
     }
 
     (void)mkdir(base_dir, 0777);
-    char final_path[460], part_path[468];
+    char final_path[528], part_path[536];
     snprintf(final_path, sizeof(final_path), "%s/%s", base_dir, dec_name);
     snprintf(part_path, sizeof(part_path), "%s.part", final_path);
+
+    // 同名文件冲突保护：未显式传入 overwrite=1 时拒绝静默覆盖并返回 409 conflict。
+    // Overwrite conflict guard: return 409 conflict unless ?overwrite=1 is explicitly specified.
+    struct stat exist_st;
+    if (!allow_overwrite && stat(final_path, &exist_st) == 0) {
+        send_json_status(req, "409 Conflict",
+                         "{\"error\":\"同名文件已存在，请确认是否覆盖\",\"conflict\":true}");
+        return ESP_OK;
+    }
 
     const size_t buf_sz = 65536U;
     char *rx_buf = (char *)hal_psram_alloc(buf_sz);
@@ -475,6 +585,8 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
         return ESP_FAIL;
     }
 
+    uint8_t first_bytes[8] = { 0 };
+    size_t  first_got = 0U;
     size_t remaining = req->content_len;
     size_t received_total = 0;
     while (remaining > 0) {
@@ -486,6 +598,12 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
             unlink(part_path);
             hal_psram_free(rx_buf);
             return ESP_FAIL;
+        }
+        if (first_got < sizeof(first_bytes)) {
+            size_t need = sizeof(first_bytes) - first_got;
+            size_t take = ((size_t)ret < need) ? (size_t)ret : need;
+            memcpy(first_bytes + first_got, rx_buf, take);
+            first_got += take;
         }
         if (fwrite(rx_buf, 1, (size_t)ret, fw) != (size_t)ret) {
             fclose(fw);
@@ -505,6 +623,16 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
 
     fclose(fw);
     hal_psram_free(rx_buf);
+
+    // 字体上传提交前魔数预检：拦截 WOFF/WOFF2/损坏文件，避免落盘进阅读器后崩溃或失效。
+    // Pre-commit font magic check: reject WOFF/WOFF2/corrupt uploads into /Fonts before renaming.
+    if (is_fonts_upload_dir(dec_dir) && !pp_validate_font_magic(first_bytes, first_got, received_total)) {
+        unlink(part_path);
+        send_json_status(req, "400 Bad Request",
+                         "{\"error\":\"字体校验失败：仅支持完整 TTF / OTF / TTC 字体（不支持 WOFF）\"}");
+        return ESP_OK;
+    }
+
     unlink(final_path);
     if (rename(part_path, final_path) != 0) {
         unlink(part_path);
@@ -515,11 +643,13 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
     char done_msg[128];
     snprintf(done_msg, sizeof(done_msg), "✓ 已接收《%s》", dec_name);
     touch_activity(done_msg);
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_sendstr(req, "{\"ok\":true}");
     return ESP_OK;
 }
 
 static esp_err_t handle_api_mkdir(httpd_req_t *req) {
+    if (!check_portal_pin(req)) return ESP_OK;
     char body[384] = { 0 };
     if (recv_small_body(req, body, sizeof(body)) <= 0) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
@@ -546,6 +676,7 @@ static esp_err_t handle_api_mkdir(httpd_req_t *req) {
 }
 
 static esp_err_t handle_api_rename(httpd_req_t *req) {
+    if (!check_portal_pin(req)) return ESP_OK;
     char body[512] = { 0 };
     if (recv_small_body(req, body, sizeof(body)) <= 0) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
@@ -577,6 +708,7 @@ static esp_err_t handle_api_rename(httpd_req_t *req) {
 }
 
 static esp_err_t handle_api_delete(httpd_req_t *req) {
+    if (!check_portal_pin(req)) return ESP_OK;
     char body[384] = { 0 };
     if (recv_small_body(req, body, sizeof(body)) <= 0) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
@@ -692,6 +824,7 @@ static esp_err_t handle_api_wifi_scan(httpd_req_t *req) {
 }
 
 static esp_err_t handle_api_wifi_config(httpd_req_t *req) {
+    if (!check_portal_pin(req)) return ESP_OK;
     char body[512] = { 0 };
     if (recv_small_body(req, body, sizeof(body)) <= 0) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
@@ -728,6 +861,7 @@ static esp_err_t handle_api_wifi_config(httpd_req_t *req) {
 }
 
 static esp_err_t handle_api_wifi_delete(httpd_req_t *req) {
+    if (!check_portal_pin(req)) return ESP_OK;
     char body[256] = { 0 };
     if (recv_small_body(req, body, sizeof(body)) <= 0) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
@@ -874,26 +1008,394 @@ static esp_err_t handle_api_reading_data(httpd_req_t *req) {
     return ESP_OK;
 }
 
+static esp_err_t handle_api_auth(httpd_req_t *req) {
+    touch_activity(NULL);
+    if (!check_portal_pin(req)) return ESP_OK;
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    char resp[64];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"pin_required\":%s}",
+             s_pin_required ? "true" : "false");
+    httpd_resp_sendstr(req, resp);
+    return ESP_OK;
+}
+
+// 手机打开传书网页时自动静默把浏览器 UTC 时间与时区偏移写入 CW32L010 硬件 RTC（纯本地无需外网）。
+// Silently sync browser UTC clock & timezone into CW32L010 RTC when the portal opens (works offline in AP mode).
+static esp_err_t handle_api_time(httpd_req_t *req) {
+    char body[256] = { 0 };
+    if (recv_small_body(req, body, sizeof(body)) <= 0) {
+        send_json_status(req, "400 Bad Request", "{\"error\":\"时间参数无效\"}");
+        return ESP_OK;
+    }
+    int64_t unix_sec = 0;
+    int64_t tz_min   = 480;
+    if (!extract_json_i64(body, "unix_sec", &unix_sec) ||
+        unix_sec < 1577836800LL || unix_sec > 4102444800LL) {
+        send_json_status(req, "400 Bad Request", "{\"error\":\"unix_sec 超出 2020..2099 有效范围\"}");
+        return ESP_OK;
+    }
+    (void)extract_json_i64(body, "tz_offset_min", &tz_min);
+    if (tz_min < -720 || tz_min > 840) tz_min = 480;
+
+    bool synced = hal_pmu_set_time((uint64_t)unix_sec, (int16_t)tz_min);
+    if (synced) {
+        touch_activity("✓ 已自动校准设备时钟与时区");
+    }
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"ok\":%s,\"tz_offset_min\":%d}",
+             synced ? "true" : "false", (int)tz_min);
+    httpd_resp_sendstr(req, resp);
+    return ESP_OK;
+}
+
+// 局域网流式固件 OTA 升级（含 <30% 低电门禁、0xE9 魔数预检、可选 X-Pico-SHA256 端到端校验与回滚保护）。
+// Streaming LAN OTA update with <30% battery gate, 0xE9 magic check, optional X-Pico-SHA256 & rollback protection.
+static esp_err_t handle_api_ota(httpd_req_t *req) {
+    if (!check_portal_pin(req)) return ESP_OK;
+
+    hal_pmu_status_t pmu;
+    if (hal_pmu_get_status(&pmu) && !pmu.is_charging &&
+        pmu.battery_percent > 0 && pmu.battery_percent < 30U) {
+        send_json_status(req, "400 Bad Request", "{\"error\":\"电量低于 30%，请连接充电器后升级\"}");
+        return ESP_OK;
+    }
+
+    const esp_partition_t *update_part = esp_ota_get_next_update_partition(NULL);
+    if (!update_part) {
+        send_json_status(req, "500 Internal Server Error", "{\"error\":\"无可用 OTA 备用分区\"}");
+        return ESP_OK;
+    }
+    if (req->content_len <= 32U || (uint64_t)req->content_len > (uint64_t)update_part->size) {
+        send_json_status(req, "400 Bad Request", "{\"error\":\"固件大小非法或超出备用分区上限（需单槽 app .bin）\"}");
+        return ESP_OK;
+    }
+
+    bool    has_sha = false;
+    uint8_t expect_sha[32] = { 0 };
+    char    sha_hdr[80] = { 0 };
+    if (httpd_req_get_hdr_value_str(req, "X-Pico-SHA256", sha_hdr, sizeof(sha_hdr)) == ESP_OK && sha_hdr[0]) {
+        if (!parse_hex_sha256(sha_hdr, expect_sha)) {
+            send_json_status(req, "400 Bad Request", "{\"error\":\"X-Pico-SHA256 格式无效（须为 64 位十六进制）\"}");
+            return ESP_OK;
+        }
+        has_sha = true;
+    }
+
+    const size_t chunk_sz = 32768U;
+    uint8_t *buf = (uint8_t *)hal_psram_alloc(chunk_sz);
+    if (!buf) {
+        send_json_status(req, "500 Internal Server Error", "{\"error\":\"PSRAM 内存不足\"}");
+        return ESP_OK;
+    }
+
+    esp_ota_handle_t ota_hdl = 0;
+    bool             ota_begun = false;
+    pp_sha256_ctx_t  sha_ctx;
+    pp_sha256_init(&sha_ctx);
+
+    size_t remaining = req->content_len;
+    size_t received  = 0;
+    while (remaining > 0U) {
+        size_t want = remaining > chunk_sz ? chunk_sz : remaining;
+        int ret = httpd_req_recv(req, (char *)buf, want);
+        if (ret <= 0) {
+            if (ret == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            if (ota_begun) (void)esp_ota_abort(ota_hdl);
+            hal_psram_free(buf);
+            return ESP_FAIL;
+        }
+        if (!ota_begun) {
+            if (buf[0] != 0xE9U) {
+                hal_psram_free(buf);
+                send_json_status(req, "400 Bad Request", "{\"error\":\"镜像魔数无效（请上传单槽 app 固件 .bin）\"}");
+                return ESP_OK;
+            }
+            if (esp_ota_begin(update_part, OTA_WITH_SEQUENTIAL_WRITES, &ota_hdl) != ESP_OK) {
+                hal_psram_free(buf);
+                send_json_status(req, "500 Internal Server Error", "{\"error\":\"初始化 OTA 槽位失败\"}");
+                return ESP_OK;
+            }
+            ota_begun = true;
+        }
+        pp_sha256_update(&sha_ctx, buf, (size_t)ret);
+        if (esp_ota_write(ota_hdl, buf, (size_t)ret) != ESP_OK) {
+            (void)esp_ota_abort(ota_hdl);
+            hal_psram_free(buf);
+            send_json_status(req, "500 Internal Server Error", "{\"error\":\"写入备用 OTA 分区失败\"}");
+            return ESP_OK;
+        }
+        remaining -= (size_t)ret;
+        received  += (size_t)ret;
+
+        uint32_t pct = (uint32_t)((received * 100ULL) / req->content_len);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "正在无线升级固件 (%u%%)...", (unsigned)pct);
+        touch_activity(msg);
+    }
+    hal_psram_free(buf);
+
+    uint8_t got_sha[32];
+    pp_sha256_final(&sha_ctx, got_sha);
+    if (has_sha && memcmp(got_sha, expect_sha, 32U) != 0) {
+        if (ota_begun) (void)esp_ota_abort(ota_hdl);
+        touch_activity("× 固件 SHA-256 校验失败");
+        send_json_status(req, "400 Bad Request", "{\"error\":\"固件 SHA-256 校验失败，当前系统未更改\"}");
+        return ESP_OK;
+    }
+
+    if (!ota_begun || esp_ota_end(ota_hdl) != ESP_OK) {
+        touch_activity("× 固件镜像校验失败");
+        send_json_status(req, "400 Bad Request", "{\"error\":\"固件镜像校验失败，当前系统未更改\"}");
+        return ESP_OK;
+    }
+    if (esp_ota_set_boot_partition(update_part) != ESP_OK) {
+        send_json_status(req, "500 Internal Server Error", "{\"error\":\"切换启动分区失败\"}");
+        return ESP_OK;
+    }
+
+    touch_activity("✓ 固件升级完成，即将重启...");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_sendstr(req, "{\"ok\":true,\"message\":\"升级完成，设备即将重启\"}");
+    vTaskDelay(pdMS_TO_TICKS(450));
+    esp_restart();
+    return ESP_OK;
+}
+
+static void sanitize_clip_filename(const char *title, char *out_name, size_t cap) {
+    size_t o = 0;
+    const char *prefix = "剪藏_";
+    size_t plen = strlen(prefix);
+    if (plen + 8U < cap) {
+        memcpy(out_name, prefix, plen);
+        o = plen;
+    }
+    size_t added = 0;
+    for (size_t i = 0; title && title[i] && o + 6U < cap && added < 48U; ++i) {
+        unsigned char c = (unsigned char)title[i];
+        if (c < 0x20U || c == '/' || c == '\\' || c == ':' || c == '*' ||
+            c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            continue;
+        }
+        out_name[o++] = (char)c;
+        added++;
+    }
+    if (added == 0U) {
+        uint32_t ts = (uint32_t)(esp_timer_get_time() / 1000000LL);
+        o += (size_t)snprintf(out_name + o, cap - o, "%lu", (unsigned long)ts);
+    }
+    snprintf(out_name + o, cap - o, ".txt");
+}
+
+static void extract_form_field(const char *form, const char *key, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!form || !key) return;
+    size_t klen = strlen(key);
+    const char *p = form;
+    while (*p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char *val = p + klen + 1;
+            const char *amp = strchr(val, '&');
+            size_t raw_len = amp ? (size_t)(amp - val) : strlen(val);
+            char *tmp = (char *)hal_psram_alloc(raw_len + 1U);
+            if (!tmp) return;
+            memcpy(tmp, val, raw_len);
+            tmp[raw_len] = '\0';
+            url_decode(tmp, out, cap);
+            hal_psram_free(tmp);
+            return;
+        }
+        const char *next = strchr(p, '&');
+        if (!next) break;
+        p = next + 1;
+    }
+}
+
+static esp_err_t handle_api_webclip_options(httpd_req_t *req) {
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "POST, OPTIONS");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type, X-Pico-Pin");
+    httpd_resp_set_status(req, "204 No Content");
+    httpd_resp_send(req, NULL, 0);
+    return ESP_OK;
+}
+
+// 轻量网页剪藏存书：接受网页表单或 JSON 正文（上限 256 KB），清洗并写入 /sdcard/Books/剪藏_*.txt。
+// Lightweight web-clipper: accept JSON or form-encoded article text (up to 256 KB) into /sdcard/Books/.
+static esp_err_t handle_api_webclip(httpd_req_t *req) {
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    if (!check_portal_pin(req)) return ESP_OK;
+    if (!hal_storage_is_mounted()) {
+        send_json_status(req, "500 Internal Server Error", "{\"error\":\"TF 卡未挂载，无法保存剪藏\"}");
+        return ESP_OK;
+    }
+    const size_t max_body = 262144U;
+    if (req->content_len == 0U || req->content_len > max_body) {
+        send_json_status(req, "400 Bad Request", "{\"error\":\"剪藏正文为空或超过 256 KB 上限\"}");
+        return ESP_OK;
+    }
+
+    char *body = (char *)hal_psram_alloc(req->content_len + 1U);
+    if (!body) {
+        send_json_status(req, "500 Internal Server Error", "{\"error\":\"PSRAM 内存不足\"}");
+        return ESP_OK;
+    }
+    size_t got = 0;
+    while (got < req->content_len) {
+        int r = httpd_req_recv(req, body + got, req->content_len - got);
+        if (r <= 0) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            hal_psram_free(body);
+            return ESP_FAIL;
+        }
+        got += (size_t)r;
+    }
+    body[got] = '\0';
+
+    char ctype[64] = { 0 };
+    (void)httpd_req_get_hdr_value_str(req, "Content-Type", ctype, sizeof(ctype));
+    bool is_form = (strstr(ctype, "application/x-www-form-urlencoded") != NULL);
+
+    char title[128] = { 0 };
+    char src_url[256] = { 0 };
+    char *text = (char *)hal_psram_alloc(req->content_len + 1U);
+    if (!text) {
+        hal_psram_free(body);
+        send_json_status(req, "500 Internal Server Error", "{\"error\":\"PSRAM 内存不足\"}");
+        return ESP_OK;
+    }
+    text[0] = '\0';
+    if (is_form) {
+        extract_form_field(body, "title", title, sizeof(title));
+        extract_form_field(body, "url", src_url, sizeof(src_url));
+        extract_form_field(body, "text", text, req->content_len + 1U);
+    } else {
+        extract_json_field(body, "title", title, sizeof(title));
+        extract_json_field(body, "url", src_url, sizeof(src_url));
+        extract_json_field(body, "text", text, req->content_len + 1U);
+    }
+    hal_psram_free(body);
+
+    if (!text[0]) {
+        hal_psram_free(text);
+        send_json_status(req, "400 Bad Request", "{\"error\":\"剪藏正文不能为空\"}");
+        return ESP_OK;
+    }
+
+    // 折叠 CRLF 并清理非换行控制字符 / Fold CRLF to LF and strip control characters
+    size_t w = 0;
+    for (size_t i = 0; text[i]; ++i) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == '\r') {
+            if (text[i + 1] != '\n') text[w++] = '\n';
+        } else if (c == '\n' || c == '\t' || c >= 0x20U) {
+            text[w++] = (char)c;
+        }
+    }
+    text[w] = '\0';
+
+    char fname[96], full_path[256], part_path[264];
+    sanitize_clip_filename(title, fname, sizeof(fname));
+    (void)mkdir("/sdcard/Books", 0777);
+    snprintf(full_path, sizeof(full_path), "/sdcard/Books/%s", fname);
+    snprintf(part_path, sizeof(part_path), "%s.part", full_path);
+
+    FILE *fw = fopen(part_path, "wb");
+    if (!fw) {
+        hal_psram_free(text);
+        send_json_status(req, "500 Internal Server Error", "{\"error\":\"无法写入 TF 卡 /Books 目录\"}");
+        return ESP_OK;
+    }
+    if (title[0]) fprintf(fw, "%s\n", title);
+    if (src_url[0]) fprintf(fw, "来源：%s\n\n", src_url);
+    else if (title[0]) fprintf(fw, "\n");
+    size_t wrote = fwrite(text, 1, w, fw);
+    fclose(fw);
+    hal_psram_free(text);
+
+    if (wrote != w) {
+        unlink(part_path);
+        send_json_status(req, "500 Internal Server Error", "{\"error\":\"存储空间不足\"}");
+        return ESP_OK;
+    }
+    unlink(full_path);
+    if (rename(part_path, full_path) != 0) {
+        unlink(part_path);
+        send_json_status(req, "500 Internal Server Error", "{\"error\":\"保存剪藏文件失败\"}");
+        return ESP_OK;
+    }
+
+    char done_msg[128];
+    snprintf(done_msg, sizeof(done_msg), "✓ 已剪藏存书《%s》", fname);
+    touch_activity(done_msg);
+
+    if (is_form) {
+        httpd_resp_set_type(req, "text/html; charset=utf-8");
+        char html[320];
+        snprintf(html, sizeof(html),
+                 "<!doctype html><meta charset=utf-8><title>已剪藏</title>"
+                 "<h3>✓ 已保存至小纸 Pico 书架</h3><p>%s</p>", fname);
+        httpd_resp_sendstr(req, html);
+    } else {
+        httpd_resp_set_type(req, "application/json; charset=utf-8");
+        char esc_f[160], resp[224];
+        json_escape(fname, esc_f, sizeof(esc_f));
+        snprintf(resp, sizeof(resp), "{\"ok\":true,\"file\":\"%s\"}", esc_f);
+        httpd_resp_sendstr(req, resp);
+    }
+    return ESP_OK;
+}
+
+static void start_mdns_service(void) {
+    if (s_mdns_started) return;
+    if (mdns_init() != ESP_OK) {
+        ESP_LOGW(TAG, "mDNS init failed (continuing with IP URL)");
+        return;
+    }
+    (void)mdns_hostname_set("picopure");
+    (void)mdns_instance_name_set("PicoPure Reader");
+    mdns_txt_item_t txt[] = {
+        { "device", "ReadPico" },
+        { "fw",     "PicoPure" },
+        { "pin",    s_pin_required ? "1" : "0" },
+    };
+    (void)mdns_service_add("PicoPure", "_http", "_tcp", 80, txt, sizeof(txt) / sizeof(txt[0]));
+    s_mdns_started = true;
+    ESP_LOGI(TAG, "mDNS started: http://picopure.local");
+}
+
+static void stop_mdns_service(void) {
+    if (!s_mdns_started) return;
+    mdns_free();
+    s_mdns_started = false;
+}
+
 static bool start_http_server(void) {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 16;
+    cfg.max_uri_handlers = 24;
     cfg.stack_size       = 12288;
     cfg.lru_purge_enable = true;
     if (httpd_start(&s_httpd, &cfg) != ESP_OK) return false;
 
     static const httpd_uri_t uris[] = {
-        { .uri = "/",                 .method = HTTP_GET,  .handler = handle_index },
-        { .uri = "/api/list",         .method = HTTP_GET,  .handler = handle_api_list },
-        { .uri = "/api/upload",       .method = HTTP_POST, .handler = handle_api_upload },
-        { .uri = "/api/mkdir",        .method = HTTP_POST, .handler = handle_api_mkdir },
-        { .uri = "/api/rename",       .method = HTTP_POST, .handler = handle_api_rename },
-        { .uri = "/api/delete",       .method = HTTP_POST, .handler = handle_api_delete },
-        { .uri = "/api/clippings",    .method = HTTP_GET,  .handler = handle_api_clippings },
-        { .uri = "/api/reading_data", .method = HTTP_GET,  .handler = handle_api_reading_data },
-        { .uri = "/api/wifi_list",    .method = HTTP_GET,  .handler = handle_api_wifi_list },
-        { .uri = "/api/wifi_scan",    .method = HTTP_GET,  .handler = handle_api_wifi_scan },
-        { .uri = "/api/wifi_config",  .method = HTTP_POST, .handler = handle_api_wifi_config },
-        { .uri = "/api/wifi_delete",  .method = HTTP_POST, .handler = handle_api_wifi_delete },
+        { .uri = "/",                 .method = HTTP_GET,     .handler = handle_index },
+        { .uri = "/api/auth",         .method = HTTP_POST,    .handler = handle_api_auth },
+        { .uri = "/api/time",         .method = HTTP_POST,    .handler = handle_api_time },
+        { .uri = "/api/ota",          .method = HTTP_POST,    .handler = handle_api_ota },
+        { .uri = "/api/webclip",      .method = HTTP_OPTIONS, .handler = handle_api_webclip_options },
+        { .uri = "/api/webclip",      .method = HTTP_POST,    .handler = handle_api_webclip },
+        { .uri = "/api/list",         .method = HTTP_GET,     .handler = handle_api_list },
+        { .uri = "/api/upload",       .method = HTTP_POST,    .handler = handle_api_upload },
+        { .uri = "/api/mkdir",        .method = HTTP_POST,    .handler = handle_api_mkdir },
+        { .uri = "/api/rename",       .method = HTTP_POST,    .handler = handle_api_rename },
+        { .uri = "/api/delete",       .method = HTTP_POST,    .handler = handle_api_delete },
+        { .uri = "/api/clippings",    .method = HTTP_GET,     .handler = handle_api_clippings },
+        { .uri = "/api/reading_data", .method = HTTP_GET,     .handler = handle_api_reading_data },
+        { .uri = "/api/wifi_list",    .method = HTTP_GET,     .handler = handle_api_wifi_list },
+        { .uri = "/api/wifi_scan",    .method = HTTP_GET,     .handler = handle_api_wifi_scan },
+        { .uri = "/api/wifi_config",  .method = HTTP_POST,    .handler = handle_api_wifi_config },
+        { .uri = "/api/wifi_delete",  .method = HTTP_POST,    .handler = handle_api_wifi_delete },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); ++i) {
         (void)httpd_register_uri_handler(s_httpd, &uris[i]);
@@ -922,6 +1424,10 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
     s_active_ssid[0]  = '\0';
     s_sta_ip[0]       = '\0';
     s_portal_is_sta   = false;
+    s_pin_fail_cnt    = 0;
+    s_pin_lockout_ms  = 0;
+    uint32_t rnd_pin  = esp_random() % 1000000U;
+    snprintf(s_session_pin, sizeof(s_session_pin), "%06lu", (unsigned long)rnd_pin);
     load_wifi_credentials(&s_wifi_store);
 
     wifi_init_config_t wcfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -1029,6 +1535,7 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
         return false;
     }
 
+    start_mdns_service();
     s_portal_up = true;
     if (connected_sta) {
         char ok_msg[128];
@@ -1074,6 +1581,7 @@ bool pp_portal_impl_poll(uint32_t *out_idle_remain_sec, char *out_status, size_t
 
 void pp_portal_impl_stop(void) {
     if (!s_portal_up) return;
+    stop_mdns_service();
     if (s_httpd) {
         (void)httpd_stop(s_httpd);
         s_httpd = NULL;
@@ -1086,5 +1594,6 @@ void pp_portal_impl_stop(void) {
     s_portal_is_sta   = false;
     s_scan_busy       = false;
     s_cached_scan_cnt = 0;
-    ESP_LOGI(TAG, "Portal stopped; Wi-Fi RF powered down and memory reclaimed");
+    s_session_pin[0]  = '\0';
+    ESP_LOGI(TAG, "Portal stopped; Wi-Fi RF & mDNS powered down and memory reclaimed");
 }

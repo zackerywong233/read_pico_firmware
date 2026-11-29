@@ -67,6 +67,14 @@ typedef struct {
     char     label[64];
 } pp_jump_anchor_t;
 
+/// 本章关键词搜索命中条目 / Chapter keyword search hit entry
+typedef struct {
+    uint32_t spine_index;
+    uint16_t block_index;
+    uint32_t offset;                   ///< 流式格式为文件字节偏移；结构化格式为块内码点偏移
+    char     snippet[96];              ///< 命中上下文摘录（UTF-8） / Context snippet
+} pp_search_hit_t;
+
 /// 当前打开书籍会话句柄 / Active open book session
 typedef struct pp_book_doc pp_book_doc_t;
 
@@ -142,6 +150,18 @@ bool pp_book_step_pages(pp_book_doc_t *doc, int delta_pages,
                         uint16_t canvas_w, uint16_t canvas_h,
                         const pp_config_t *cfg, pp_jump_anchor_t *out_undo,
                         pp_typeset_page_t *out_page);
+
+/// 按全书百分比（0..100）直接跳转位置（菜单态底部进度条点按直跳），自动保存 Jump Back 锚点。
+/// Jump directly to a 0..100% progress position (interactive progress bar seek) with Jump-Back undo.
+bool pp_book_jump_percent(pp_book_doc_t *doc, uint8_t pct,
+                          uint16_t canvas_w, uint16_t canvas_h,
+                          const pp_config_t *cfg, pp_jump_anchor_t *out_undo,
+                          pp_typeset_page_t *out_page);
+
+/// 在当前已载入章节/流窗口内做零堆分配大小写不敏感关键词检索，返回命中条数。
+/// Search the currently loaded chapter/window blocks case-insensitively without heap churn.
+int pp_book_search_chapter(const pp_book_doc_t *doc, const char *query_utf8,
+                           pp_search_hit_t *out_hits, int max_hits);
 
 /// 一键撤回至跳转前保存的 Jump Back 锚点。
 /// Restore the book position from a saved Jump-Back anchor.

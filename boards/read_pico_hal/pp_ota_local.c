@@ -26,6 +26,15 @@ bool pp_ota_impl_apply(const char *bin_path, char *err_buf, size_t err_cap) {
     if (err_buf && err_cap) err_buf[0] = '\0';
     if (!bin_path || !bin_path[0]) return false;
 
+    // 底层 OTA 低电护航：未充电且电量 <30% 时禁止擦写闪存，防止升级半途掉电变砖。
+    // Hardware-level low-battery OTA gate: block flash writes below 30% SOC when unplugged.
+    hal_pmu_status_t pmu;
+    if (hal_pmu_get_status(&pmu) && !pmu.is_charging &&
+        pmu.battery_percent > 0 && pmu.battery_percent < 30U) {
+        if (err_buf) snprintf(err_buf, err_cap, "电量低于 30%%，请先充电");
+        return false;
+    }
+
     FILE *fp = fopen(bin_path, "rb");
     if (!fp) {
         if (err_buf) snprintf(err_buf, err_cap, "未找到 update.bin");

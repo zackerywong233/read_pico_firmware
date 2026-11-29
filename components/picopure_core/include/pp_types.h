@@ -116,8 +116,28 @@ typedef enum {
     PP_SLEEP_POEM_SOLAR      = 2,      ///< 诗词节气静读页 / Classical poem & date card
     PP_SLEEP_CUSTOM_PNG      = 3,      ///< 定格页叠加 /Lockscreen 透明 PNG 图层 / Custom PNG overlay
     PP_SLEEP_READING_HEATMAP = 4,      ///< 26 周阅读热力图与连续打卡锁屏 / 26-week reading heatmap & streak
+    PP_SLEEP_DARK_VERTICAL   = 5,      ///< 黑底竖排大字书名函套锁屏 / Dark full-screen vertical title card
+    PP_SLEEP_WALLPAPER_CYCLE = 6,      ///< /sdcard/wallpapers/ 多图轮播锁屏 / Rotating SD wallpapers folder
 } pp_sleep_style_t;
-#define PP_SLEEP_STYLE_COUNT 5
+#define PP_SLEEP_STYLE_COUNT 7
+
+/// 休眠电源行为档位 / Sleep power behavior mode
+typedef enum {
+    PP_SLEEP_POWER_HYBRID = 0,         ///< 两级阶梯：30 分钟内瞬醒，超时自动转零功耗断电 / Hybrid light->deep
+    PP_SLEEP_POWER_LIGHT  = 1,         ///< 快速睡眠：常驻浅睡，电源键毫秒级回到原页 / Fast light sleep
+    PP_SLEEP_POWER_DEEP   = 2,         ///< 深度关机：锁屏即断电，长待机零耗电 / Immediate deep power-down
+} pp_sleep_power_mode_t;
+#define PP_SLEEP_POWER_MODE_COUNT 3
+
+/// 书架多维排序模式 / Bookshelf sort order
+typedef enum {
+    PP_LIB_SORT_STATUS   = 0,          ///< 默认状态分组（文件夹/在读/未读/已读完/内置） / Status-grouped
+    PP_LIB_SORT_RECENT   = 1,          ///< 最近阅读时间倒序 / Most recently read first
+    PP_LIB_SORT_PROGRESS = 2,          ///< 阅读进度百分比倒序 / Reading progress descending
+    PP_LIB_SORT_ADDED    = 3,          ///< 添加/修改时间倒序 / File modification time descending
+    PP_LIB_SORT_TITLE    = 4,          ///< 书名升序 / Title ascending
+} pp_lib_sort_mode_t;
+#define PP_LIB_SORT_COUNT 5
 
 /// 中文排版增强总档位（设置页第 3 项一键切换） / CJK enhancement level
 typedef enum {
@@ -136,6 +156,18 @@ typedef struct {
     uint8_t           gc16_every_n_pages;  ///< 5 / 10 / 20 / 0(仅换章)
     uint8_t           sleep_timeout_min;   ///< 5 / 15 / 30 / 0(关闭)
     uint8_t           sleep_screen_style;  ///< pp_sleep_style_t
+    uint8_t           sleep_power_mode;    ///< pp_sleep_power_mode_t
+    bool              boot_anim_enabled;   ///< 开屏水墨短过渡动画开关 / Boot ink transition switch
+    bool              dark_mode;           ///< 深色反色阅读模式 / Inverted dark display mode
+    bool              gray8_fast_mode;     ///< 8 灰阶 30 相速刷波形 / Fast 8-gray 30-phase waveform
+    bool              power_key_page_turn; ///< 阅读页短按右侧电源键翻下一页 / Power key turns page in reader
+    bool              cbz_rtl_manga;       ///< CBZ 日漫左翻方向（左点下页、右点上页） / CBZ manga RTL paging
+    bool              charge_led_enabled;  ///< CW32L010 充电指示灯开关（默认开启） / PMU charging LED switch
+    bool              wifi_pin_required;   ///< 无线传书 6 位随机配对码保护（默认关闭） / Wi-Fi portal 6-digit PIN guard
+    bool              auto_rotate;         ///< SC7A20H 自动横竖屏旋转（默认关闭零耗电） / Accelerometer auto-rotate
+    int16_t           tz_offset_min;       ///< 本地时区偏移分钟数（默认 +480 东八区） / Local timezone offset in min
+    uint8_t           lib_sort_mode;       ///< pp_lib_sort_mode_t
+    uint16_t          wallpaper_index;     ///< /sdcard/wallpapers/ 轮播序号 / Wallpaper rotation index
     uint8_t           cjk_enhance_mode;    ///< pp_cjk_mode_t
     int8_t            active_preset;       ///< 0..2 或 -1(自定义微调)
     pp_reader_style_t style;
