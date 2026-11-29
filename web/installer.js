@@ -26,14 +26,17 @@ export const READ_PICO_USB_FILTERS = [
 // 与 partitions.csv 严格对齐的分区偏移常量
 export const NVS_PARTITION_OFFSET    = 0x9000;
 export const NVS_PARTITION_END       = 0xf000;
+export const OTADATA_PARTITION_END   = 0x11000;
 export const ASSETS_PARTITION_OFFSET = 0x620000;
 export const LFS_STATE_OFFSET        = 0x820000;
 export const READ_PICO_FLASH_BYTES   = 16 * 1024 * 1024;
+export const FLASH_SECTOR_BYTES      = 0x1000;
+export const SPARSE_FF_SKIP_MIN_BYTES = 16 * 1024;
 
 const state = {
   manifest: null,
   firmwareUrl: "./pico-os-merged.bin",
-  firmwareVersion: "v2.1.4",
+  firmwareVersion: "v2.1.5",
   installMode: "clean_erase", // "clean_erase" | "keep_settings"
   port: null,
   transport: null,
@@ -466,6 +469,63 @@ async function downloadFirmwareWithProgress(url) {
   return merged;
 }
 
+function isAllFFRange(buf, start, end) {
+  for (let i = start; i < end; i++) {
+    if (buf[i] !== 0xff) return false;
+  }
+  return true;
+}
+
+// 按 4KB Flash 扇区拆分稀疏有效段，跳过 >=16KB 的连续 0xFF 空白填充区。
+// 防止 0x120000..0x620000 之间 5MB 空白 0xFF 被 zlib 压入单个 16KB 数据包，导致 ESP32-S3 Stub 在 42% 处同步擦写超时卡死。
+// Split a padded flash slice into 4KB-aligned non-0xFF segments (skipping >=16KB all-0xFF runs)
+// so zlib never packs 5MB of blank 0xFF into one 16KB FLASH_DEFL_DATA packet that stalls the ESP32-S3 stub.
+export function splitSparseFlashSegments(
+  sliceBytes,
+  baseAddress,
+  labelPrefix = "固件段",
+  minSkipBytes = SPARSE_FF_SKIP_MIN_BYTES
+) {
+  const segments = [];
+  const totalLen = sliceBytes.byteLength;
+  let runStart = -1;
+  let ffRunStart = -1;
+
+  for (let pos = 0; pos < totalLen; pos += FLASH_SECTOR_BYTES) {
+    const secEnd = Math.min(pos + FLASH_SECTOR_BYTES, totalLen);
+    if (isAllFFRange(sliceBytes, pos, secEnd)) {
+      if (ffRunStart < 0) ffRunStart = pos;
+      if (runStart >= 0 && secEnd - ffRunStart >= minSkipBytes) {
+        const addr = baseAddress + runStart;
+        segments.push({
+          label: `${labelPrefix} (0x${addr.toString(16)})`,
+          address: addr,
+          bytes: sliceBytes.subarray(runStart, ffRunStart),
+        });
+        runStart = -1;
+      }
+    } else {
+      if (runStart < 0) runStart = pos;
+      ffRunStart = -1;
+    }
+  }
+
+  if (runStart >= 0) {
+    const endPos =
+      ffRunStart >= 0 && totalLen - ffRunStart >= minSkipBytes ? ffRunStart : totalLen;
+    if (endPos > runStart) {
+      const addr = baseAddress + runStart;
+      segments.push({
+        label: `${labelPrefix} (0x${addr.toString(16)})`,
+        address: addr,
+        bytes: sliceBytes.subarray(runStart, endPos),
+      });
+    }
+  }
+
+  return segments;
+}
+
 export function buildFlashSegments(mergedBytes, installMode) {
   if (!(mergedBytes instanceof Uint8Array) || mergedBytes.byteLength < ASSETS_PARTITION_OFFSET + 0x1000) {
     throw new Error("固件镜像不完整（缺少内置资产分区），已中止写入");
@@ -475,29 +535,45 @@ export function buildFlashSegments(mergedBytes, installMode) {
   }
 
   if (installMode === "clean_erase") {
-    return [
-      {
-        label: "完整镜像 (引导 + 分区表 + 墨简主程序 + 内置字库)",
-        address: 0x0,
-        bytes: mergedBytes,
-      },
-    ];
+    // 全片擦除后整片 Flash 已为 0xFF，仅写入非空有效段（跳过 ota_0 尾部与 ota_1 约 5MB 空白填充）
+    const sparse = splitSparseFlashSegments(mergedBytes, 0x0, "完整镜像段");
+    return sparse.length > 0
+      ? sparse
+      : [
+          {
+            label: "完整镜像 (引导 + 分区表 + 墨简主程序 + 内置字库)",
+            address: 0x0,
+            bytes: mergedBytes,
+          },
+        ];
   }
 
-  // 保留设置升级：跳过 NVS (0x9000..0xF000)，且不触碰 0x820000+ 的 lfs_state
+  // 保留设置升级：跳过 NVS (0x9000..0xF000)，显式写入 otadata (0xF000..0x11000) 重置回 ota_0，
+  // 跳过主程序与 assets 之间的 5MB 空白 0xFF，且绝不触碰 0x820000+ 的 lfs_state。
   const endLimit = Math.min(mergedBytes.byteLength, LFS_STATE_OFFSET);
-  return [
+  const segments = [
+    ...splitSparseFlashSegments(
+      mergedBytes.subarray(0x0, NVS_PARTITION_OFFSET),
+      0x0,
+      "引导与分区表"
+    ),
     {
-      label: "引导与分区表 (0x0000..0x9000)",
-      address: 0x0,
-      bytes: mergedBytes.subarray(0x0, NVS_PARTITION_OFFSET),
-    },
-    {
-      label: "主程序与内置资产 (跳过 NVS 与 lfs_state)",
+      label: "OTA 引导槽重置 (0x00F000..0x011000)",
       address: NVS_PARTITION_END,
-      bytes: mergedBytes.subarray(NVS_PARTITION_END, endLimit),
+      bytes: mergedBytes.subarray(NVS_PARTITION_END, OTADATA_PARTITION_END),
     },
+    ...splitSparseFlashSegments(
+      mergedBytes.subarray(OTADATA_PARTITION_END, ASSETS_PARTITION_OFFSET),
+      OTADATA_PARTITION_END,
+      "墨简主程序"
+    ),
+    ...splitSparseFlashSegments(
+      mergedBytes.subarray(ASSETS_PARTITION_OFFSET, endLimit),
+      ASSETS_PARTITION_OFFSET,
+      "内置资产分区"
+    ),
   ];
+  return segments;
 }
 
 async function startFirmwareFlash() {
@@ -542,6 +618,13 @@ async function startFirmwareFlash() {
     }
 
     const totalWriteBytes = segments.reduce((acc, s) => acc + s.bytes.byteLength, 0);
+    const skippedBytes = Math.max(0, mergedBytes.byteLength - totalWriteBytes);
+    appendLog(
+      `分段写入 ${segments.length} 个有效数据段（有效 ${(totalWriteBytes / (1024 * 1024)).toFixed(2)} MB，已跳过 ${(skippedBytes / (1024 * 1024)).toFixed(2)} MB 空白 0xFF 填充）：` +
+        segments
+          .map((s) => `0x${s.address.toString(16)}(${Math.round(s.bytes.byteLength / 1024)}KB)`)
+          .join(" / ")
+    );
     const segSizes = segments.map((s) => s.bytes.byteLength);
     const fileArray = segments.map((s) => ({
       address: s.address,

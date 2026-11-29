@@ -1,5 +1,10 @@
 # 版本变更 / Changelog
 
+## v2.1.5 · 墨简 (PicoPure) · 2026-11-30
+
+- **USB U 盘与浏览器刷机可靠性**：修复 USB MSC 退出后的 TinyUSB/SDMMC 清理与内部 USB PHY 恢复；等待本地 SD 卡操作完成后再交给电脑，避免并发访问。浏览器刷机改为跳过长段 `0xFF` 空白并按有效 Flash 区间分段写入，保留设置模式显式重置 OTA 引导槽，避免擦写空白区导致超时。
+  **USB MSC and browser flashing reliability**: clean up TinyUSB/SDMMC state and restore the internal USB PHY on exit; wait for local SD operations before handing the card to the host. The browser flasher now skips long `0xFF` gaps and writes valid Flash ranges separately, while explicitly resetting OTA metadata in keep-settings mode to avoid timeouts on blank regions.
+
 ## v2.1.4 · 墨简 (PicoPure) · 2026-11-29
 
 - **全链路流畅度与刷屏响应深度优化**：

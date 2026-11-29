@@ -2382,7 +2382,7 @@ static void render_view_wifi_transfer(pp_canvas_t *c) {
 
 static void render_view_usb_msc(pp_canvas_t *c) {
     pp_canvas_clear(c);
-    draw_topbar(c, "USB U 盘传书模式", NULL);
+    draw_topbar(c, "◀ 退出 USB U 盘模式", NULL);
 
     int cy = c->height / 2 - 140;
     const char *h1 = "电脑端已挂载 MicroSD 卡盘符";
@@ -4078,7 +4078,7 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
     }
 
     if (s_app.view == PP_VIEW_USB_MSC) {
-        if (y >= ch / 2) {
+        if (y < topbar_height((uint16_t)ch) || y >= ch / 2) {
             stop_usb_msc_view();
         }
         return;

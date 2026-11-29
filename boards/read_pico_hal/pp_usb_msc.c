@@ -19,14 +19,18 @@
 
 #include "driver/sdmmc_host.h"
 #include "esp_log.h"
+#include "esp_private/usb_phy.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "read_pico_board.h"
 #include "read_pico_sd.h"
+#include "sdkconfig.h"
 #include "sdmmc_cmd.h"
+#include "soc/soc_caps.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 #include "tinyusb_msc.h"
+#include "tusb.h"
 
 static const char *TAG = "pp_msc";
 
@@ -34,9 +38,43 @@ static const char *TAG = "pp_msc";
 #define PP_SD_PIN_CMD GPIO_NUM_42
 #define PP_SD_PIN_D0  GPIO_NUM_44
 
-static sdmmc_card_t               *s_msc_card = NULL;
-static tinyusb_msc_storage_handle_t s_msc_hdl = NULL;
-static bool                        s_msc_on   = false;
+static sdmmc_card_t                 *s_msc_card = NULL;
+static tinyusb_msc_storage_handle_t  s_msc_hdl  = NULL;
+static usb_phy_handle_t              s_jtag_phy = NULL;
+static bool                          s_msc_on   = false;
+
+// 切换 USB PHY 归属时静默/恢复 USB-Serial-JTAG 日志输出，避免 PHY 移交 OTG 后日志写满 TX FIFO 阻塞界面。
+// Silence console logs while USB-OTG owns the shared internal PHY so USB-Serial-JTAG TX FIFO never stalls UI tasks.
+static void silence_console_for_usb_otg(void) {
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    esp_log_level_set("*", ESP_LOG_NONE);
+#endif
+}
+
+static void restore_usb_serial_jtag_and_logs(void) {
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+    if (!s_jtag_phy) {
+        usb_phy_config_t jtag_cfg = {
+            .controller = USB_PHY_CTRL_SERIAL_JTAG,
+            .target     = USB_PHY_TARGET_INT,
+        };
+        (void)usb_new_phy(&jtag_cfg, &s_jtag_phy);
+    }
+#endif
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    esp_log_level_set("*", (esp_log_level_t)CONFIG_LOG_DEFAULT_LEVEL);
+    esp_log_level_set("epdiy", ESP_LOG_WARN);
+#endif
+}
+
+static void release_saved_jtag_phy(void) {
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+    if (s_jtag_phy) {
+        (void)usb_del_phy(s_jtag_phy);
+        s_jtag_phy = NULL;
+    }
+#endif
+}
 
 static sdmmc_card_t *init_raw_sdmmc_card(void) {
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
@@ -87,22 +125,34 @@ bool pp_msc_impl_start(void) {
     read_pico_i2c_unlock();
     if (!sd_ok) return false;
 
-    // 1. 先同步卸载本地 FATFS 挂载，确保本地与电脑主机互斥访问扇区。
-    // 1. Sync & unmount local FATFS first so host PC and MCU never touch sectors concurrently.
-    read_pico_i2c_lock();
-    (void)read_pico_sd_sync();
-    read_pico_i2c_unlock();
+    // 1. 先同步卸载本地 FATFS 挂载，若后台探测仍在运行则等待完成，确保主机与 MCU 互斥访问扇区。
+    // 1. Sync & unmount local FATFS first (waiting if an async probe is in flight) for exclusive sector ownership.
+    esp_err_t sync_err = ESP_ERR_NOT_FINISHED;
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        read_pico_i2c_lock();
+        sync_err = read_pico_sd_sync();
+        read_pico_i2c_unlock();
+        if (sync_err != ESP_ERR_NOT_FINISHED) break;
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    if (sync_err != ESP_OK) {
+        ESP_LOGW(TAG, "Local SD unmount busy (%s), aborting USB MSC start", esp_err_to_name(sync_err));
+        return false;
+    }
 
     // 2. 初始化原始 1-bit SDMMC 卡句柄。
+    // 2. Initialize raw 1-bit SDMMC card handle for block-level MSC access.
     s_msc_card = init_raw_sdmmc_card();
     if (!s_msc_card) {
         ESP_LOGE(TAG, "Raw SDMMC init for USB MSC failed");
         return false;
     }
 
-    // 3. 注册 TinyUSB MSC SDMMC 存储实例并安装 TinyUSB 驱动栈。
+    // 3. 注册 TinyUSB MSC SDMMC 存储实例（显式指定挂载至 USB 主机）。
+    // 3. Register SDMMC storage LUN explicitly exposed to USB host.
     const tinyusb_msc_storage_config_t storage_cfg = {
         .medium.card = s_msc_card,
+        .mount_point = TINYUSB_MSC_STORAGE_MOUNT_USB,
     };
     if (tinyusb_msc_new_storage_sdmmc(&storage_cfg, &s_msc_hdl) != ESP_OK) {
         (void)sdmmc_host_deinit();
@@ -111,34 +161,69 @@ bool pp_msc_impl_start(void) {
         return false;
     }
 
+    // 4. 在将共享内部 USB PHY (GPIO19/20) 移交给 TinyUSB OTG 之前，先静默 USB-Serial-JTAG 日志并释放已恢复的 JTAG PHY。
+    // 4. Silence USB-Serial-JTAG logs & release saved JTAG PHY before handing GPIO19/20 to TinyUSB OTG.
+    silence_console_for_usb_otg();
+    release_saved_jtag_phy();
+
     const tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG();
     if (tinyusb_driver_install(&tusb_cfg) != ESP_OK) {
         (void)tinyusb_msc_delete_storage(s_msc_hdl);
         s_msc_hdl = NULL;
+        (void)tinyusb_msc_uninstall_driver();
         (void)sdmmc_host_deinit();
         free(s_msc_card);
         s_msc_card = NULL;
+        restore_usb_serial_jtag_and_logs();
         return false;
     }
 
     s_msc_on = true;
-    ESP_LOGI(TAG, "TinyUSB MSC started");
     return true;
 }
 
 void pp_msc_impl_stop(void) {
     if (!s_msc_on) return;
+
+    // 1. 先断开 USB D+ 上拉，通知电脑主机立即脱机并停止后续 SCSI 读写请求。
+    // 1. Soft-disconnect USB D+ pull-up first so the host stops sending new SCSI requests.
+    (void)tud_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(120));
+
+    // 2. 等待在途异步写入排空后删除 LUN 存储实例（避免 ESP_ERR_INVALID_STATE 强行释放卡片导致卡死）。
+    // 2. Drain any in-flight deferred writes before deleting the LUN storage handle.
+    if (s_msc_hdl) {
+        for (int attempt = 0; attempt < 40; ++attempt) {
+            if (tinyusb_msc_delete_storage(s_msc_hdl) == ESP_OK) {
+                s_msc_hdl = NULL;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(25));
+        }
+    }
+
+    // 3. 停止 TinyUSB 任务与 USB OTG 中断并释放 OTG PHY，随后彻底卸载 MSC 驱动层。
+    // 3. Uninstall TinyUSB driver (stops tusb_task & OTG PHY), then finish MSC driver teardown.
+    (void)tinyusb_driver_uninstall();
     if (s_msc_hdl) {
         (void)tinyusb_msc_delete_storage(s_msc_hdl);
         s_msc_hdl = NULL;
     }
-    (void)tinyusb_driver_uninstall();
+    (void)tinyusb_msc_uninstall_driver();
+
+    // 4. 释放 SDMMC 控制器，供退出后本地 FATFS 重新挂载。
+    // 4. Release SDMMC host & card so local FATFS can remount /sdcard cleanly.
     if (s_msc_card) {
         (void)sdmmc_host_deinit();
         free(s_msc_card);
         s_msc_card = NULL;
     }
+
     s_msc_on = false;
+
+    // 5. 将内部 USB PHY 切回 USB-Serial-JTAG 并恢复日志输出，确保退出 U 盘后无需硬重启即可再次连接串口/刷机。
+    // 5. Re-attach internal USB PHY back to USB-Serial-JTAG and restore logs so serial/flashing works without reboot.
+    restore_usb_serial_jtag_and_logs();
     ESP_LOGI(TAG, "TinyUSB MSC stopped");
 }
 
