@@ -17,11 +17,15 @@
 
 #define KB(n) ((size_t)(n) * 1024U)
 
-#define PP_FONT_STREAM_BYTES   KB(1536)
-#define PP_GLYPH_LRU_BYTES     KB(1024)
-#define PP_CHAPTER_TEXT_BYTES  KB(768)
-#define PP_EPUB_INFLATE_BYTES  KB(512)
-#define PP_IMAGE_DECODE_BYTES  KB(512)
+// 真机 8MB Octal PSRAM 总预算：epdiy (~1.62MB) + 逻辑画布 (0.41MB) + 内置字库 (1.08MB)
+// + 静态池 (3.56MB，含 1.25MB 双区字形池) + 应用态/字码表 (~0.22MB) ≈ 6.89MB，保留 ~1.1MB 弹性余量。
+// Real 8MB Octal PSRAM budget: epdiy (~1.62MB) + canvas (0.41MB) + builtin font (1.08MB)
+// + static arenas (3.56MB incl. 1.25MB dual-bank glyph cache) + app/tables (~0.22MB) ~= 6.89MB.
+#define PP_FONT_STREAM_BYTES   KB(1024)
+#define PP_GLYPH_LRU_BYTES     KB(1280)
+#define PP_CHAPTER_TEXT_BYTES  KB(512)
+#define PP_EPUB_INFLATE_BYTES  KB(384)
+#define PP_IMAGE_DECODE_BYTES  KB(448)
 
 static uint8_t *s_backing_block = NULL;
 

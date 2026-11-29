@@ -103,6 +103,8 @@ typedef struct {
     uint8_t       *orig_loca_copy;     ///< 常驻的原始 loca 表副本 / Resident original loca table
     uint32_t       synth_loca_off;     ///< 合成缓冲内可补丁 loca 偏移 / Patched loca offset in buf
     uint32_t       synth_glyf_off;     ///< 合成缓冲内 32KB 临时字形槽偏移 / Scratch glyf offset in buf
+    int            ascent_raw;         ///< 缓存的字体原始上行高度 / Cached raw font ascent
+    float          scale_per_px;       ///< 缓存的 1px 对应缩放因子 / Cached 1px scale factor
     stbtt_fontinfo info;
 } pp_font_slot_t;
 
@@ -122,14 +124,17 @@ static bool           s_ui_follow   = false;
 static pp_font_entry_t s_entries[PP_MAX_FONT_FACES];
 static int             s_entry_count = 0;
 
-/* ---- 2MB 4bpp 字形位图环形哈希缓存池 / 2MB 4bpp Glyph Bitmap Cache ---- */
+/* ---- 双区乒乓 2-Way 组相联 4bpp 字形缓存与字宽缓存 / Dual-Bank 2-Way Glyph & Advance Cache ---- */
 
-#define GLYPH_HASH_BUCKETS 4096U
+#define GLYPH_HASH_SETS    2048U
+#define GLYPH_HASH_WAYS    2U
+#define GLYPH_HASH_BUCKETS (GLYPH_HASH_SETS * GLYPH_HASH_WAYS)
+#define ADV_CACHE_BUCKETS  2048U
 #define RASTER_PLANE_BYTES (128U * 128U)
 
 typedef struct {
     uint32_t codepoint;
-    uint8_t  slot_id;
+    uint8_t  role_key;
     uint8_t  size_px;
     uint8_t  weight;
     uint8_t  contrast;
@@ -138,18 +143,41 @@ typedef struct {
     uint8_t  width;
     uint8_t  height;
     uint8_t  advance_x;
-    uint8_t  pad;
+    uint8_t  bank;
     uint32_t data_offset;
     uint32_t generation;
 } glyph_cache_node_t;
 
+typedef struct {
+    uint32_t codepoint;
+    uint8_t  role_key;
+    uint8_t  size_px;
+    uint8_t  advance_x;
+    uint8_t  pad;
+    uint32_t generation;
+} adv_cache_node_t;
+
 static glyph_cache_node_t *s_hash_nodes     = NULL;
 static uint8_t            *s_pixel_pool     = NULL;
 static size_t              s_pixel_cap      = 0;
-static size_t              s_pixel_used     = 0;
-static uint32_t            s_cache_gen      = 1;
+static size_t              s_bank_cap       = 0;
+static size_t              s_bank_used[2]   = { 0, 0 };
+static uint32_t            s_bank_gen[2]    = { 1, 2 };
+static uint8_t             s_active_bank    = 0;
+static uint32_t            s_next_gen       = 3;
+static adv_cache_node_t    s_adv_cache[ADV_CACHE_BUCKETS];
+static uint32_t            s_adv_gen        = 1;
 static uint8_t            *s_raster_scratch = NULL; ///< 常驻 PSRAM 的 32KB 光栅化双平面工作区（零栈占用） / Persistent 32KB PSRAM raster scratch
 static uint8_t             s_gamma_lut[4][256];
+static uint8_t             s_div15_lut[256];
+
+static void cache_slot_vmetrics(pp_font_slot_t *slot) {
+    if (!slot) return;
+    int ascent = 0, descent = 0, line_gap = 0;
+    stbtt_GetFontVMetrics(&slot->info, &ascent, &descent, &line_gap);
+    slot->ascent_raw   = ascent;
+    slot->scale_per_px = stbtt_ScaleForPixelHeight(&slot->info, 1.0f);
+}
 
 static void build_gamma_luts(void) {
     const double gammas[3] = { 1.00, 0.80, 0.62 };
@@ -167,14 +195,29 @@ static void build_gamma_luts(void) {
         // Mode 3: crisp binary threshold for ghost-free DU page turns.
         s_gamma_lut[3][a] = (a >= 108) ? PP_GRAY_BLACK : PP_GRAY_WHITE;
     }
+    for (int v = 0; v < 256; ++v) {
+        int q = (v + 7) / 15;
+        s_div15_lut[v] = (uint8_t)(q > 15 ? 15 : q);
+    }
 }
 
 void pp_font_clear_glyph_cache(void) {
-    s_pixel_used = 0;
-    s_cache_gen++;
-    if (s_cache_gen == 0) {
+    s_bank_used[0] = 0;
+    s_bank_used[1] = 0;
+    s_active_bank  = 0;
+    if (s_next_gen >= 0xFFFFFFFCU) {
         if (s_hash_nodes) memset(s_hash_nodes, 0, sizeof(glyph_cache_node_t) * GLYPH_HASH_BUCKETS);
-        s_cache_gen = 1;
+        s_bank_gen[0] = 1;
+        s_bank_gen[1] = 2;
+        s_next_gen    = 3;
+    } else {
+        s_bank_gen[0] = s_next_gen++;
+        s_bank_gen[1] = s_next_gen++;
+    }
+    s_adv_gen++;
+    if (s_adv_gen == 0) {
+        memset(s_adv_cache, 0, sizeof(s_adv_cache));
+        s_adv_gen = 1;
     }
 }
 
@@ -340,6 +383,7 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
                 fclose(f);
                 int off = stbtt_GetFontOffsetForIndex(mem, face_index);
                 if (off >= 0 && stbtt_InitFont(&slot->info, mem, off)) {
+                    cache_slot_vmetrics(slot);
                     slot->buf = mem;
                     slot->buf_len = (size_t)fsize;
                     slot->owns_buf = true;
@@ -354,6 +398,7 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
             int off = stbtt_GetFontOffsetForIndex(arena_slice, face_index);
             if (off >= 0 && stbtt_InitFont(&slot->info, arena_slice, off)) {
                 fclose(f);
+                cache_slot_vmetrics(slot);
                 slot->buf = arena_slice;
                 slot->buf_len = (size_t)fsize;
                 slot->owns_buf = false;
@@ -413,6 +458,7 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
             }
             fclose(f);
             if (stbtt_InitFont(&slot->info, arena_slice, 0)) {
+                cache_slot_vmetrics(slot);
                 slot->buf = arena_slice;
                 slot->buf_len = cur;
                 slot->ready = true;
@@ -514,6 +560,10 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
         fclose(f);
         return false;
     }
+    cache_slot_vmetrics(slot);
+    // 为外置流式大字体配置 8KB stdio 读缓冲，降低 FATFS 512B 扇区随机读抖动。
+    // Attach an 8KB stdio buffer to streamed external fonts to reduce FATFS 512B sector churn.
+    (void)setvbuf(f, NULL, _IOFBF, 8192);
 
     slot->ready          = true;
     slot->streamed_glyf  = true;
@@ -663,9 +713,16 @@ bool pp_font_init(pp_psram_arenas_t *arenas) {
         memset(s_hash_nodes, 0, hash_bytes);
         s_pixel_pool = arenas->glyph_lru_pool + hash_bytes;
         s_pixel_cap  = arenas->glyph_lru_cap - hash_bytes;
+        s_bank_cap   = (s_pixel_cap / 2U) & ~3U;
     }
-    s_pixel_used = 0;
-    s_cache_gen  = 1;
+    memset(s_adv_cache, 0, sizeof(s_adv_cache));
+    s_adv_gen      = 1;
+    s_bank_used[0] = 0;
+    s_bank_used[1] = 0;
+    s_bank_gen[0]  = 1;
+    s_bank_gen[1]  = 2;
+    s_active_bank  = 0;
+    s_next_gen     = 3;
 
     if (!s_raster_scratch) {
         s_raster_scratch = (uint8_t *)hal_psram_alloc(2U * RASTER_PLANE_BYTES);
@@ -783,9 +840,18 @@ bool pp_font_select_body(const char *fonts_dir, const char *file_name, uint8_t f
 
     if (!fonts_dir || !fonts_dir[0]) return true;
 
-    // 将 2MB font_stream_pool 划分为主字体区 (1.3MB) 与二级 fallback.ttf 区 (700KB)。
-    // Partition the 2MB font_stream_pool into Primary (1.3MB) and Fallback (700KB).
-    size_t prim_cap = (s_stream_cap * 13U) / 20U;
+    // 先探测是否存在外置 fallback.ttf：无兜底字体时将整块 font_stream_pool 全额交给主字体。
+    // Probe optional fallback.ttf first; when absent, dedicate 100% of font_stream_pool to primary font.
+    char fb_path[PP_MAX_PATH];
+    snprintf(fb_path, sizeof(fb_path), "%s/fallback.ttf", fonts_dir);
+    bool has_fb = false;
+    FILE *fb_chk = fopen(fb_path, "rb");
+    if (fb_chk) {
+        has_fb = true;
+        fclose(fb_chk);
+    }
+
+    size_t prim_cap = has_fb ? ((s_stream_cap * 13U) / 20U) : s_stream_cap;
     size_t fb_cap   = s_stream_cap - prim_cap;
 
     bool primary_ok = true;
@@ -797,10 +863,8 @@ bool pp_font_select_body(const char *fonts_dir, const char *file_name, uint8_t f
     }
 
     // 探测可选外置全字集兜底字库 /sdcard/Fonts/fallback.ttf。
-    // Probe optional full-coverage CJK fallback font (/sdcard/Fonts/fallback.ttf).
-    if (s_stream_pool && fb_cap >= 128U * 1024U) {
-        char fb_path[PP_MAX_PATH];
-        snprintf(fb_path, sizeof(fb_path), "%s/fallback.ttf", fonts_dir);
+    // Load optional full-coverage CJK fallback font (/sdcard/Fonts/fallback.ttf) when present.
+    if (has_fb && s_stream_pool && fb_cap >= 128U * 1024U) {
         (void)load_slot_from_path(&s_slots[SLOT_FALLBACK], fb_path, 0,
                                   s_stream_pool + prim_cap, fb_cap, false);
     }
@@ -841,14 +905,16 @@ static slot_id_t resolve_slot_for_cp(pp_font_role_t role, uint32_t cp, int *out_
     return SLOT_BUILTIN;
 }
 
+static inline uint8_t role_to_cache_key(pp_font_role_t role) {
+    return (role == PP_FONT_ROLE_UI_FIXED && !s_ui_follow) ? 0U : 1U;
+}
+
 int pp_font_get_ascent(pp_font_role_t role, uint8_t font_size_px) {
     slot_id_t sid = (role == PP_FONT_ROLE_UI_FIXED && !s_ui_follow) ? SLOT_BUILTIN
         : (s_slots[SLOT_PRIMARY].ready ? SLOT_PRIMARY : SLOT_BUILTIN);
     if (!s_slots[sid].ready) return (font_size_px * 4) / 5;
-    float scale = stbtt_ScaleForPixelHeight(&s_slots[sid].info, (float)font_size_px);
-    int ascent = 0, descent = 0, line_gap = 0;
-    stbtt_GetFontVMetrics(&s_slots[sid].info, &ascent, &descent, &line_gap);
-    int px = (int)lroundf((float)ascent * scale);
+    float scale = s_slots[sid].scale_per_px * (float)font_size_px;
+    int px = (int)lroundf((float)s_slots[sid].ascent_raw * scale);
     return px > 0 ? px : (font_size_px * 4) / 5;
 }
 
@@ -858,32 +924,59 @@ static bool is_zero_width_cp(uint32_t cp) {
            cp == 0xFEFFU;
 }
 
+static inline uint32_t hash_adv_key(uint32_t cp, uint8_t rkey, uint8_t sz) {
+    uint32_t h = cp * 2654435761U;
+    h ^= ((uint32_t)rkey << 16) | (uint32_t)sz;
+    return h ^ (h >> 11);
+}
+
 int pp_font_measure_advance(pp_font_role_t role, uint8_t font_size_px, uint32_t codepoint) {
     if (is_zero_width_cp(codepoint)) return 0;
     if (codepoint == 0x3000U) return font_size_px; // 全角空格精确 1em / Fullwidth ideographic space
     if (codepoint == ' ') return (font_size_px * 33 + 50) / 100;
 
+    const uint8_t rkey = role_to_cache_key(role);
+    const uint32_t idx = hash_adv_key(codepoint, rkey, font_size_px) & (ADV_CACHE_BUCKETS - 1U);
+    adv_cache_node_t *ac = &s_adv_cache[idx];
+    if (ac->generation == s_adv_gen &&
+        ac->codepoint == codepoint &&
+        ac->role_key == rkey &&
+        ac->size_px == font_size_px) {
+        return (int)ac->advance_x;
+    }
+
     int g = 0;
     slot_id_t sid = resolve_slot_for_cp(role, codepoint, &g);
     if (!s_slots[sid].ready) return font_size_px;
 
-    float scale = stbtt_ScaleForPixelHeight(&s_slots[sid].info, (float)font_size_px);
+    float scale = s_slots[sid].scale_per_px * (float)font_size_px;
     int adv = 0, lsb = 0;
     stbtt_GetGlyphHMetrics(&s_slots[sid].info, g, &adv, &lsb);
     int px = (int)lroundf((float)adv * scale);
     if (px <= 0) {
         px = (codepoint >= 0x2E80U) ? font_size_px : (font_size_px / 2);
     }
+    if (px > 255) px = 255;
+
+    ac->codepoint  = codepoint;
+    ac->role_key   = rkey;
+    ac->size_px    = font_size_px;
+    ac->advance_x  = (uint8_t)px;
+    ac->generation = s_adv_gen;
     return px;
 }
 
 /* ---- 4 档亚像素合成加粗与 4 档 Gamma/二值量化 ---- */
 /* ---- 4-Level Synthetic Bold & 4-Level Gamma/Binary Quantization ---- */
 
-static uint32_t hash_glyph_key(uint32_t cp, uint8_t sid, uint8_t sz, uint8_t wt, uint8_t ct) {
+static inline uint32_t hash_glyph_key(uint32_t cp, uint8_t rkey, uint8_t sz, uint8_t wt, uint8_t ct) {
     uint32_t h = cp * 2654435761U;
-    h ^= ((uint32_t)sid << 24) | ((uint32_t)sz << 16) | ((uint32_t)wt << 8) | ct;
+    h ^= ((uint32_t)rkey << 24) | ((uint32_t)sz << 16) | ((uint32_t)wt << 8) | ct;
     return h ^ (h >> 13);
+}
+
+static inline bool glyph_node_alive(const glyph_cache_node_t *node) {
+    return node->bank < 2U && node->generation == s_bank_gen[node->bank];
 }
 
 bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
@@ -900,32 +993,46 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
         weight_level = 2;
     }
 
+    const uint8_t rkey = role_to_cache_key(role);
+    const uint32_t set_idx = hash_glyph_key(codepoint, rkey, font_size_px, weight_level, contrast_mode)
+                             & (GLYPH_HASH_SETS - 1U);
+    glyph_cache_node_t *way0 = s_hash_nodes ? &s_hash_nodes[set_idx * GLYPH_HASH_WAYS] : NULL;
+
+    // 热路径优先查 2-Way 组相联字形缓存，命中时完全跳过 cmap 二分查找！
+    // Check 2-way set-associative cache first to bypass stbtt_FindGlyphIndex on hits!
+    if (way0 && s_pixel_pool) {
+        for (uint32_t w = 0; w < GLYPH_HASH_WAYS; ++w) {
+            glyph_cache_node_t *node = &way0[w];
+            if (glyph_node_alive(node) &&
+                node->codepoint == codepoint &&
+                node->role_key == rkey &&
+                node->size_px == font_size_px &&
+                node->weight == weight_level &&
+                node->contrast == contrast_mode) {
+                out_glyph->x_off       = node->x_off;
+                out_glyph->y_off       = node->y_off;
+                out_glyph->width       = node->width;
+                out_glyph->height      = node->height;
+                out_glyph->advance_x   = node->advance_x;
+                out_glyph->bitmap_4bpp = node->width > 0 ? (s_pixel_pool + node->data_offset) : NULL;
+                // 简单 MRU 维护：命中 way1 时将其交换至 way0，避免高频汉字被淘汰。
+                // Keep MRU entry in way0 so hot CJK glyphs survive set collisions.
+                if (w == 1U) {
+                    glyph_cache_node_t tmp = way0[0];
+                    way0[0] = way0[1];
+                    way0[1] = tmp;
+                }
+                return true;
+            }
+        }
+    }
+
     int g_idx = 0;
     slot_id_t sid = resolve_slot_for_cp(role, codepoint, &g_idx);
     pp_font_slot_t *slot = &s_slots[sid];
     if (!slot->ready) return false;
 
-    uint32_t bucket = hash_glyph_key(codepoint, (uint8_t)sid, font_size_px, weight_level, contrast_mode)
-                      & (GLYPH_HASH_BUCKETS - 1U);
-    if (s_hash_nodes && s_pixel_pool) {
-        glyph_cache_node_t *node = &s_hash_nodes[bucket];
-        if (node->generation == s_cache_gen &&
-            node->codepoint == codepoint &&
-            node->slot_id == (uint8_t)sid &&
-            node->size_px == font_size_px &&
-            node->weight == weight_level &&
-            node->contrast == contrast_mode) {
-            out_glyph->x_off       = node->x_off;
-            out_glyph->y_off       = node->y_off;
-            out_glyph->width       = node->width;
-            out_glyph->height      = node->height;
-            out_glyph->advance_x   = node->advance_x;
-            out_glyph->bitmap_4bpp = node->width > 0 ? (s_pixel_pool + node->data_offset) : NULL;
-            return true;
-        }
-    }
-
-    float scale = stbtt_ScaleForPixelHeight(&slot->info, (float)font_size_px);
+    float scale = slot->scale_per_px * (float)font_size_px;
     int adv_raw = 0, lsb_raw = 0;
     stbtt_GetGlyphHMetrics(&slot->info, g_idx, &adv_raw, &lsb_raw);
     int adv_px = (int)lroundf((float)adv_raw * scale);
@@ -933,6 +1040,17 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
     else if (codepoint == ' ' && adv_px <= 0) adv_px = (font_size_px * 33 + 50) / 100;
     else if (adv_px <= 0) adv_px = (codepoint >= 0x2E80U) ? font_size_px : (font_size_px / 2);
     if (adv_px > 255) adv_px = 255;
+
+    // 顺手回填 advance 缓存，供后续排版与测量零查表命中。
+    // Populate advance cache on miss so subsequent typesetting reuses it directly.
+    {
+        const uint32_t aidx = hash_adv_key(codepoint, rkey, font_size_px) & (ADV_CACHE_BUCKETS - 1U);
+        s_adv_cache[aidx].codepoint  = codepoint;
+        s_adv_cache[aidx].role_key   = rkey;
+        s_adv_cache[aidx].size_px    = font_size_px;
+        s_adv_cache[aidx].advance_x  = (uint8_t)adv_px;
+        s_adv_cache[aidx].generation = s_adv_gen;
+    }
 
     if (codepoint == ' ' || codepoint == 0x3000U || codepoint == '\t') {
         memset(out_glyph, 0, sizeof(*out_glyph));
@@ -980,9 +1098,9 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
     memset(src_alpha, 0, (size_t)dst_w * dst_h);
     stbtt_MakeGlyphBitmap(&slot->info, src_alpha, raw_w, raw_h, dst_w, scale, scale, rast_glyph);
 
-    if (weight_level == 0) {
-        memcpy(bold_alpha, src_alpha, (size_t)dst_w * dst_h);
-    } else {
+    const uint8_t *quant_src = src_alpha;
+    if (weight_level > 0) {
+        quant_src = bold_alpha;
         for (int y = 0; y < dst_h; ++y) {
             const uint8_t *srow = &src_alpha[y * dst_w];
             const uint8_t *prow = (y > 0) ? &src_alpha[(y - 1) * dst_w] : NULL;
@@ -1017,20 +1135,33 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
     static uint8_t s_fallback_glyph_4bpp[64 * 128];
     uint8_t *dst_4bpp = s_fallback_glyph_4bpp;
     uint32_t stored_off = 0;
-    bool can_cache = (s_hash_nodes && s_pixel_pool && packed_bytes <= s_pixel_cap);
+    uint8_t  stored_bank = 0;
+    bool can_cache = (way0 && s_pixel_pool && packed_bytes <= s_bank_cap);
 
     if (can_cache) {
-        if (s_pixel_used + packed_bytes > s_pixel_cap) {
-            pp_font_clear_glyph_cache();
+        // 双区乒乓淘汰：活跃半区满时仅回收另一半区，保留刚热起来的 600+ 常用汉字，杜绝满池雪崩全 Miss！
+        // Ping-pong dual-bank eviction: recycle only the older half-bank so hot glyphs survive!
+        if (s_bank_used[s_active_bank] + packed_bytes > s_bank_cap) {
+            s_active_bank ^= 1U;
+            s_bank_used[s_active_bank] = 0;
+            if (s_next_gen >= 0xFFFFFFFCU) {
+                memset(s_hash_nodes, 0, sizeof(glyph_cache_node_t) * GLYPH_HASH_BUCKETS);
+                s_bank_gen[0] = 1;
+                s_bank_gen[1] = 2;
+                s_next_gen    = 3;
+            } else {
+                s_bank_gen[s_active_bank] = s_next_gen++;
+            }
         }
-        stored_off = (uint32_t)s_pixel_used;
-        dst_4bpp = s_pixel_pool + stored_off;
-        s_pixel_used += packed_bytes;
+        stored_bank = s_active_bank;
+        stored_off  = (uint32_t)((size_t)stored_bank * s_bank_cap + s_bank_used[stored_bank]);
+        dst_4bpp    = s_pixel_pool + stored_off;
+        s_bank_used[stored_bank] += packed_bytes;
     }
 
     const uint8_t *lut = s_gamma_lut[contrast_mode];
     for (int y = 0; y < dst_h; ++y) {
-        const uint8_t *arow = &bold_alpha[y * dst_w];
+        const uint8_t *arow = &quant_src[y * dst_w];
         uint8_t *prow = &dst_4bpp[(size_t)y * stride_4bpp];
         for (int x = 0; x < dst_w; x += 2) {
             uint8_t g0 = lut[arow[x]];
@@ -1047,9 +1178,14 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
     out_glyph->bitmap_4bpp = dst_4bpp;
 
     if (can_cache) {
-        glyph_cache_node_t *node = &s_hash_nodes[bucket];
+        // 将 way0 下移到 way1，新字形占据 way0（MRU）；若 way0 已失效则直接覆写 way0。
+        // Demote live way0 to way1 and insert the new glyph into MRU way0.
+        if (glyph_node_alive(&way0[0])) {
+            way0[1] = way0[0];
+        }
+        glyph_cache_node_t *node = &way0[0];
         node->codepoint   = codepoint;
-        node->slot_id     = (uint8_t)sid;
+        node->role_key    = rkey;
         node->size_px     = font_size_px;
         node->weight      = weight_level;
         node->contrast    = contrast_mode;
@@ -1058,42 +1194,52 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
         node->width       = out_glyph->width;
         node->height      = out_glyph->height;
         node->advance_x   = out_glyph->advance_x;
+        node->bank        = stored_bank;
         node->data_offset = stored_off;
-        node->generation  = s_cache_gen;
+        node->generation  = s_bank_gen[stored_bank];
     }
     return true;
 }
 
 static void blend_glyph_to_canvas(pp_canvas_t *c, int pen_x, int baseline_y,
                                   const pp_glyph_t *g, uint8_t fg_gray4) {
-    if (!c || !g || !g->bitmap_4bpp || g->width == 0 || g->height == 0) return;
+    if (!c || !c->fb || !g || !g->bitmap_4bpp || g->width == 0 || g->height == 0) return;
     const int gx0 = pen_x + g->x_off;
     const int gy0 = baseline_y + g->y_off;
     const int stride = (g->width + 1) / 2;
 
-    hal_display_mark_dirty(
-        (uint16_t)(gx0 < 0 ? 0 : gx0),
-        (uint16_t)(gy0 < 0 ? 0 : gy0),
-        g->width, g->height
-    );
+    int rx0 = (gx0 < 0) ? -gx0 : 0;
+    int ry0 = (gy0 < 0) ? -gy0 : 0;
+    int rx1 = (gx0 + g->width > c->width) ? (c->width - gx0) : g->width;
+    int ry1 = (gy0 + g->height > c->height) ? (c->height - gy0) : g->height;
+    if (rx0 >= rx1 || ry0 >= ry1) return;
 
-    for (int ry = 0; ry < g->height; ++ry) {
-        int dy = gy0 + ry;
-        if (dy < 0 || dy >= c->height) continue;
+    hal_display_mark_dirty((uint16_t)(gx0 + rx0), (uint16_t)(gy0 + ry0),
+                           (uint16_t)(rx1 - rx0), (uint16_t)(ry1 - ry0));
+
+    const uint8_t fg = (uint8_t)(fg_gray4 & 0x0FU);
+    for (int ry = ry0; ry < ry1; ++ry) {
         const uint8_t *srow = &g->bitmap_4bpp[ry * stride];
-        for (int rx = 0; rx < g->width; ++rx) {
-            int dx = gx0 + rx;
-            if (dx < 0 || dx >= c->width) continue;
+        uint8_t       *drow = &c->fb[(size_t)(gy0 + ry) * c->stride];
+        for (int rx = rx0; rx < rx1; ++rx) {
             uint8_t b = srow[rx >> 1];
             uint8_t g4 = (rx & 1) == 0 ? (uint8_t)(b >> 4) : (uint8_t)(b & 0x0FU);
             if (g4 == PP_GRAY_WHITE) continue;
 
-            // 若指定了深灰/反白前景色，则按字形不透明度与背景线性混合。
-            // Blend glyph alpha smoothly toward fg_gray4 against the underlying canvas pixel.
-            uint8_t bg = pp_canvas_get_pixel(c, dx, dy);
-            uint8_t alpha15 = (uint8_t)(15U - g4);
-            int blended = ((int)fg_gray4 * (int)alpha15 + (int)bg * (int)(15U - alpha15) + 7) / 15;
-            pp_canvas_set_pixel(c, dx, dy, (uint8_t)blended);
+            int dx = gx0 + rx;
+            uint8_t *dp = &drow[dx >> 1];
+            uint8_t bg = ((dx & 1) == 0) ? (uint8_t)(*dp >> 4) : (uint8_t)(*dp & 0x0FU);
+            uint8_t out_g;
+            if (g4 == PP_GRAY_BLACK) {
+                out_g = fg;
+            } else if (fg == PP_GRAY_BLACK && bg == PP_GRAY_WHITE) {
+                out_g = g4;
+            } else {
+                uint8_t alpha15 = (uint8_t)(15U - g4);
+                out_g = s_div15_lut[(uint32_t)fg * alpha15 + (uint32_t)bg * g4];
+            }
+            if ((dx & 1) == 0) *dp = (uint8_t)((*dp & 0x0FU) | (uint8_t)(out_g << 4));
+            else               *dp = (uint8_t)((*dp & 0xF0U) | out_g);
         }
     }
 }
@@ -1116,16 +1262,15 @@ int pp_font_draw_utf8(pp_canvas_t *c, pp_font_role_t role, uint8_t font_size_px,
     if (!c || !utf8 || !*utf8) return 0;
     const int ascent = pp_font_get_ascent(role, font_size_px);
     const int baseline = y_top + ascent;
-    const int ellipsis_w = pp_font_measure_advance(role, font_size_px, 0x2026U);
     const int limit = max_width_px > 0 ? max_width_px : (c->width - x);
-    // 仅当整串文本真实超宽时才预留省略号宽度，杜绝刚好放得下的字符串末尾被误砍成 "…"。
-    // Only reserve ellipsis width when the full string exceeds limit; never truncate strings that fit.
+    // 先借用 advance 缓存做一次极速超宽判定，仅超宽时才测省略号宽度。
+    // Fast-check overflow via advance cache; only query ellipsis width when truncation is needed.
     const bool needs_ellipsis = (pp_font_measure_utf8(role, font_size_px, utf8) > limit);
+    const int ellipsis_w = needs_ellipsis ? pp_font_measure_advance(role, font_size_px, 0x2026U) : 0;
 
     int cur_w = 0;
     const char *p = utf8;
     while (*p) {
-        const char *peek = p;
         uint32_t cp = pp_utf8_next(&p);
         if (!cp) break;
         int adv = pp_font_measure_advance(role, font_size_px, cp);
@@ -1139,7 +1284,6 @@ int pp_font_draw_utf8(pp_canvas_t *c, pp_font_role_t role, uint8_t font_size_px,
             break;
         }
         if (cur_w + adv > limit && cur_w > 0) {
-            (void)peek;
             break;
         }
 

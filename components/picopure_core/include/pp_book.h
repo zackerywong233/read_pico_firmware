@@ -116,6 +116,11 @@ bool pp_book_next_page(pp_book_doc_t *doc, uint16_t canvas_w, uint16_t canvas_h,
 bool pp_book_prev_page(pp_book_doc_t *doc, uint16_t canvas_w, uint16_t canvas_h,
                        const pp_config_t *cfg, pp_typeset_page_t *out_page);
 
+/// 空闲预排下一页并预热其字形到缓存，使下次翻页可零排版延迟直出。
+/// Idle-prefetch the next page layout and warm its glyphs into the font cache.
+bool pp_book_prefetch_next(pp_book_doc_t *doc, uint16_t canvas_w, uint16_t canvas_h,
+                           const pp_config_t *cfg);
+
 /// 跨章跳转（跳至指定目录项），自动保存 Jump Back 后悔药锚点。
 /// Jump to a TOC chapter index while saving the previous position into out_undo.
 bool pp_book_jump_chapter(pp_book_doc_t *doc, int chapter_idx,

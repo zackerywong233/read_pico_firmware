@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -69,16 +70,23 @@ static volatile uint8_t    s_last_disconn_rsn = 0;
 static char                s_sta_ip[32]       = { 0 };
 static char                s_active_ssid[36]  = { 0 };
 static char                s_status_msg[128]  = { 0 };
+static portMUX_TYPE        s_portal_mux       = portMUX_INITIALIZER_UNLOCKED;
 
 static pp_wifi_store_t     s_wifi_store;
 static pp_wifi_scan_ap_t   s_cached_scans[WIFI_MAX_CACHED_SCANS];
 static int                 s_cached_scan_cnt  = 0;
 
 static void touch_activity(const char *msg) {
-    s_last_req_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
-    if (msg && msg[0]) {
-        snprintf(s_status_msg, sizeof(s_status_msg), "%s", msg);
+    uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
+    size_t len = (msg && msg[0]) ? strlen(msg) : 0U;
+    if (len >= sizeof(s_status_msg)) len = sizeof(s_status_msg) - 1U;
+    portENTER_CRITICAL(&s_portal_mux);
+    s_last_req_ms = now_ms;
+    if (len > 0U) {
+        memcpy(s_status_msg, msg, len);
+        s_status_msg[len] = '\0';
     }
+    portEXIT_CRITICAL(&s_portal_mux);
 }
 
 /* ---- URL 解码、JSON 转义与安全路径沙箱 / URL, JSON & Sandbox Helpers ---- */
@@ -125,6 +133,40 @@ static bool sanitize_sd_subpath(const char *rel, char *out_full, size_t cap) {
     }
     snprintf(out_full, cap, "/sdcard/%s", rel);
     return true;
+}
+
+// 禁止通过 HTTP 文件管理接口删除/改名系统根目录、Wi-Fi 密文库与 ORD-1 阅读数据目录。
+// Protect top-level system directories, encrypted Wi-Fi vault (.picopure), and ORD-1 data from HTTP mutation.
+static bool is_protected_sd_subpath(const char *rel) {
+    if (!rel) return true;
+    while (*rel == '/') rel++;
+    if (!rel[0]) return true;
+    if (rel[0] == '.') return true; // .picopure/* 等隐藏系统目录
+    if (strncasecmp(rel, "ReadingData", 11) == 0 && (rel[11] == '\0' || rel[11] == '/')) return true;
+    // 禁止直接删除或重命名顶级系统目录本身（允许操作其子项）
+    // Forbid deleting/renaming top-level root directories themselves (children remain manageable).
+    if (strcasecmp(rel, "Books") == 0 || strcasecmp(rel, "Fonts") == 0 ||
+        strcasecmp(rel, "Dicts") == 0 || strcasecmp(rel, "Lockscreen") == 0) {
+        return true;
+    }
+    return false;
+}
+
+static int recv_small_body(httpd_req_t *req, char *buf, size_t cap) {
+    if (!req || !buf || cap < 2U) return -1;
+    size_t want = req->content_len;
+    if (want == 0U || want >= cap) return -1;
+    size_t got = 0;
+    while (got < want) {
+        int r = httpd_req_recv(req, buf + got, want - got);
+        if (r <= 0) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            return -1;
+        }
+        got += (size_t)r;
+    }
+    buf[got] = '\0';
+    return (int)got;
 }
 
 static void extract_json_field(const char *json, const char *key, char *out, size_t cap) {
@@ -231,9 +273,11 @@ static void load_wifi_credentials(pp_wifi_store_t *store) {
         nvs_close(h);
     }
 
-    // 若 NVS 无凭证（例如刚执行整片擦除重刷固件），自动尝试用本机硬件 UID 从 TF 卡密文恢复！
-    // When NVS is empty (e.g. after clean flash), recover from hardware-bound SD vault automatically!
-    if ((!loaded_nvs || store->count == 0U) && hal_storage_is_mounted()) {
+    // 仅当 NVS 完全缺失凭证键（例如刚执行整片擦除重刷固件）时，才尝试用本机硬件 UID 从 TF 卡密文恢复；
+    // 若 NVS 已存在显式空列表（用户主动删光全部 Wi-Fi），则不再从旧卡密文复活已删条目。
+    // Only recover from hardware-bound SD vault when NVS has no saved list at all (e.g. clean flash),
+    // never resurrecting networks when the user intentionally deleted all profiles in NVS.
+    if (!loaded_nvs && hal_storage_is_mounted()) {
         uint8_t uid[6];
         get_device_hw_uid(uid);
         pp_wifi_store_t sd_store;
@@ -477,66 +521,87 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
 
 static esp_err_t handle_api_mkdir(httpd_req_t *req) {
     char body[384] = { 0 };
-    int n = httpd_req_recv(req, body, sizeof(body) - 1);
-    if (n <= 0) return ESP_FAIL;
-    body[n] = '\0';
+    if (recv_small_body(req, body, sizeof(body)) <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
+        return ESP_FAIL;
+    }
 
     char dir[160], name[128], base[280], full[420];
     extract_json_field(body, "dir", dir, sizeof(dir));
     extract_json_field(body, "name", name, sizeof(name));
-    if (!name[0] || strchr(name, '/') || strstr(name, "..") ||
+    if (!name[0] || name[0] == '.' || strchr(name, '/') || strstr(name, "..") ||
         !sanitize_sd_subpath(dir, base, sizeof(base))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid folder");
         return ESP_FAIL;
     }
     snprintf(full, sizeof(full), "%s/%s", base, name);
-    (void)mkdir(full, 0777);
+    if (mkdir(full, 0777) != 0 && errno != EEXIST) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Mkdir failed");
+        return ESP_FAIL;
+    }
     touch_activity("✓ 已新建文件夹");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_sendstr(req, "{\"ok\":true}");
     return ESP_OK;
 }
 
 static esp_err_t handle_api_rename(httpd_req_t *req) {
     char body[512] = { 0 };
-    int n = httpd_req_recv(req, body, sizeof(body) - 1);
-    if (n <= 0) return ESP_FAIL;
-    body[n] = '\0';
+    if (recv_small_body(req, body, sizeof(body)) <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
+        return ESP_FAIL;
+    }
 
     char rel_p[200], new_name[128], old_full[320], new_full[460];
     extract_json_field(body, "path", rel_p, sizeof(rel_p));
     extract_json_field(body, "new_name", new_name, sizeof(new_name));
-    if (!new_name[0] || strchr(new_name, '/') || strstr(new_name, "..") ||
-        !sanitize_sd_subpath(rel_p, old_full, sizeof(old_full))) {
+    if (!new_name[0] || new_name[0] == '.' || strchr(new_name, '/') || strstr(new_name, "..") ||
+        is_protected_sd_subpath(rel_p) || !sanitize_sd_subpath(rel_p, old_full, sizeof(old_full))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid rename");
         return ESP_FAIL;
     }
     const char *slash = strrchr(old_full, '/');
-    if (!slash) return ESP_FAIL;
+    if (!slash) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid path");
+        return ESP_FAIL;
+    }
     snprintf(new_full, sizeof(new_full), "%.*s/%s", (int)(slash - old_full), old_full, new_name);
-    (void)rename(old_full, new_full);
+    if (rename(old_full, new_full) != 0) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Rename failed");
+        return ESP_FAIL;
+    }
     touch_activity("✓ 已修改文件名称");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_sendstr(req, "{\"ok\":true}");
     return ESP_OK;
 }
 
 static esp_err_t handle_api_delete(httpd_req_t *req) {
     char body[384] = { 0 };
-    int n = httpd_req_recv(req, body, sizeof(body) - 1);
-    if (n <= 0) return ESP_FAIL;
-    body[n] = '\0';
+    if (recv_small_body(req, body, sizeof(body)) <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
+        return ESP_FAIL;
+    }
 
     char rel_p[200], full[320];
     extract_json_field(body, "path", rel_p, sizeof(rel_p));
-    if (!sanitize_sd_subpath(rel_p, full, sizeof(full))) {
+    if (is_protected_sd_subpath(rel_p) || !sanitize_sd_subpath(rel_p, full, sizeof(full))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid path");
         return ESP_FAIL;
     }
     struct stat st;
-    if (stat(full, &st) == 0) {
-        if (S_ISDIR(st.st_mode)) (void)rmdir(full);
-        else (void)unlink(full);
+    if (stat(full, &st) != 0) {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Not found");
+        return ESP_FAIL;
+    }
+    int rc = S_ISDIR(st.st_mode) ? rmdir(full) : unlink(full);
+    if (rc != 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            S_ISDIR(st.st_mode) ? "Folder not empty" : "Delete failed");
+        return ESP_FAIL;
     }
     touch_activity("✓ 已删除指定项目");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_sendstr(req, "{\"ok\":true}");
     return ESP_OK;
 }
@@ -624,23 +689,6 @@ static esp_err_t handle_api_wifi_scan(httpd_req_t *req) {
     httpd_resp_sendstr_chunk(req, "]}");
     httpd_resp_sendstr_chunk(req, NULL);
     return ESP_OK;
-}
-
-static int recv_small_body(httpd_req_t *req, char *buf, size_t cap) {
-    if (!req || !buf || cap < 2U) return -1;
-    size_t want = req->content_len;
-    if (want == 0U || want >= cap) return -1;
-    size_t got = 0;
-    while (got < want) {
-        int r = httpd_req_recv(req, buf + got, want - got);
-        if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
-            return -1;
-        }
-        got += (size_t)r;
-    }
-    buf[got] = '\0';
-    return (int)got;
 }
 
 static esp_err_t handle_api_wifi_config(httpd_req_t *req) {
@@ -893,7 +941,7 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
         EventBits_t st = xEventGroupWaitBits(s_wifi_evg, WIFI_STA_STARTED_BIT,
                                              pdTRUE, pdFALSE, pdMS_TO_TICKS(2000));
         if (st & WIFI_STA_STARTED_BIT) {
-            (void)run_24g_scan_and_cache();
+            bool scan_ok = run_24g_scan_and_cache();
             if (s_wifi_store.count > 0U && s_cached_scan_cnt > 0) {
                 pp_wifi_candidate_t cands[PP_WIFI_MAX_SAVED];
                 cand_count = pp_wifi_match_and_rank(&s_wifi_store,
@@ -908,6 +956,24 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
                         (void)save_wifi_credentials(&s_wifi_store, NULL);
                         break;
                     }
+                }
+            } else if (!scan_ok && s_wifi_store.count > 0U) {
+                // 扫描超时/失败兜底：直接尝试连接最近使用过的已保存 Wi-Fi（扫描成功但零命中时仍秒切 APSTA）。
+                // Scan-timeout fallback: try most recently used saved profile directly; clean 0-match scans still jump to APSTA.
+                int best_idx = 0;
+                for (int i = 1; i < (int)s_wifi_store.count; ++i) {
+                    if (s_wifi_store.items[i].last_ok_seq > s_wifi_store.items[best_idx].last_ok_seq) {
+                        best_idx = i;
+                    }
+                }
+                pp_wifi_candidate_t direct = { .cred_index = best_idx, .scan_index = -1, .channel = 0 };
+                cand_count = 1;
+                const pp_wifi_cred_t *cred = &s_wifi_store.items[best_idx];
+                if (try_connect_candidate(cred, &direct)) {
+                    connected_sta = true;
+                    snprintf(s_active_ssid, sizeof(s_active_ssid), "%s", cred->ssid);
+                    pp_wifi_store_mark_connected(&s_wifi_store, cred->ssid);
+                    (void)save_wifi_credentials(&s_wifi_store, NULL);
                 }
             }
         }
@@ -983,7 +1049,17 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
 bool pp_portal_impl_poll(uint32_t *out_idle_remain_sec, char *out_status, size_t status_cap) {
     if (!s_portal_up) return false;
     uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
-    uint64_t elapsed_sec = (now_ms >= s_last_req_ms) ? ((now_ms - s_last_req_ms) / 1000ULL) : 0;
+    uint64_t last_ms = 0;
+    char status_copy[128] = { 0 };
+    portENTER_CRITICAL(&s_portal_mux);
+    last_ms = s_last_req_ms;
+    if (out_status && status_cap) {
+        memcpy(status_copy, s_status_msg, sizeof(status_copy));
+        status_copy[sizeof(status_copy) - 1U] = '\0';
+    }
+    portEXIT_CRITICAL(&s_portal_mux);
+
+    uint64_t elapsed_sec = (now_ms >= last_ms) ? ((now_ms - last_ms) / 1000ULL) : 0;
     if (elapsed_sec >= PORTAL_IDLE_TIMEOUT_SEC) {
         return false;
     }
@@ -991,7 +1067,7 @@ bool pp_portal_impl_poll(uint32_t *out_idle_remain_sec, char *out_status, size_t
         *out_idle_remain_sec = PORTAL_IDLE_TIMEOUT_SEC - (uint32_t)elapsed_sec;
     }
     if (out_status && status_cap) {
-        snprintf(out_status, status_cap, "%s", s_status_msg);
+        snprintf(out_status, status_cap, "%s", status_copy);
     }
     return true;
 }

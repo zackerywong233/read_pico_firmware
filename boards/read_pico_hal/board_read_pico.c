@@ -65,24 +65,40 @@ static uint8_t                   *s_canvas_fb   = NULL;
 static volatile epd_orientation_t s_orient      = EPD_ORIENT_0_PORTRAIT;
 static int16_t                    s_vcom_mv     = -1620;
 static int                        s_pclk_mhz    = 18;
+static bool                       s_fast_scan_disabled = false;
+static int                        s_cached_temp_c      = 25;
+static uint64_t                   s_cached_temp_ms     = 0;
 static bool                       s_sd_mounted  = false;
 static bool                       s_panel_cleared_since_boot = false;
 
-static SemaphoreHandle_t          s_i2c_lock        = NULL;
-static QueueHandle_t              s_input_queue     = NULL;
-static TaskHandle_t               s_input_task      = NULL;
-static volatile bool              s_input_paused    = false;
-static bool                       s_touch_irq_ready = false;
-static gpio_num_t                 s_touch_irq_gpio  = GPIO_NUM_NC;
+static QueueHandle_t              s_input_queue      = NULL;
+static TaskHandle_t               s_input_task       = NULL;
+static volatile bool              s_input_paused     = false;
+static volatile bool              s_input_ack_paused = false;
+static bool                       s_touch_irq_ready  = false;
+static gpio_num_t                 s_touch_irq_gpio   = GPIO_NUM_NC;
 
 static void start_input_subsystem(void);
 
 static inline void board_i2c_lock(void) {
-    if (s_i2c_lock) (void)xSemaphoreTake(s_i2c_lock, portMAX_DELAY);
+    read_pico_i2c_lock();
 }
 
 static inline void board_i2c_unlock(void) {
-    if (s_i2c_lock) (void)xSemaphoreGive(s_i2c_lock);
+    read_pico_i2c_unlock();
+}
+
+static void pause_input_subsystem(void) {
+    s_input_paused = true;
+    if (s_touch_irq_ready && s_touch_irq_gpio != GPIO_NUM_NC) {
+        (void)gpio_intr_disable(s_touch_irq_gpio);
+    }
+    if (s_input_task) {
+        xTaskNotifyGive(s_input_task);
+        for (int i = 0; i < 30 && !s_input_ack_paused; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+    }
 }
 
 typedef struct {
@@ -98,6 +114,12 @@ void *hal_psram_alloc(size_t bytes) {
     if (bytes == 0) bytes = 1;
     void *p = heap_caps_calloc(1, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!p) p = calloc(1, bytes);
+    if (!p) {
+        ESP_LOGW(TAG, "hal_psram_alloc(%u) failed (free_psram=%u, largest=%u)",
+                 (unsigned)bytes,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+    }
     return p;
 }
 
@@ -271,7 +293,8 @@ void hal_display_mark_dirty(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
 }
 
 // 将逻辑画布 s_canvas_fb 的脏矩形同步至 epdiy 物理 1216×684 缓冲并计算物理脏框。
-// Sync the logical dirty rectangle into epdiy's physical 1216x684 front_fb.
+// Sync the logical dirty rectangle into epdiy's physical 1216x684 front_fb using
+// cache-friendly 16x16 tiled transpose (zero RMW on PSRAM) and O(1) dirty rect math.
 static EpdRect sync_dirty_to_epdiy_fb(uint8_t *epd_fb) {
     const uint16_t lx0 = s_dirty.x0, ly0 = s_dirty.y0;
     const uint16_t lx1 = s_dirty.x1, ly1 = s_dirty.y1;
@@ -279,14 +302,22 @@ static EpdRect sync_dirty_to_epdiy_fb(uint8_t *epd_fb) {
     const uint16_t p_stride = EPD_LANDSCAPE_WIDTH / 2; // 608 bytes
 
     if (s_orient == EPD_ORIENT_90_LANDSCAPE_R) {
-        // 90° 横屏右握柄恰为面板 1216×684 原生扫描方向！仅需高低半字节交换即可直推 DMA！
-        // 90° Right-Grip Landscape matches native 1216x684 panel scan order -> direct byte nibble swap!
+        // 90° 横屏右握柄恰为面板 1216×684 原生扫描方向，按 32-bit 批量高低半字节交换直推！
+        // 90° Right-Grip Landscape matches native 1216x684 scan order -> word-batched nibble swap!
         uint16_t bx0 = lx0 >> 1;
         uint16_t bx1 = (lx1 + 1U) >> 1;
         for (uint16_t y = ly0; y < ly1; ++y) {
             const uint8_t *src = &s_canvas_fb[(size_t)y * c_stride];
             uint8_t       *dst = &epd_fb[(size_t)y * p_stride];
-            for (uint16_t b = bx0; b < bx1; ++b) {
+            uint16_t b = bx0;
+            while (b + 4U <= bx1) {
+                uint32_t w;
+                memcpy(&w, src + b, 4);
+                w = ((w & 0xF0F0F0F0U) >> 4) | ((w & 0x0F0F0F0FU) << 4);
+                memcpy(dst + b, &w, 4);
+                b += 4U;
+            }
+            for (; b < bx1; ++b) {
                 uint8_t v = src[b];
                 dst[b] = (uint8_t)((v >> 4) | (v << 4));
             }
@@ -294,41 +325,123 @@ static EpdRect sync_dirty_to_epdiy_fb(uint8_t *epd_fb) {
         return (EpdRect){ lx0, ly0, lx1 - lx0, ly1 - ly0 };
     }
 
-    int px_min = EPD_LANDSCAPE_WIDTH, py_min = EPD_LANDSCAPE_HEIGHT;
-    int px_max = 0, py_max = 0;
+    if (s_orient == EPD_ORIENT_270_LANDSCAPE_L) {
+        // 270° 横屏左握柄：lx=2b(高)->px=1215-2b(奇/高), lx=2b+1(低)->px=1214-2b(偶/低)，
+        // 半字节位置完全一致，仅需逆序整字节拷贝，零位运算、零 RMW！
+        // 270° Left-Grip Landscape preserves nibble polarity -> pure reverse byte copy!
+        const uint16_t bx0 = lx0 >> 1;
+        const uint16_t bx1 = (lx1 + 1U) >> 1;
+        for (uint16_t ly = ly0; ly < ly1; ++ly) {
+            const uint8_t *src = &s_canvas_fb[(size_t)ly * c_stride];
+            uint8_t       *dst = &epd_fb[(size_t)(EPD_LANDSCAPE_HEIGHT - 1U - ly) * p_stride];
+            for (uint16_t b = bx0; b < bx1; ++b) {
+                dst[p_stride - 1U - b] = src[b];
+            }
+        }
+        return (EpdRect){
+            EPD_LANDSCAPE_WIDTH - lx1,
+            EPD_LANDSCAPE_HEIGHT - ly1,
+            lx1 - lx0,
+            ly1 - ly0
+        };
+    }
 
-    for (uint16_t ly = ly0; ly < ly1; ++ly) {
-        const uint8_t *srow = &s_canvas_fb[(size_t)ly * c_stride];
-        for (uint16_t lx = lx0; lx < lx1; ++lx) {
-            uint8_t sb = srow[lx >> 1];
-            uint8_t g4 = (lx & 1U) == 0 ? (uint8_t)(sb >> 4) : (uint8_t)(sb & 0x0FU);
+    // 0° / 180° 竖屏：按偶数边界对齐后使用 16×16 分块转置（栈上 128B L1 热缓冲），
+    // 消除跨 608B 步长的 PSRAM Cache Miss 与半字节 RMW，整屏旋转提速 ~10x！
+    // 0° / 180° Portrait: 16x16 tiled transpose in a 128B stack tile eliminates 608B-strided
+    // PSRAM cache misses and nibble read-modify-writes (~10x faster full-screen rotation).
+    const uint16_t ax0 = (uint16_t)(lx0 & ~1U);
+    const uint16_t ax1 = (uint16_t)((lx1 + 1U) & ~1U);
+    const uint16_t ay0 = (uint16_t)(ly0 & ~1U);
+    const uint16_t ay1 = (uint16_t)((ly1 + 1U) & ~1U);
+    uint8_t tile[16][8];
 
-            int px = 0, py = 0;
-            if (s_orient == EPD_ORIENT_0_PORTRAIT) {
-                px = ly;
-                py = (EPD_PORTRAIT_WIDTH - 1) - lx;
-            } else if (s_orient == EPD_ORIENT_180_PORTRAIT_L) {
-                px = (EPD_PORTRAIT_HEIGHT - 1) - ly;
-                py = lx;
-            } else {
-                px = (EPD_LANDSCAPE_WIDTH - 1) - lx;
-                py = (EPD_LANDSCAPE_HEIGHT - 1) - ly;
+    if (s_orient == EPD_ORIENT_0_PORTRAIT) {
+        for (uint16_t by = ay0; by < ay1; by += 16U) {
+            const uint16_t bh = (ay1 - by > 16U) ? 16U : (uint16_t)(ay1 - by);
+            const uint16_t nb_y = bh >> 1;
+            const uint16_t pb_dst = by >> 1;
+
+            for (uint16_t bx = ax0; bx < ax1; bx += 16U) {
+                const uint16_t bw = (ax1 - bx > 16U) ? 16U : (uint16_t)(ax1 - bx);
+                const uint16_t nb_x = bw >> 1;
+                const uint16_t sb_src = bx >> 1;
+
+                for (uint16_t ty = 0; ty < nb_y; ++ty) {
+                    const uint8_t *row0 = &s_canvas_fb[(size_t)(by + (ty << 1)) * c_stride + sb_src];
+                    const uint8_t *row1 = row0 + c_stride;
+                    for (uint16_t tx = 0; tx < nb_x; ++tx) {
+                        uint8_t s0 = row0[tx];
+                        uint8_t s1 = row1[tx];
+                        uint16_t r_even = (uint16_t)(bw - 1U - (tx << 1));
+                        tile[r_even][ty]     = (uint8_t)((s1 & 0xF0U) | (s0 >> 4));
+                        tile[r_even - 1U][ty] = (uint8_t)((uint8_t)(s1 << 4) | (s0 & 0x0FU));
+                    }
+                }
+
+                const uint16_t py_base = (uint16_t)(EPD_PORTRAIT_WIDTH - bx - bw);
+                for (uint16_t r = 0; r < bw; ++r) {
+                    memcpy(&epd_fb[(size_t)(py_base + r) * p_stride + pb_dst], tile[r], nb_y);
+                }
+            }
+        }
+        return (EpdRect){
+            ly0,
+            EPD_PORTRAIT_WIDTH - lx1,
+            ly1 - ly0,
+            lx1 - lx0
+        };
+    }
+
+    // EPD_ORIENT_180_PORTRAIT_L: px = 1215 - ly, py = lx
+    for (uint16_t by = ay0; by < ay1; by += 16U) {
+        const uint16_t bh = (ay1 - by > 16U) ? 16U : (uint16_t)(ay1 - by);
+        const uint16_t nb_y = bh >> 1;
+        const uint16_t pb_dst = (uint16_t)((EPD_LANDSCAPE_WIDTH - (by + bh)) >> 1);
+
+        for (uint16_t bx = ax0; bx < ax1; bx += 16U) {
+            const uint16_t bw = (ax1 - bx > 16U) ? 16U : (uint16_t)(ax1 - bx);
+            const uint16_t nb_x = bw >> 1;
+            const uint16_t sb_src = bx >> 1;
+
+            for (uint16_t ty = 0; ty < nb_y; ++ty) {
+                const uint8_t *row0 = &s_canvas_fb[(size_t)(by + (ty << 1)) * c_stride + sb_src];
+                const uint8_t *row1 = row0 + c_stride;
+                const uint16_t col = (uint16_t)(nb_y - 1U - ty);
+                for (uint16_t tx = 0; tx < nb_x; ++tx) {
+                    uint8_t s0 = row0[tx];
+                    uint8_t s1 = row1[tx];
+                    uint16_t r_even = (uint16_t)(tx << 1);
+                    tile[r_even][col]      = (uint8_t)((s0 & 0xF0U) | (s1 >> 4));
+                    tile[r_even + 1U][col] = (uint8_t)((uint8_t)(s0 << 4) | (s1 & 0x0FU));
+                }
             }
 
-            uint8_t *dp = &epd_fb[(size_t)py * p_stride + (size_t)(px >> 1)];
-            if ((px & 1) == 0) *dp = (uint8_t)((*dp & 0xF0U) | g4);
-            else               *dp = (uint8_t)((*dp & 0x0FU) | (uint8_t)(g4 << 4));
-
-            if (px < px_min) px_min = px;
-            if (py < py_min) py_min = py;
-            if (px + 1 > px_max) px_max = px + 1;
-            if (py + 1 > py_max) py_max = py + 1;
+            for (uint16_t r = 0; r < bw; ++r) {
+                memcpy(&epd_fb[(size_t)(bx + r) * p_stride + pb_dst], tile[r], nb_y);
+            }
         }
     }
-    if (px_max <= px_min || py_max <= py_min) {
-        return (EpdRect){ 0, 0, EPD_LANDSCAPE_WIDTH, EPD_LANDSCAPE_HEIGHT };
+    return (EpdRect){
+        EPD_PORTRAIT_HEIGHT - ly1,
+        lx0,
+        ly1 - ly0,
+        lx1 - lx0
+    };
+}
+
+// 按 30 秒窗口缓存 SY7636A 环境温度，减少每帧刷屏 I2C 事务与触控总线竞争。
+// Cache SY7636A ambient temperature for 30s to reduce per-frame I2C bus contention.
+static int read_ambient_temp_cached_locked(void) {
+    uint64_t now = hal_uptime_ms();
+    if (s_cached_temp_ms == 0 || now < s_cached_temp_ms || (now - s_cached_temp_ms) >= 30000ULL) {
+        int t = (int)epd_ambient_temperature();
+        if (t < 0)  t = 0;
+        if (t > 50) t = 50;
+        s_cached_temp_c  = t;
+        s_cached_temp_ms = now ? now : 1ULL;
     }
-    return (EpdRect){ px_min, py_min, px_max - px_min, py_max - py_min };
+    return s_cached_temp_c;
 }
 
 void hal_display_commit_frame(epd_refresh_mode_t mode) {
@@ -347,17 +460,18 @@ void hal_display_commit_frame(epd_refresh_mode_t mode) {
     uint8_t *epd_fb = epd_hl_get_framebuffer(&s_hw->hl);
     EpdRect phys_area = sync_dirty_to_epdiy_fb(epd_fb);
 
-    read_pico_epd_use_scan(READ_PICO_EPD_SCAN_FULL);
-    epd_lcd_set_prefill_lines(32);
+    // 纯黑白快速 DU 启用已验证的 FAST 扫描（10us/行 + prefill=64）；灰阶与冷启清屏保持 FULL 90Hz 扫描。
+    // Use verified FAST scan (10us/line, prefill=64) for crisp binary DU; keep FULL 90Hz scan for GC16/GL16.
+    const bool use_fast_scan = (!cold_first_frame && mode == EPD_REFRESH_FAST_DU && !s_fast_scan_disabled);
+    read_pico_epd_use_scan(use_fast_scan ? READ_PICO_EPD_SCAN_FAST : READ_PICO_EPD_SCAN_FULL);
+    epd_lcd_set_prefill_lines(use_fast_scan ? 64 : 32);
 
     // 仅在 SY7636A I2C 上电与读温瞬间持锁，随后放锁让触控任务在 DMA 刷屏期间继续响应快点！
     // Lock I2C only during SY7636A power-on & temp read so touch capture stays live during EPD DMA scan!
     board_i2c_lock();
     epd_poweron();
-    int temp_c = (int)epd_ambient_temperature();
+    int temp_c = read_ambient_temp_cached_locked();
     board_i2c_unlock();
-    if (temp_c < 0)  temp_c = 0;
-    if (temp_c > 50) temp_c = 50;
 
     enum EpdDrawError err = EPD_DRAW_SUCCESS;
     if (cold_first_frame) {
@@ -372,14 +486,22 @@ void hal_display_commit_frame(epd_refresh_mode_t mode) {
         err = epd_hl_update_area(&s_hw->hl, MODE_DU, temp_c, phys_area);
     }
 
-    // 欠载安全回退：降频至 12MHz 并重刷干净白底基准。
-    // Line-queue underrun guard: drop pclk to safe 12MHz and restore clean baseline.
-    if ((err & EPD_DRAW_EMPTY_LINE_QUEUE) && s_pclk_mhz > 12) {
-        s_pclk_mhz = 12;
-        read_pico_epd_set_pclk(12);
-        epd_clear();
-        (void)epd_hl_update_screen_from_white(&s_hw->hl, MODE_GC16, temp_c);
-        ESP_LOGW(TAG, "EPD underrun recovered, pclk locked to 12 MHz");
+    // 欠载安全回退：先关闭 FAST 扫描或降频至 12MHz 并重刷干净白底基准。
+    // Line-queue underrun guard: disable FAST scan or drop pclk to safe 12MHz and restore clean baseline.
+    if (err & EPD_DRAW_EMPTY_LINE_QUEUE) {
+        if (use_fast_scan) {
+            s_fast_scan_disabled = true;
+            read_pico_epd_use_scan(READ_PICO_EPD_SCAN_FULL);
+            epd_lcd_set_prefill_lines(32);
+            (void)epd_hl_update_area(&s_hw->hl, MODE_DU, temp_c, phys_area);
+            ESP_LOGW(TAG, "EPD FAST scan underrun recovered, locked to FULL scan");
+        } else if (s_pclk_mhz > 12) {
+            s_pclk_mhz = 12;
+            read_pico_epd_set_pclk(12);
+            epd_clear();
+            (void)epd_hl_update_screen_from_white(&s_hw->hl, MODE_GC16, temp_c);
+            ESP_LOGW(TAG, "EPD underrun recovered, pclk locked to 12 MHz");
+        }
     }
 
     // 红线 2：每次刷屏完成后立即拉低 SY7636A 高压供电，杜绝电泳极化损伤与静态漏电！
@@ -397,18 +519,22 @@ void hal_display_commit_wake_hint(void) {
     uint8_t *epd_fb = epd_hl_get_framebuffer(&s_hw->hl);
     EpdRect phys_area = sync_dirty_to_epdiy_fb(epd_fb);
 
-    read_pico_epd_use_scan(READ_PICO_EPD_SCAN_FULL);
-    epd_lcd_set_prefill_lines(32);
+    const bool use_fast_scan = !s_fast_scan_disabled;
+    read_pico_epd_use_scan(use_fast_scan ? READ_PICO_EPD_SCAN_FAST : READ_PICO_EPD_SCAN_FULL);
+    epd_lcd_set_prefill_lines(use_fast_scan ? 64 : 32);
     board_i2c_lock();
     epd_poweron();
-    int temp_c = (int)epd_ambient_temperature();
+    int temp_c = read_ambient_temp_cached_locked();
     board_i2c_unlock();
-    if (temp_c < 0)  temp_c = 0;
-    if (temp_c > 50) temp_c = 50;
 
     // 仅刷局部唤醒提示，不置位 s_panel_cleared_since_boot，确保紧随其后的正文页仍走完整清屏 GC16。
     // Fast partial DU for wake hint without marking cold clear done so main content still runs clean GC16.
-    (void)epd_hl_update_area(&s_hw->hl, MODE_DU, temp_c, phys_area);
+    enum EpdDrawError err = epd_hl_update_area(&s_hw->hl, MODE_DU, temp_c, phys_area);
+    if ((err & EPD_DRAW_EMPTY_LINE_QUEUE) && use_fast_scan) {
+        s_fast_scan_disabled = true;
+        read_pico_epd_use_scan(READ_PICO_EPD_SCAN_FULL);
+        epd_lcd_set_prefill_lines(32);
+    }
     board_i2c_lock();
     epd_poweroff();
     board_i2c_unlock();
@@ -500,17 +626,22 @@ static void input_monitor_task(void *arg) {
 
     for (;;) {
         if (s_input_paused || !s_hw) {
-            s_down           = false;
-            s_release_streak = 0;
+            s_down             = false;
+            s_release_streak   = 0;
+            s_input_ack_paused = true;
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
+        s_input_ack_paused = false;
 
         // 手指按下追踪期 8ms 高速采样；静止期通过 GPIO43 INT 中断 <1ms 零延迟唤醒，仅每 60ms 巡检电源键。
         // Track active touch at 8ms; while idle, wake in <1ms on GPIO43 INT and poll Power key every 60ms.
         uint32_t wait_ms = s_down ? TOUCH_ACTIVE_POLL_MS : (s_touch_irq_ready ? TOUCH_IDLE_WAIT_MS : 15U);
         uint32_t notif = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
-        if (s_input_paused) continue;
+        if (s_input_paused) {
+            s_input_ack_paused = true;
+            continue;
+        }
 
         bool woke_by_irq = (notif > 0U);
         uint64_t now = hal_uptime_ms();
@@ -519,8 +650,12 @@ static void input_monitor_task(void *arg) {
         if (s_hw->pmu_ready && now > 1500ULL && (now - s_last_pmu_ms >= 60ULL)) {
             s_last_pmu_ms = now;
             board_i2c_lock();
-            bool pwr_short = read_pico_pmu_take_key_short();
+            bool pwr_short = !s_input_paused && read_pico_pmu_take_key_short();
             board_i2c_unlock();
+            if (s_input_paused) {
+                s_input_ack_paused = true;
+                continue;
+            }
             if (pwr_short) {
                 hal_input_event_t pe = { 0 };
                 pe.type   = INPUT_EVT_KEY_SHORT;
@@ -536,8 +671,12 @@ static void input_monitor_task(void *arg) {
 
         cst836u_touch_t tp = { 0 };
         board_i2c_lock();
-        esp_err_t terr = cst836u_read(s_hw->touch, &tp);
+        esp_err_t terr = s_input_paused ? ESP_ERR_INVALID_STATE : cst836u_read(s_hw->touch, &tp);
         board_i2c_unlock();
+        if (s_input_paused) {
+            s_input_ack_paused = true;
+            continue;
+        }
         if (terr != ESP_OK) continue;
 
         if (tp.touched) {
@@ -657,9 +796,6 @@ static void input_monitor_task(void *arg) {
 }
 
 static void start_input_subsystem(void) {
-    if (!s_i2c_lock) {
-        s_i2c_lock = xSemaphoreCreateMutex();
-    }
     if (!s_input_queue) {
         s_input_queue = xQueueCreate(1, sizeof(hal_input_event_t));
     }
@@ -709,39 +845,55 @@ const char *hal_sdcard_root(void) { return "/sdcard"; }
 bool hal_storage_mount(const char *mount_point) {
     (void)mount_point;
     if (pp_msc_impl_active()) return false;
-    if (!read_pico_sd_present()) {
+    board_i2c_lock();
+    bool sd_present = read_pico_sd_present();
+    board_i2c_unlock();
+    if (!sd_present) {
         s_sd_mounted = false;
         return false;
     }
 
     // 大容量 FAT32 卡首次扫描空闲簇可能超过 1 秒，给予最高 5 秒渐进等待并在就绪/失败时立即退出。
     // Large FAT32 cards may take >1s in f_getfree when FSInfo is dirty; wait up to 5s and exit early.
+    board_i2c_lock();
     esp_err_t err = read_pico_sd_start_probe();
+    board_i2c_unlock();
     for (int i = 0; i < 200 && err == ESP_ERR_NOT_FINISHED; ++i) {
         vTaskDelay(pdMS_TO_TICKS(25));
         read_pico_sd_info_t info = { 0 };
+        board_i2c_lock();
         err = read_pico_sd_get_info(&info);
+        board_i2c_unlock();
         if (err == ESP_OK && info.mounted) {
             s_sd_mounted = true;
             return true;
         }
     }
     read_pico_sd_info_t info = { 0 };
+    board_i2c_lock();
     err = read_pico_sd_get_info(&info);
+    board_i2c_unlock();
     if (err == ESP_OK && info.mounted) {
         s_sd_mounted = true;
         return true;
     }
-    if (!info.needs_format && read_pico_sd_remount() == ESP_ERR_NOT_FINISHED) {
-        for (int i = 0; i < 120; ++i) {
-            vTaskDelay(pdMS_TO_TICKS(25));
-            err = read_pico_sd_get_info(&info);
-            if (err == ESP_OK && info.mounted) {
-                s_sd_mounted = true;
-                return true;
-            }
-            if (err != ESP_ERR_NOT_FINISHED) {
-                break;
+    if (!info.needs_format) {
+        board_i2c_lock();
+        esp_err_t remount_err = read_pico_sd_remount();
+        board_i2c_unlock();
+        if (remount_err == ESP_ERR_NOT_FINISHED) {
+            for (int i = 0; i < 120; ++i) {
+                vTaskDelay(pdMS_TO_TICKS(25));
+                board_i2c_lock();
+                err = read_pico_sd_get_info(&info);
+                board_i2c_unlock();
+                if (err == ESP_OK && info.mounted) {
+                    s_sd_mounted = true;
+                    return true;
+                }
+                if (err != ESP_ERR_NOT_FINISHED) {
+                    break;
+                }
             }
         }
     }
@@ -750,7 +902,9 @@ bool hal_storage_mount(const char *mount_point) {
 }
 
 void hal_storage_unmount(void) {
+    board_i2c_lock();
     (void)read_pico_sd_sync();
+    board_i2c_unlock();
     s_sd_mounted = false;
 }
 
@@ -763,7 +917,12 @@ bool hal_storage_is_mounted(void) {
     }
     s_last_cd_check_ms = now;
     read_pico_sd_info_t info = { 0 };
-    if (read_pico_sd_get_info(&info) == ESP_OK && info.mounted) {
+    // read_pico_sd_get_info 会经 I2C 读 FCA9555 SD_CD，必须持 I2C 锁避免与触控轮询并发撞线。
+    // read_pico_sd_get_info reads FCA9555 SD_CD over I2C; hold board_i2c_lock() to avoid bus contention.
+    board_i2c_lock();
+    esp_err_t err = read_pico_sd_get_info(&info);
+    board_i2c_unlock();
+    if (err == ESP_OK && info.mounted) {
         s_sd_mounted = true;
         return true;
     }
@@ -778,13 +937,26 @@ uint32_t hal_storage_free_mb(void) {
         return (uint32_t)(free_bytes / (1024ULL * 1024ULL));
     }
     read_pico_sd_info_t info = { 0 };
-    if (read_pico_sd_get_info(&info) == ESP_OK && info.mounted) {
+    board_i2c_lock();
+    esp_err_t err = read_pico_sd_get_info(&info);
+    board_i2c_unlock();
+    if (err == ESP_OK && info.mounted) {
         return (uint32_t)(info.free_bytes / (1024ULL * 1024ULL));
     }
     return 0;
 }
 
-bool hal_usb_msc_start(void)  { return pp_msc_impl_start(); }
+bool hal_usb_msc_start(void) {
+    if (pp_msc_impl_start()) {
+        s_sd_mounted = false;
+        return true;
+    }
+    // 启动失败时 pp_msc_impl_start 可能已先卸载本地 FATFS，立即重挂恢复 TF 卡可读态。
+    // If MSC start fails after local unmount, immediately remount /sdcard so local reading keeps working.
+    s_sd_mounted = false;
+    (void)hal_storage_mount("/sdcard");
+    return false;
+}
 void hal_usb_msc_stop(void)   { pp_msc_impl_stop(); (void)hal_storage_mount("/sdcard"); }
 
 bool hal_wifi_portal_start(char *out_ssid, size_t ssid_cap,
@@ -898,12 +1070,9 @@ static void wait_power_key_released(int timeout_ms) {
 void hal_pmu_enter_deep_sleep(void) {
     if (!s_hw) return;
 
-    // 0. 暂停后台触控采集任务与 GPIO43 中断，确保深睡/浅睡切换期间 I2C 零并发竞争。
-    // Pause background touch task & disable GPIO43 IRQ so I2C stays quiet across sleep transitions.
-    s_input_paused = true;
-    if (s_touch_irq_ready && s_touch_irq_gpio != GPIO_NUM_NC) {
-        (void)gpio_intr_disable(s_touch_irq_gpio);
-    }
+    // 0. 暂停后台触控采集任务与 GPIO43 中断并等待确认落稳，确保深睡/浅睡切换期间 I2C 零并发竞争。
+    // Pause background touch task & disable GPIO43 IRQ with handshake so I2C stays quiet across sleep transitions.
+    pause_input_subsystem();
 
     // 1. 彻底关闭高压轨、卸载 SD 卡并停掉加速度计。
     board_i2c_lock();
@@ -956,6 +1125,9 @@ void hal_pmu_enter_deep_sleep(void) {
     gpio_wakeup_disable((gpio_num_t)READ_PICO_IOE_INT_GPIO);
     (void)read_pico_ioe_wake();
     hal_pmu_set_wake_led(true);
+    // 等待唤醒电源键松开并排空抬手事件，避免松手产生的 KEY_SHORT 在唤醒后立刻再次触发锁屏。
+    // Wait for wake key release and drain events so release KEY_SHORT cannot bounce right back into sleep.
+    wait_power_key_released(500);
     board_i2c_lock();
     if (s_hw->touch) {
         (void)cst836u_wake(s_hw->touch);
@@ -966,7 +1138,8 @@ void hal_pmu_enter_deep_sleep(void) {
     if (s_input_queue) {
         xQueueReset(s_input_queue);
     }
-    s_input_paused = false;
+    s_input_ack_paused = false;
+    s_input_paused     = false;
     if (s_touch_irq_ready && s_touch_irq_gpio != GPIO_NUM_NC) {
         (void)gpio_intr_enable(s_touch_irq_gpio);
     }
@@ -974,13 +1147,17 @@ void hal_pmu_enter_deep_sleep(void) {
         xTaskNotifyGive(s_input_task);
     }
     (void)hal_storage_mount("/sdcard");
+
+    // 注入一次电源键唤醒事件给主状态机，确保浅睡返回后单按即退出 PP_VIEW_SLEEP、重绘正文并熄灭唤醒白灯！
+    // Enqueue a synthetic Power-key wake event so pp_app immediately exits PP_VIEW_SLEEP, repaints, and clears the wake LED!
+    hal_input_event_t wake_evt = { 0 };
+    wake_evt.type   = INPUT_EVT_KEY_SHORT;
+    wake_evt.key_id = HAL_KEY_POWER;
+    push_input_event(&wake_evt);
 }
 
 void hal_pmu_power_off(void) {
-    s_input_paused = true;
-    if (s_touch_irq_ready && s_touch_irq_gpio != GPIO_NUM_NC) {
-        (void)gpio_intr_disable(s_touch_irq_gpio);
-    }
+    pause_input_subsystem();
     board_i2c_lock();
     epd_poweroff();
     if (s_hw && s_hw->touch) {

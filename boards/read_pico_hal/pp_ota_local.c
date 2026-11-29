@@ -39,6 +39,26 @@ bool pp_ota_impl_apply(const char *bin_path, char *err_buf, size_t err_cap) {
         return false;
     }
 
+    // 擦除备用 OTA 分区前先预检文件尺寸与 ESP32 应用头魔数 (0xE9)，防止误刷整包合并镜像或损坏文件。
+    // Pre-validate image size and ESP32 app magic (0xE9) before erasing the inactive OTA slot.
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        if (err_buf) snprintf(err_buf, err_cap, "固件读取失败");
+        return false;
+    }
+    long fsz = ftell(fp);
+    if (fsz <= 32L || (uint64_t)fsz > (uint64_t)update_part->size || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        if (err_buf) snprintf(err_buf, err_cap, "镜像尺寸非法（需单槽 app 固件）");
+        return false;
+    }
+    uint8_t magic = 0;
+    if (fread(&magic, 1, 1, fp) != 1 || magic != 0xE9U || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        if (err_buf) snprintf(err_buf, err_cap, "镜像格式无效");
+        return false;
+    }
+
     const size_t chunk_sz = 32768U;
     uint8_t *buf = (uint8_t *)hal_psram_alloc(chunk_sz);
     if (!buf) {

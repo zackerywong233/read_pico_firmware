@@ -55,6 +55,8 @@ typedef struct {
 
 static uint32_t s_last_day_book_crc = 0;
 static char     s_last_day_str[12]  = { 0 };
+static bool     s_sd_dirs_ready     = false;
+static char     s_sd_dirs_root[PP_MAX_PATH] = { 0 };
 
 static void make_dir_if_missing(const char *path) {
     if (!path || !path[0]) return;
@@ -65,6 +67,7 @@ static const char *active_data_root(char *out_dir, size_t cap) {
     if (hal_storage_is_mounted()) {
         snprintf(out_dir, cap, "%s/ReadingData", hal_sdcard_root());
     } else {
+        s_sd_dirs_ready = false;
         make_dir_if_missing(hal_state_root());
         snprintf(out_dir, cap, "%s/ReadingData", hal_state_root());
     }
@@ -97,8 +100,15 @@ static void write_ord1_spec_readme_if_missing(const char *rd_dir) {
 }
 
 void pp_store_ensure_sd_dirs(void) {
-    if (!hal_storage_is_mounted()) return;
+    if (!hal_storage_is_mounted()) {
+        s_sd_dirs_ready = false;
+        return;
+    }
     const char *sd = hal_sdcard_root();
+    if (!sd || !sd[0]) return;
+    if (s_sd_dirs_ready && strcmp(s_sd_dirs_root, sd) == 0) {
+        return;
+    }
     char p[PP_MAX_PATH];
 
     const char *dirs[] = {
@@ -111,6 +121,8 @@ void pp_store_ensure_sd_dirs(void) {
     }
     snprintf(p, sizeof(p), "%s/ReadingData", sd);
     write_ord1_spec_readme_if_missing(p);
+    snprintf(s_sd_dirs_root, sizeof(s_sd_dirs_root), "%s", sd);
+    s_sd_dirs_ready = true;
 }
 
 static uint32_t crc32_step(uint32_t crc, const uint8_t *buf, size_t len) {
@@ -141,20 +153,30 @@ uint32_t pp_store_book_crc32(const char *book_path) {
     };
     crc = crc32_step(crc, sz_le, 4);
 
-    const size_t chunk_cap = 2048U;
-    uint8_t *chunk = (uint8_t *)hal_psram_alloc(chunk_cap);
-    if (!chunk) { fclose(f); return 0; }
+    const size_t window_bytes = 2048U;
+    uint8_t chunk[512];
     if (fseek(f, 0, SEEK_SET) == 0) {
-        size_t n = fread(chunk, 1, chunk_cap, f);
-        crc = crc32_step(crc, chunk, n);
-    }
-    if (sz > (long)chunk_cap) {
-        if (fseek(f, sz - (long)chunk_cap, SEEK_SET) == 0) {
-            size_t n = fread(chunk, 1, chunk_cap, f);
+        size_t rem = (sz < (long)window_bytes) ? (size_t)sz : window_bytes;
+        while (rem > 0) {
+            size_t want = rem < sizeof(chunk) ? rem : sizeof(chunk);
+            size_t n = fread(chunk, 1, want, f);
+            if (n == 0) break;
             crc = crc32_step(crc, chunk, n);
+            rem -= n;
         }
     }
-    hal_psram_free(chunk);
+    if (sz > (long)window_bytes) {
+        if (fseek(f, sz - (long)window_bytes, SEEK_SET) == 0) {
+            size_t rem = window_bytes;
+            while (rem > 0) {
+                size_t want = rem < sizeof(chunk) ? rem : sizeof(chunk);
+                size_t n = fread(chunk, 1, want, f);
+                if (n == 0) break;
+                crc = crc32_step(crc, chunk, n);
+                rem -= n;
+            }
+        }
+    }
     fclose(f);
     return ~crc;
 }
@@ -647,16 +669,27 @@ static void ord_row_to_anchor(const ord_prog_row_t *r, pp_reading_anchor_t *out)
     out->read_sessions  = r->read_sessions;
 }
 
-bool pp_store_save_progress(const pp_reading_anchor_t *anchor) {
+static bool bump_daily_stats(const char *ymd, uint32_t add_sec, uint32_t add_pages,
+                             uint32_t add_excerpts, uint32_t book_crc);
+
+bool pp_store_save_progress_and_activity(const pp_reading_anchor_t *anchor,
+                                         uint32_t add_read_sec, uint32_t add_pages,
+                                         bool new_session,
+                                         const hal_pmu_status_t *pmu_opt) {
     if (!anchor || anchor->book_crc32 == 0) return false;
     make_dir_if_missing(hal_state_root());
 
-    // 先合并已有累计时长，避免覆盖 total_read_sec
+    // 先合并已有累计时长与本次增量，避免覆盖 total_read_sec，同时单次写完 progress.tsv 杜绝双重落盘。
+    // Merge existing cumulative read time + delta so progress.tsv is rewritten only once per turn.
     pp_reading_anchor_t merged = *anchor;
     pp_reading_anchor_t prev;
     if (merged.total_read_sec == 0 && pp_store_load_progress(anchor->book_crc32, &prev)) {
         merged.total_read_sec = prev.total_read_sec;
         merged.read_sessions  = prev.read_sessions;
+    }
+    merged.total_read_sec += add_read_sec;
+    if (new_session) {
+        merged.read_sessions = merged.read_sessions ? (merged.read_sessions + 1U) : 1U;
     }
 
     char lfs_last[PP_MAX_PATH];
@@ -676,8 +709,20 @@ bool pp_store_save_progress(const pp_reading_anchor_t *anchor) {
         ok_sd = write_anchor_atomic(sd_pos, &merged);
     }
 
-    bool ok_ord = upsert_ord_progress(&merged, 0, false, NULL);
+    if (add_read_sec > 0 || add_pages > 0) {
+        char ymd[12], iso[20];
+        format_pmu_date(pmu_opt, ymd, iso);
+        (void)bump_daily_stats(ymd, add_read_sec, add_pages, 0, anchor->book_crc32);
+    }
+
+    // merged.total_read_sec 已含本次 add_read_sec，故此处传 add_sec=0 避免重复累加。
+    // merged.total_read_sec already includes add_read_sec; pass 0 to avoid double-counting.
+    bool ok_ord = upsert_ord_progress(&merged, 0, new_session, pmu_opt);
     return ok_lfs || ok_sd || ok_ord;
+}
+
+bool pp_store_save_progress(const pp_reading_anchor_t *anchor) {
+    return pp_store_save_progress_and_activity(anchor, 0, 0, false, NULL);
 }
 
 bool pp_store_load_progress_by_path(const char *full_path, uint32_t book_crc32,

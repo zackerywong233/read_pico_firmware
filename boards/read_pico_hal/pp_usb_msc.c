@@ -82,10 +82,16 @@ static sdmmc_card_t *init_raw_sdmmc_card(void) {
 
 bool pp_msc_impl_start(void) {
     if (s_msc_on) return true;
-    if (!read_pico_sd_present()) return false;
+    read_pico_i2c_lock();
+    bool sd_ok = read_pico_sd_present();
+    read_pico_i2c_unlock();
+    if (!sd_ok) return false;
 
     // 1. 先同步卸载本地 FATFS 挂载，确保本地与电脑主机互斥访问扇区。
+    // 1. Sync & unmount local FATFS first so host PC and MCU never touch sectors concurrently.
+    read_pico_i2c_lock();
     (void)read_pico_sd_sync();
+    read_pico_i2c_unlock();
 
     // 2. 初始化原始 1-bit SDMMC 卡句柄。
     s_msc_card = init_raw_sdmmc_card();

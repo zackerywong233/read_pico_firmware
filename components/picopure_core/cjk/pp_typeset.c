@@ -686,6 +686,11 @@ void pp_typeset_render_page_ex(pp_canvas_t *c, const pp_typeset_page_t *page,
 
     // 渲染所有已定位字形（含已摘录下划线回显与选中句/词反色高亮块）。
     // Render positioned glyphs, saved-excerpt underlines, and active selection highlights.
+    uint8_t cached_role = 0xFFU;
+    uint8_t cached_sz   = 0;
+    int     cached_asc  = 0;
+    int     dirty_x0 = c->width, dirty_y0 = c->height, dirty_x1 = 0, dirty_y1 = 0;
+
     for (uint16_t i = 0; i < page->glyph_count; ++i) {
         const pp_placed_glyph_t *pg = &page->glyphs[i];
         bool selected = (hl_glyph_start >= 0 && (int)i >= hl_glyph_start && (int)i < hl_glyph_end);
@@ -701,30 +706,53 @@ void pp_typeset_render_page_ex(pp_canvas_t *c, const pp_typeset_page_t *page,
         if (pp_font_get_glyph((pp_font_role_t)pg->role, pg->font_size_px,
                               cfg->style.weight_level, cfg->style.contrast_mode,
                               pg->codepoint, &g) && g.bitmap_4bpp) {
-            int ascent = pp_font_get_ascent((pp_font_role_t)pg->role, pg->font_size_px);
-            int gx0 = pg->x + pg->draw_dx + g.x_off;
-            int gy0 = pg->y_top + ascent + g.y_off;
-            int stride = (g.width + 1) / 2;
-            hal_display_mark_dirty((uint16_t)(gx0 < 0 ? 0 : gx0),
-                                   (uint16_t)(gy0 < 0 ? 0 : gy0), g.width, g.height);
-            for (int ry = 0; ry < g.height; ++ry) {
-                int dy = gy0 + ry;
-                if (dy < 0 || dy >= c->height) continue;
+            if (pg->role != cached_role || pg->font_size_px != cached_sz) {
+                cached_role = pg->role;
+                cached_sz   = pg->font_size_px;
+                cached_asc  = pp_font_get_ascent((pp_font_role_t)pg->role, pg->font_size_px);
+            }
+            const int gx0 = pg->x + pg->draw_dx + g.x_off;
+            const int gy0 = pg->y_top + cached_asc + g.y_off;
+            const int stride = (g.width + 1) / 2;
+
+            const int rx0 = (gx0 < 0) ? -gx0 : 0;
+            const int ry0 = (gy0 < 0) ? -gy0 : 0;
+            const int rx1 = (gx0 + g.width > c->width) ? (c->width - gx0) : g.width;
+            const int ry1 = (gy0 + g.height > c->height) ? (c->height - gy0) : g.height;
+            if (rx0 >= rx1 || ry0 >= ry1) continue;
+
+            if (gx0 + rx0 < dirty_x0) dirty_x0 = gx0 + rx0;
+            if (gy0 + ry0 < dirty_y0) dirty_y0 = gy0 + ry0;
+            if (gx0 + rx1 > dirty_x1) dirty_x1 = gx0 + rx1;
+            if (gy0 + ry1 > dirty_y1) dirty_y1 = gy0 + ry1;
+
+            for (int ry = ry0; ry < ry1; ++ry) {
                 const uint8_t *srow = &g.bitmap_4bpp[ry * stride];
-                for (int rx = 0; rx < g.width; ++rx) {
-                    int dx = gx0 + rx;
-                    if (dx < 0 || dx >= c->width) continue;
+                uint8_t       *drow = &c->fb[(size_t)(gy0 + ry) * c->stride];
+                for (int rx = rx0; rx < rx1; ++rx) {
                     uint8_t b = srow[rx >> 1];
                     uint8_t g4 = (rx & 1) == 0 ? (uint8_t)(b >> 4) : (uint8_t)(b & 0x0FU);
                     if (g4 == PP_GRAY_WHITE) continue;
+                    int dx = gx0 + rx;
+                    uint8_t *dp = &drow[dx >> 1];
                     if (selected) {
-                        pp_canvas_set_pixel(c, dx, dy, (uint8_t)(15U - g4));
-                    } else if (g4 < pp_canvas_get_pixel(c, dx, dy)) {
-                        pp_canvas_set_pixel(c, dx, dy, g4);
+                        uint8_t inv = (uint8_t)(15U - g4);
+                        if ((dx & 1) == 0) *dp = (uint8_t)((*dp & 0x0FU) | (uint8_t)(inv << 4));
+                        else               *dp = (uint8_t)((*dp & 0xF0U) | inv);
+                    } else if ((dx & 1) == 0) {
+                        uint8_t cur = (uint8_t)(*dp >> 4);
+                        if (g4 < cur) *dp = (uint8_t)((*dp & 0x0FU) | (uint8_t)(g4 << 4));
+                    } else {
+                        uint8_t cur = (uint8_t)(*dp & 0x0FU);
+                        if (g4 < cur) *dp = (uint8_t)((*dp & 0xF0U) | g4);
                     }
                 }
             }
         }
+    }
+    if (dirty_x1 > dirty_x0 && dirty_y1 > dirty_y0) {
+        hal_display_mark_dirty((uint16_t)dirty_x0, (uint16_t)dirty_y0,
+                               (uint16_t)(dirty_x1 - dirty_x0), (uint16_t)(dirty_y1 - dirty_y0));
     }
 
     // 为页内脚注角标绘制精确对齐的实线底边（严格以 visual_rect 为准，绝不向左溢出覆盖前文汉字）。

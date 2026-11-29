@@ -66,6 +66,10 @@ static uint32_t           s_wake_hint_counter = 0;
 static uint32_t           s_wake_led_on_cnt   = 0;
 static bool               s_wake_led_active   = false;
 static bool               s_mock_dirty        = false;
+static uint16_t           s_dirty_x0 = 0, s_dirty_y0 = 0, s_dirty_x1 = 0, s_dirty_y1 = 0;
+static uint16_t           s_last_commit_w     = 0;
+static uint16_t           s_last_commit_h     = 0;
+static uint32_t           s_pmu_poll_counter  = 0;
 static uint64_t           s_mock_now_ms       = 1000ULL;
 static bool               s_mock_opening_flag = false;
 static bool               s_mock_sd_mounted   = true;
@@ -107,17 +111,33 @@ uint16_t hal_display_height(void) {
 
 uint8_t *hal_display_begin_frame(void) {
     s_mock_dirty = false;
+    s_dirty_x0 = s_dirty_y0 = s_dirty_x1 = s_dirty_y1 = 0;
     return s_mock_fb;
 }
 
 void hal_display_mark_dirty(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
-    (void)x; (void)y;
-    if (w > 0 && h > 0) s_mock_dirty = true;
+    if (w == 0 || h == 0) return;
+    uint16_t cw = hal_display_width();
+    uint16_t ch = hal_display_height();
+    if (x >= cw || y >= ch) return;
+    uint16_t x1 = (x + w > cw) ? cw : (uint16_t)(x + w);
+    uint16_t y1 = (y + h > ch) ? ch : (uint16_t)(y + h);
+    if (!s_mock_dirty) {
+        s_mock_dirty = true;
+        s_dirty_x0 = x; s_dirty_y0 = y; s_dirty_x1 = x1; s_dirty_y1 = y1;
+    } else {
+        if (x < s_dirty_x0)  s_dirty_x0 = x;
+        if (y < s_dirty_y0)  s_dirty_y0 = y;
+        if (x1 > s_dirty_x1) s_dirty_x1 = x1;
+        if (y1 > s_dirty_y1) s_dirty_y1 = y1;
+    }
 }
 
 void hal_display_commit_frame(epd_refresh_mode_t mode) {
     if (!s_mock_dirty) return;
     s_last_refresh_mode = mode;
+    s_last_commit_w = (uint16_t)(s_dirty_x1 - s_dirty_x0);
+    s_last_commit_h = (uint16_t)(s_dirty_y1 - s_dirty_y0);
     s_commit_counter++;
     s_mock_dirty = false;
 }
@@ -128,12 +148,44 @@ void hal_display_commit_wake_hint(void) {
     s_mock_dirty = false;
 }
 
+static size_t s_psram_live_bytes  = 0;
+static size_t s_psram_peak_bytes  = 0;
+static size_t s_psram_limit_bytes = 0; // 0 表示不设上限；非 0 模拟 ESP32-S3 8MB PSRAM 硬顶
+
+typedef struct {
+    size_t size;
+    size_t magic;
+} mock_psram_hdr_t;
+
+#define MOCK_PSRAM_MAGIC ((size_t)0x5053524DU)
+
 void *hal_psram_alloc(size_t bytes) {
-    return calloc(1, bytes ? bytes : 1);
+    size_t req = bytes ? bytes : 1U;
+    if (s_psram_limit_bytes > 0 && s_psram_live_bytes + req > s_psram_limit_bytes) {
+        return NULL;
+    }
+    mock_psram_hdr_t *h = (mock_psram_hdr_t *)calloc(1, sizeof(mock_psram_hdr_t) + req);
+    if (!h) return NULL;
+    h->size  = req;
+    h->magic = MOCK_PSRAM_MAGIC;
+    s_psram_live_bytes += req;
+    if (s_psram_live_bytes > s_psram_peak_bytes) {
+        s_psram_peak_bytes = s_psram_live_bytes;
+    }
+    return (void *)(h + 1);
 }
 
 void hal_psram_free(void *ptr) {
-    if (ptr) free(ptr);
+    if (!ptr) return;
+    mock_psram_hdr_t *h = ((mock_psram_hdr_t *)ptr) - 1;
+    if (h->magic == MOCK_PSRAM_MAGIC) {
+        if (s_psram_live_bytes >= h->size) s_psram_live_bytes -= h->size;
+        else s_psram_live_bytes = 0;
+        h->magic = 0;
+        free(h);
+    } else {
+        free(ptr);
+    }
 }
 
 uint64_t hal_uptime_ms(void) { return s_mock_now_ms; }
@@ -199,6 +251,7 @@ bool hal_ota_apply_local_file(const char *bin_path, char *err_buf, size_t err_ca
 
 bool hal_pmu_get_status(hal_pmu_status_t *out) {
     if (!out) return false;
+    s_pmu_poll_counter++;
     memset(out, 0, sizeof(*out));
     out->battery_percent = s_mock_batt_pct;
     out->battery_mv      = 4020;
@@ -1951,6 +2004,651 @@ static bool test_multi_wifi_vault_and_crypto(void) {
     return true;
 }
 
+/* ---- 测试 14：真机 8MB PSRAM 硬预算下 3 页书架上下翻页 + 20MB+ EPUB 与小 TXT 反复切换 ---- */
+
+static bool test_3page_bookshelf_and_8mb_psram_budget(void) {
+    printf("[14/14] Testing 3-page bookshelf pagination & 20MB+ EPUB / TXT under strict 8MB PSRAM cap...\n");
+
+    char books_dir[320];
+    snprintf(books_dir, sizeof(books_dir), "%s/Books", s_sdcard_root);
+    char clear_cmd[600];
+    snprintf(clear_cmd, sizeof(clear_cmd), "rm -rf '%s'/* '%s'/* '%s'/.picopure",
+             s_state_root, s_sdcard_root, s_sdcard_root);
+    (void)system(clear_cmd);
+    mkdir_p(books_dir);
+
+    // 1. 构造 1 本 21MB+ 大体积 EPUB（含 1500+ ZIP 条目）与 17 本几百 KB 的 TXT，构成 3 页书架（含手札共 19 项）
+    const char *container_xml =
+        "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+        "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+    const char *ch_xhtml =
+        "<html><body><h1>第一卷</h1><p>这是一本超过二十兆体积的巨型电子书测试章节，验证在真机 8MB PSRAM 硬顶下稳定秒开。</p></body></html>";
+
+    const size_t pad_count   = 11;
+    const size_t pad_each_sz = 2U * 1024U * 1024U; // 11 * 2MB = 22MB payload
+    uint8_t *pad_blob = (uint8_t *)calloc(1, pad_each_sz);
+    T_ASSERT(pad_blob != NULL, "alloc temporary 2MB test blob on host");
+    memset(pad_blob, 'A', pad_each_sz);
+
+    const size_t extra_css = 1500;
+    const size_t total_z   = 3 + pad_count + extra_css;
+    const char **znames    = (const char **)calloc(total_z, sizeof(char *));
+    const uint8_t **zdatas = (const uint8_t **)calloc(total_z, sizeof(uint8_t *));
+    size_t *zlens          = (size_t *)calloc(total_z, sizeof(size_t));
+    char **dyn_names       = (char **)calloc(pad_count + extra_css, sizeof(char *));
+
+    size_t opf_cap = 256U * 1024U;
+    char *opf_xml  = (char *)calloc(1, opf_cap);
+    size_t opf_pos = (size_t)snprintf(
+        opf_xml, opf_cap,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><package version=\"2.0\">"
+        "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>二十兆巨著</dc:title></metadata>"
+        "<manifest><item id=\"ch1\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>");
+    znames[0] = "META-INF/container.xml"; zdatas[0] = (const uint8_t *)container_xml; zlens[0] = strlen(container_xml);
+    znames[1] = "OEBPS/content.opf";
+    znames[2] = "OEBPS/ch1.xhtml";        zdatas[2] = (const uint8_t *)ch_xhtml;      zlens[2] = strlen(ch_xhtml);
+
+    for (size_t i = 0; i < pad_count; ++i) {
+        dyn_names[i] = (char *)malloc(48);
+        snprintf(dyn_names[i], 48, "OEBPS/assets/blob_%02zu.bin", i);
+        znames[3 + i] = dyn_names[i];
+        zdatas[3 + i] = pad_blob;
+        zlens[3 + i]  = pad_each_sz;
+    }
+    const uint8_t dummy_css[] = "p{margin:0;}";
+    for (size_t i = 0; i < extra_css; ++i) {
+        dyn_names[pad_count + i] = (char *)malloc(48);
+        snprintf(dyn_names[pad_count + i], 48, "OEBPS/styles/s_%04zu.css", i);
+        if (i < 1000 && opf_pos + 128 < opf_cap) {
+            opf_pos += (size_t)snprintf(opf_xml + opf_pos, opf_cap - opf_pos,
+                                        "<item id=\"s%zu\" href=\"styles/s_%04zu.css\" media-type=\"text/css\"/>", i, i);
+        }
+        znames[3 + pad_count + i] = dyn_names[pad_count + i];
+        zdatas[3 + pad_count + i] = dummy_css;
+        zlens[3 + pad_count + i]  = sizeof(dummy_css) - 1;
+    }
+    opf_pos += (size_t)snprintf(opf_xml + opf_pos, opf_cap - opf_pos,
+                                "</manifest><spine><itemref idref=\"ch1\"/></spine></package>");
+    zdatas[1] = (const uint8_t *)opf_xml;
+    zlens[1]  = opf_pos;
+
+    char giant_epub[384];
+    snprintf(giant_epub, sizeof(giant_epub), "%s/01_giant_22mb.epub", books_dir);
+    T_ASSERT(write_stored_zip(giant_epub, znames, zdatas, zlens, total_z),
+             "generated 22MB+ 1514-entry EPUB test book");
+    for (size_t i = 0; i < pad_count + extra_css; ++i) free(dyn_names[i]);
+    free(dyn_names); free(znames); free(zdatas); free(zlens); free(opf_xml); free(pad_blob);
+
+    struct stat gst;
+    T_ASSERT(stat(giant_epub, &gst) == 0 && gst.st_size > 20L * 1024L * 1024L,
+             "giant EPUB size exceeds 20MB on disk");
+
+    // 创建 17 本约 240KB 的 TXT，外加 1 本损坏的 .epub 校验失败提示不阻断后续打开
+    const char *para = "第1章 轻舟已过万重山\n两岸猿声啼不住，轻舟已过万重山。墨简三页书架翻页后任意书籍均可秒开。\n\n";
+    size_t para_len = strlen(para);
+    for (int i = 2; i <= 18; ++i) {
+        char tp[384];
+        snprintf(tp, sizeof(tp), "%s/%02d_small_book.txt", books_dir, i);
+        FILE *f = fopen(tp, "wb");
+        T_ASSERT(f != NULL, "create 240KB test TXT book");
+        for (int rep = 0; rep < 2000; ++rep) {
+            fwrite(para, 1, para_len, f);
+        }
+        fclose(f);
+    }
+
+    // 2. 开启严格 8MB ESP32-S3 PSRAM 硬预算模拟：
+    //    8192KB - epdiy(1625KB) - s_canvas_fb(406KB) - ESP-IDF/FatFS/LittleFS(256KB) = 5905KB
+    s_psram_live_bytes  = 0;
+    s_psram_peak_bytes  = 0;
+    s_psram_limit_bytes = 5905U * 1024U;
+    s_mock_sd_mounted   = true;
+
+    pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
+    T_ASSERT(pp_app_init(&opts), "pp_app_init succeeds within strict 8MB PSRAM ceiling");
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "boots to 3-page PP_VIEW_LIBRARY");
+    size_t lib_baseline_bytes = s_psram_live_bytes;
+
+    // 3. 在 3 页书架上来回切换上下页（第1页 -> 第2页 -> 第3页 -> 第2页 -> 第1页）
+    send_tap(590, 1176); // Page 1 -> Page 2
+    send_tap(590, 1176); // Page 2 -> Page 3
+    send_tap(100, 1176); // Page 3 -> Page 2
+    send_tap(100, 1176); // Page 2 -> Page 1
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "3-page bookshelf up/down switching stays in Library");
+
+    // 4. 在第 1 页点击 Row 0（22MB+ 大 EPUB）-> 必须成功打开！
+    send_tap(300, 120);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER,
+             "opened 22MB+ EPUB from page 1 after switching bookshelf pages up/down");
+    send_tap(340, 600); // 关闭首启导览蒙版
+    if (pp_app_current_view() == PP_VIEW_READER_MENU) send_key(HAL_KEY_2, false);
+
+    // 5. 长按 KEY2 返回书架 -> 确认旧书 PSRAM 已释放 -> 翻至第 2 页打开小 TXT！
+    send_key(HAL_KEY_2, true);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "KEY2 long returns from 22MB+ EPUB to Library");
+    T_ASSERT(s_psram_live_bytes <= lib_baseline_bytes + 4096U,
+             "returning to Library releases previous pp_book_doc_t PSRAM cleanly");
+
+    // 此时置顶出现「继续阅读」大卡（每页 6 行，仍为 3+ 页），翻至第 2 页点击 Row 0（小 TXT）
+    send_tap(590, 1176); // Page 1 -> Page 2
+    send_tap(300, 320);  // Row 0 on Page 2 (list_y=272, row_h=143 -> 272..415)
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER,
+             "opened small TXT on page 2 after reading 22MB+ EPUB");
+
+    // 6. 返回书架 -> 翻至第 3 页 -> 再打开第 3 页小 TXT！
+    send_key(HAL_KEY_2, true);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "returned to Library from page-2 TXT");
+    send_tap(590, 1176); // Page 2 -> Page 3 (note: lib_focus_idx stayed on page 2)
+    send_tap(300, 320);  // Row 0 on Page 3
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER,
+             "opened small TXT on page 3 after switching bookshelf pages");
+
+    // 7. 返回书架 -> 翻回第 1 页 -> 点击置顶继续阅读大卡重新打开！
+    send_key(HAL_KEY_2, true);
+    send_tap(100, 1176); // Prev page
+    send_tap(100, 1176); // Back to page 1
+    send_tap(300, 160);  // Resume card (y=78..258)
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER,
+             "re-opened book via Resume card after multi-page bookshelf navigation");
+
+    // 8. 验证峰值 PSRAM 距 8MB 硬件上限仍保留充裕余量（> 512KB）
+    T_ASSERT(s_psram_peak_bytes + 512U * 1024U <= s_psram_limit_bytes,
+             "peak PSRAM stayed >512KB below strict 8MB ESP32-S3 hardware ceiling");
+
+    pp_app_shutdown();
+    T_ASSERT(s_psram_live_bytes == 0, "zero PSRAM leaks after shutdown");
+    s_psram_limit_bytes = 0;
+    return true;
+}
+
+/* ---- 测试 15：书架阅读状态有序排列（在读→未读→已读完）与顶部「仅未读」一键筛选 ---- */
+
+static uint32_t count_dark_pixels_rect(const uint8_t *fb, int x0, int y0, int x1, int y1) {
+    uint32_t cnt = 0;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            uint8_t b = fb[(size_t)y * (EPD_PORTRAIT_WIDTH / 2) + (size_t)(x >> 1)];
+            uint8_t g = (x & 1) == 0 ? (uint8_t)(b >> 4) : (uint8_t)(b & 0x0FU);
+            if (g < 8) cnt++;
+        }
+    }
+    return cnt;
+}
+
+static bool test_bookshelf_unread_filter_and_sort(void) {
+    printf("[15/15] Testing bookshelf status-grouped sort & topbar Unread filter...\n");
+
+    char books_dir[320], sub_dir[360], rd_dir[320], prog_tsv[360];
+    snprintf(books_dir, sizeof(books_dir), "%s/Books", s_sdcard_root);
+    snprintf(sub_dir,   sizeof(sub_dir),   "%s/科幻", books_dir);
+    snprintf(rd_dir,    sizeof(rd_dir),    "%s/ReadingData", s_sdcard_root);
+    char clear_cmd[600];
+    snprintf(clear_cmd, sizeof(clear_cmd), "rm -rf '%s'/* '%s'/* '%s'/.picopure",
+             s_state_root, s_sdcard_root, s_sdcard_root);
+    (void)system(clear_cmd);
+    mkdir_p(sub_dir);
+    mkdir_p(rd_dir);
+
+    const struct { const char *rel; const char *body; } files[] = {
+        { "Books/a_finished.txt", "第1章 已读完测试书\n本书已读完，不应排在未读前面，且开启仅未读时应隐藏。\n" },
+        { "Books/b_reading.txt",  "第1章 在读中测试书\n本书正在阅读进度 40%，开启仅未读时应隐藏。\n" },
+        { "Books/c_unread_1.txt", "第1章 未读一\n第一本未读书籍，开启仅未读后应排在首位藏书。\n" },
+        { "Books/d_unread_2.txt", "第1章 未读二\n第二本未读书籍。\n" },
+        { "Books/科幻/s1_done.txt",   "第1章 科幻已读完\n子目录已读完书籍。\n" },
+        { "Books/科幻/s2_unread.txt", "第1章 科幻未读\n子目录未读书籍。\n" },
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        char fp_buf[400];
+        snprintf(fp_buf, sizeof(fp_buf), "%s/%s", s_sdcard_root, files[i].rel);
+        FILE *f = fopen(fp_buf, "wb");
+        T_ASSERT(f != NULL, "create bookshelf filter test file");
+        fwrite(files[i].body, 1, strlen(files[i].body), f);
+        fclose(f);
+    }
+
+    // 预置 ORD-1 progress.tsv：标记 a_finished (100%)、b_reading (40%)、s1_done (100%)
+    snprintf(prog_tsv, sizeof(prog_tsv), "%s/progress.tsv", rd_dir);
+    FILE *pf = fopen(prog_tsv, "wb");
+    T_ASSERT(pf != NULL, "create ORD-1 progress.tsv");
+    fprintf(pf, "# ORD-1 progress.tsv\n");
+    fprintf(pf, "# book_id\tformat\tfile_size\tprogress_pct\tstatus\ttotal_read_sec\t"
+                "read_sessions\tspine_idx\tblock_idx\tbyte_offset\tupdated_at\trel_path\ttitle\tchapter\n");
+    fprintf(pf, "11111111\tTXT\t0\t40\treading\t600\t2\t0\t0\t0\t2026-11-29T10:00\tBooks/b_reading.txt\tb_reading\t第1章\n");
+    fprintf(pf, "22222222\tTXT\t0\t100\tfinished\t1800\t3\t0\t0\t0\t2026-11-29T09:00\tBooks/a_finished.txt\ta_finished\t第1章\n");
+    fprintf(pf, "33333333\tTXT\t0\t100\tfinished\t900\t1\t0\t0\t0\t2026-11-29T08:00\tBooks/科幻/s1_done.txt\ts1_done\t第1章\n");
+    fclose(pf);
+
+    // 启动并回到书架（置顶显示继续阅读卡 b_reading，每页 6 行，list_y=272, row_h=143）
+    s_mock_sd_mounted = true;
+    pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
+    T_ASSERT(pp_app_init(&opts), "pp_app_init succeeds for unread filter test");
+    if (pp_app_current_view() == PP_VIEW_READER) {
+        send_tap(340, 600); // 关闭首启导览
+        send_key(HAL_KEY_2, true); // 返回书架
+    }
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "on PP_VIEW_LIBRARY");
+
+    // 1. 像素级核验顶栏间隙零重叠：[仅未读](192..296) 与 [阅读记录](306..442) 与 [设置](452..540) 之间留白纯白
+    T_ASSERT(count_dark_pixels_rect(s_mock_fb, 180, 18, 190, 54) == 0,
+             "clean white gap between title and [仅未读] button");
+    T_ASSERT(count_dark_pixels_rect(s_mock_fb, 297, 18, 305, 54) == 0,
+             "clean white gap between [仅未读] and [阅读记录] button");
+    T_ASSERT(count_dark_pixels_rect(s_mock_fb, 443, 18, 451, 54) == 0,
+             "clean white gap between [阅读记录] and [设置] button");
+
+    uint32_t filter_dark_off = count_dark_pixels_rect(s_mock_fb, 196, 18, 292, 54);
+
+    // 2. 轻触顶栏 [仅未读] (x=244, y=36)：按钮反色变黑，且 b_reading / a_finished 被过滤！
+    send_tap(244, 36);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "tapping [仅未读] stays on PP_VIEW_LIBRARY");
+    uint32_t filter_dark_on = count_dark_pixels_rect(s_mock_fb, 196, 18, 292, 54);
+    T_ASSERT(filter_dark_on > filter_dark_off + 1500U,
+             "[仅未读] button renders solid inverted black when active");
+
+    // 此时列表为：Row 0=[目录]科幻, Row 1=c_unread_1, Row 2=d_unread_2, Row 3=内置手札
+    // 点击 Row 1 (y=272 + 143 + 40 = 455) 应打开未读书籍 c_unread_1（而非被隐藏的 b_reading/a_finished）
+    send_tap(300, 455);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER,
+             "Row 1 under Unread filter opens unread book c_unread_1");
+
+    // 返回书架（筛选仍保持开启），点击 Row 0 (y=320) 进入子目录 [目录] 科幻
+    send_key(HAL_KEY_2, true);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "returned to Library with Unread filter still active");
+    send_tap(300, 320); // Row 0: [目录] 科幻 (无继续阅读卡，list_y=78, row_h=131)
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "entered subfolder 科幻 under Unread filter");
+
+    // 子目录内 s1_done (100%) 已隐藏，仅剩 Row 0 = s2_unread；点击 Row 1 (y=260) 不应打开任何书
+    send_tap(300, 260);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY,
+             "subfolder under Unread filter hides finished book s1_done (only 1 row visible)");
+    // 点击 Row 0 (y=120) 打开 s2_unread
+    send_tap(300, 120);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER,
+             "Row 0 in subfolder opens unread book s2_unread");
+
+    // 返回子目录书架，在子目录顶栏点击 [仅未读] (x=390, y=36) 关闭筛选，验证 s1_done 恢复可见
+    send_key(HAL_KEY_2, true);
+    send_tap(390, 36); // 子目录无 [阅读记录]，[仅未读] 位于 x=338..442
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "toggled Unread filter OFF inside subfolder");
+    send_tap(300, 260); // 关闭筛选后 Row 1 恢复显示已读完的 s1_done（排在未读之后）
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER,
+             "turning Unread filter OFF restores finished book s1_done at Row 1");
+
+    pp_app_shutdown();
+    return true;
+}
+
+static bool test_firmware_audit_fixes(void) {
+    printf("[16/16] Testing firmware audit fixes: coalesced ORD-1 write, legacy .pos unread sync & BMP INT32_MIN...\n");
+
+    // 1. 验证 BMP INT32_MIN 畸形高度头部被安全拒绝且无有符号溢出 UB
+    uint8_t bad_bmp[32] = { 0 };
+    bad_bmp[0] = 'B'; bad_bmp[1] = 'M';
+    bad_bmp[18] = 64; // width = 64
+    bad_bmp[25] = 0x80; // height = -2147483648 (INT32_MIN)
+    uint16_t bw = 0, bh = 0;
+    T_ASSERT(!pp_image_probe_header(bad_bmp, sizeof(bad_bmp), &bw, &bh),
+             "malformed BMP with INT32_MIN height is safely rejected");
+
+    // 2. 验证 PP_FW_VERSION 不再滞后于 v2.1.4
+    T_ASSERT(strcmp(PP_FW_VERSION, "v2.1.4") == 0, "PP_FW_VERSION updated to v2.1.4");
+
+    // 3. 验证 pp_store_save_progress_and_activity 单次写入不重复累加时长/会话
+    char clean_sd[256], clean_lfs[256], books_dir[280], prog_dir[280];
+    snprintf(clean_sd,  sizeof(clean_sd),  "%s_audit_sd",  s_sdcard_root);
+    snprintf(clean_lfs, sizeof(clean_lfs), "%s_audit_lfs", s_state_root);
+    snprintf(books_dir, sizeof(books_dir), "%s/Books", clean_sd);
+    snprintf(prog_dir,  sizeof(prog_dir),  "%s/.picopure/progress", clean_sd);
+    mkdir_p(clean_sd);
+    mkdir_p(clean_lfs);
+    mkdir_p(books_dir);
+    mkdir_p(prog_dir);
+    snprintf(s_sdcard_root, sizeof(s_sdcard_root), "%s", clean_sd);
+    snprintf(s_state_root,  sizeof(s_state_root),  "%s", clean_lfs);
+    s_mock_sd_mounted = true;
+
+    char legacy_book[320], unread_book[320];
+    snprintf(legacy_book, sizeof(legacy_book), "%s/a_legacy_done.txt", books_dir);
+    snprintf(unread_book, sizeof(unread_book), "%s/b_truly_unread.txt", books_dir);
+    FILE *f1 = fopen(legacy_book, "wb");
+    T_ASSERT(f1 != NULL, "create legacy_book");
+    fprintf(f1, "第一章 旧版进度测试\n这是仅有 .pos 进度文件的测试书籍。\n");
+    fclose(f1);
+    FILE *f2 = fopen(unread_book, "wb");
+    T_ASSERT(f2 != NULL, "create unread_book");
+    fprintf(f2, "第一章 真正未读书籍\n这是尚未阅读过的测试书籍正文。\n");
+    fclose(f2);
+
+    uint32_t leg_crc = pp_store_book_crc32(legacy_book);
+    T_ASSERT(leg_crc != 0U, "legacy_book CRC32 valid");
+
+    // 先验证单次合并写进度+活跃时长不重复累加
+    pp_reading_anchor_t anc = { 0 };
+    anc.book_crc32   = leg_crc;
+    anc.progress_pct = 100;
+    snprintf(anc.book_path, sizeof(anc.book_path), "%s", legacy_book);
+    snprintf(anc.book_title, sizeof(anc.book_title), "a_legacy_done");
+    snprintf(anc.format, sizeof(anc.format), "TXT");
+    hal_pmu_status_t pmu = { .year = 2026, .month = 11, .day = 29, .hour = 14, .minute = 30 };
+    T_ASSERT(pp_store_save_progress_and_activity(&anc, 120U, 5U, true, &pmu),
+             "coalesced save_progress_and_activity succeeds");
+    pp_reading_anchor_t loaded = { 0 };
+    T_ASSERT(pp_store_load_progress(leg_crc, &loaded) && loaded.total_read_sec == 120U &&
+             loaded.read_sessions == 1U,
+             "coalesced save records exact 120s and 1 session without double-counting");
+
+    // 删除 progress.tsv 与 last_session.bin，仅保留 .picopure/progress/<crc>.pos 模拟旧版升级卡
+    char tsv_p[320], last_p[320];
+    snprintf(tsv_p,  sizeof(tsv_p),  "%s/ReadingData/progress.tsv", clean_sd);
+    snprintf(last_p, sizeof(last_p), "%s/last_session.bin", clean_lfs);
+    remove(tsv_p);
+    remove(last_p);
+
+    pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
+    T_ASSERT(pp_app_init(&opts), "pp_app_init succeeds for legacy .pos filter test");
+    if (pp_app_current_view() == PP_VIEW_READER) {
+        send_tap(340, 600);
+        send_key(HAL_KEY_2, true);
+    }
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "on PP_VIEW_LIBRARY");
+
+    // 开启 [仅未读]：仅有 .pos 的 a_legacy_done (100%) 应自动被探测、重排并隐藏，Row 0 为 b_truly_unread！
+    send_tap(244, 36);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "toggled [仅未读] ON with legacy .pos book");
+    // 无继续阅读卡：list_y=78, row_h=150（portrait 6 rows），Row 0=b_truly_unread, Row 1=内置手札, Row 2 空
+    send_tap(300, 78 + 150 * 2 + 40);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY,
+             "legacy .pos finished book is hidden under [仅未读] (only 2 visible rows: unread + guide)");
+
+    pp_app_shutdown();
+    return true;
+}
+
+/* ---- 17. 性能优化回归验证：4向分块旋转等价、双区字形缓存、TXT窗口复用/预取、延迟落盘与局部重绘 ---- */
+
+static void ref_sync_orient(const uint8_t *src_fb, uint8_t *dst_fb, epd_orientation_t orient,
+                            uint16_t lx0, uint16_t ly0, uint16_t lx1, uint16_t ly1) {
+    const uint16_t cw = (orient == EPD_ORIENT_90_LANDSCAPE_R || orient == EPD_ORIENT_270_LANDSCAPE_L)
+                            ? EPD_LANDSCAPE_WIDTH : EPD_PORTRAIT_WIDTH;
+    const uint16_t c_stride = (uint16_t)((cw + 1U) / 2U);
+    const uint16_t p_stride = EPD_LANDSCAPE_WIDTH / 2;
+    for (uint16_t ly = ly0; ly < ly1; ++ly) {
+        const uint8_t *srow = &src_fb[(size_t)ly * c_stride];
+        for (uint16_t lx = lx0; lx < lx1; ++lx) {
+            uint8_t sb = srow[lx >> 1];
+            uint8_t g4 = (lx & 1U) == 0 ? (uint8_t)(sb >> 4) : (uint8_t)(sb & 0x0FU);
+            int px = 0, py = 0;
+            if (orient == EPD_ORIENT_90_LANDSCAPE_R)      { px = lx; py = ly; }
+            else if (orient == EPD_ORIENT_0_PORTRAIT)     { px = ly; py = (EPD_PORTRAIT_WIDTH - 1) - lx; }
+            else if (orient == EPD_ORIENT_180_PORTRAIT_L) { px = (EPD_PORTRAIT_HEIGHT - 1) - ly; py = lx; }
+            else                                          { px = (EPD_LANDSCAPE_WIDTH - 1) - lx; py = (EPD_LANDSCAPE_HEIGHT - 1) - ly; }
+            uint8_t *dp = &dst_fb[(size_t)py * p_stride + (size_t)(px >> 1)];
+            if ((px & 1) == 0) *dp = (uint8_t)((*dp & 0xF0U) | g4);
+            else               *dp = (uint8_t)((*dp & 0x0FU) | (uint8_t)(g4 << 4));
+        }
+    }
+}
+
+static void fast_sync_orient(const uint8_t *src_fb, uint8_t *dst_fb, epd_orientation_t orient,
+                             uint16_t lx0, uint16_t ly0, uint16_t lx1, uint16_t ly1) {
+    const uint16_t cw = (orient == EPD_ORIENT_90_LANDSCAPE_R || orient == EPD_ORIENT_270_LANDSCAPE_L)
+                            ? EPD_LANDSCAPE_WIDTH : EPD_PORTRAIT_WIDTH;
+    const uint16_t c_stride = (uint16_t)((cw + 1U) / 2U);
+    const uint16_t p_stride = EPD_LANDSCAPE_WIDTH / 2;
+    if (orient == EPD_ORIENT_90_LANDSCAPE_R) {
+        uint16_t bx0 = lx0 >> 1, bx1 = (lx1 + 1U) >> 1;
+        for (uint16_t y = ly0; y < ly1; ++y) {
+            const uint8_t *src = &src_fb[(size_t)y * c_stride];
+            uint8_t       *dst = &dst_fb[(size_t)y * p_stride];
+            for (uint16_t b = bx0; b < bx1; ++b) dst[b] = (uint8_t)((src[b] >> 4) | (src[b] << 4));
+        }
+        return;
+    }
+    if (orient == EPD_ORIENT_270_LANDSCAPE_L) {
+        uint16_t bx0 = lx0 >> 1, bx1 = (lx1 + 1U) >> 1;
+        for (uint16_t ly = ly0; ly < ly1; ++ly) {
+            const uint8_t *src = &src_fb[(size_t)ly * c_stride];
+            uint8_t       *dst = &dst_fb[(size_t)(EPD_LANDSCAPE_HEIGHT - 1U - ly) * p_stride];
+            for (uint16_t b = bx0; b < bx1; ++b) dst[p_stride - 1U - b] = src[b];
+        }
+        return;
+    }
+    uint16_t ax0 = (uint16_t)(lx0 & ~1U), ax1 = (uint16_t)((lx1 + 1U) & ~1U);
+    uint16_t ay0 = (uint16_t)(ly0 & ~1U), ay1 = (uint16_t)((ly1 + 1U) & ~1U);
+    uint8_t tile[16][8];
+    if (orient == EPD_ORIENT_0_PORTRAIT) {
+        for (uint16_t by = ay0; by < ay1; by += 16U) {
+            uint16_t bh = (ay1 - by > 16U) ? 16U : (uint16_t)(ay1 - by);
+            uint16_t nb_y = bh >> 1, pb_dst = by >> 1;
+            for (uint16_t bx = ax0; bx < ax1; bx += 16U) {
+                uint16_t bw = (ax1 - bx > 16U) ? 16U : (uint16_t)(ax1 - bx);
+                uint16_t nb_x = bw >> 1, sb_src = bx >> 1;
+                for (uint16_t ty = 0; ty < nb_y; ++ty) {
+                    const uint8_t *row0 = &src_fb[(size_t)(by + (ty << 1)) * c_stride + sb_src];
+                    const uint8_t *row1 = row0 + c_stride;
+                    for (uint16_t tx = 0; tx < nb_x; ++tx) {
+                        uint8_t s0 = row0[tx], s1 = row1[tx];
+                        uint16_t r_even = (uint16_t)(bw - 1U - (tx << 1));
+                        tile[r_even][ty]      = (uint8_t)((s1 & 0xF0U) | (s0 >> 4));
+                        tile[r_even - 1U][ty] = (uint8_t)((uint8_t)(s1 << 4) | (s0 & 0x0FU));
+                    }
+                }
+                uint16_t py_base = (uint16_t)(EPD_PORTRAIT_WIDTH - bx - bw);
+                for (uint16_t r = 0; r < bw; ++r) {
+                    memcpy(&dst_fb[(size_t)(py_base + r) * p_stride + pb_dst], tile[r], nb_y);
+                }
+            }
+        }
+        return;
+    }
+    for (uint16_t by = ay0; by < ay1; by += 16U) {
+        uint16_t bh = (ay1 - by > 16U) ? 16U : (uint16_t)(ay1 - by);
+        uint16_t nb_y = bh >> 1;
+        uint16_t pb_dst = (uint16_t)((EPD_LANDSCAPE_WIDTH - (by + bh)) >> 1);
+        for (uint16_t bx = ax0; bx < ax1; bx += 16U) {
+            uint16_t bw = (ax1 - bx > 16U) ? 16U : (uint16_t)(ax1 - bx);
+            uint16_t nb_x = bw >> 1, sb_src = bx >> 1;
+            for (uint16_t ty = 0; ty < nb_y; ++ty) {
+                const uint8_t *row0 = &src_fb[(size_t)(by + (ty << 1)) * c_stride + sb_src];
+                const uint8_t *row1 = row0 + c_stride;
+                uint16_t col = (uint16_t)(nb_y - 1U - ty);
+                for (uint16_t tx = 0; tx < nb_x; ++tx) {
+                    uint8_t s0 = row0[tx], s1 = row1[tx];
+                    uint16_t r_even = (uint16_t)(tx << 1);
+                    tile[r_even][col]      = (uint8_t)((s0 & 0xF0U) | (s1 >> 4));
+                    tile[r_even + 1U][col] = (uint8_t)((uint8_t)(s0 << 4) | (s1 & 0x0FU));
+                }
+            }
+            for (uint16_t r = 0; r < bw; ++r) {
+                memcpy(&dst_fb[(size_t)(bx + r) * p_stride + pb_dst], tile[r], nb_y);
+            }
+        }
+    }
+}
+
+static bool test_performance_optimizations(void) {
+    printf("[17/17] Testing performance optimizations: 4-way tiled rotate, blit, dual-bank font, prefetch, deferred I/O & partial UI...\n");
+
+    // 1. 验证 4 向分块转置旋转算法与逐像素参考实现逐字节 100% 一致（含整屏与非对齐局部矩形）
+    uint8_t *src_fb = (uint8_t *)malloc(EPD_FB_SIZE_BYTES);
+    uint8_t *ref_fb = (uint8_t *)malloc(EPD_FB_SIZE_BYTES);
+    uint8_t *opt_fb = (uint8_t *)malloc(EPD_FB_SIZE_BYTES);
+    T_ASSERT(src_fb && ref_fb && opt_fb, "allocate rotation comparison buffers");
+    for (size_t i = 0; i < EPD_FB_SIZE_BYTES; ++i) {
+        src_fb[i] = (uint8_t)((i * 73U + 19U) & 0xFFU);
+    }
+    const epd_orientation_t orients[4] = {
+        EPD_ORIENT_0_PORTRAIT, EPD_ORIENT_90_LANDSCAPE_R,
+        EPD_ORIENT_180_PORTRAIT_L, EPD_ORIENT_270_LANDSCAPE_L
+    };
+    for (int oi = 0; oi < 4; ++oi) {
+        const uint16_t cw = (orients[oi] == EPD_ORIENT_90_LANDSCAPE_R || orients[oi] == EPD_ORIENT_270_LANDSCAPE_L)
+                                ? EPD_LANDSCAPE_WIDTH : EPD_PORTRAIT_WIDTH;
+        const uint16_t ch = (orients[oi] == EPD_ORIENT_90_LANDSCAPE_R || orients[oi] == EPD_ORIENT_270_LANDSCAPE_L)
+                                ? EPD_LANDSCAPE_HEIGHT : EPD_PORTRAIT_HEIGHT;
+        memset(ref_fb, 0xA5, EPD_FB_SIZE_BYTES);
+        memset(opt_fb, 0xA5, EPD_FB_SIZE_BYTES);
+        ref_sync_orient(src_fb, ref_fb, orients[oi], 0, 0, cw, ch);
+        fast_sync_orient(src_fb, opt_fb, orients[oi], 0, 0, cw, ch);
+        T_ASSERT(memcmp(ref_fb, opt_fb, EPD_FB_SIZE_BYTES) == 0,
+                 "full-screen tiled 4bpp rotation matches bit-for-bit reference");
+
+        // 非 16 对齐局部偶数边界脏矩形（与 board_read_pico 对齐策略等价）
+        memset(ref_fb, 0x5A, EPD_FB_SIZE_BYTES);
+        memset(opt_fb, 0x5A, EPD_FB_SIZE_BYTES);
+        ref_sync_orient(src_fb, ref_fb, orients[oi], 6, 12, 60, 84);
+        fast_sync_orient(src_fb, opt_fb, orients[oi], 6, 12, 60, 84);
+        T_ASSERT(memcmp(ref_fb, opt_fb, EPD_FB_SIZE_BYTES) == 0,
+                 "partial non-16-aligned 4bpp rotation matches bit-for-bit reference");
+    }
+    free(src_fb); free(ref_fb); free(opt_fb);
+
+    // 2. 验证 pp_canvas_blit_4bpp 奇偶对齐与错位路径逐像素精确
+    hal_display_set_orientation(EPD_ORIENT_0_PORTRAIT);
+    pp_canvas_t c;
+    T_ASSERT(pp_canvas_begin(&c), "canvas begin for blit test");
+    pp_canvas_clear(&c);
+    uint8_t pat[15 * 8]; // 15x8 (stride=8)
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 15; ++x) {
+            uint8_t g = (uint8_t)((x + y * 3) & 0x0FU);
+            uint8_t *p = &pat[y * 8 + (x >> 1)];
+            if ((x & 1) == 0) *p = (uint8_t)((*p & 0x0FU) | (g << 4));
+            else              *p = (uint8_t)((*p & 0xF0U) | g);
+        }
+    }
+    pp_canvas_blit_4bpp(&c, 20, 30, pat, 15, 8);  // 偶数对齐
+    pp_canvas_blit_4bpp(&c, 21, 50, pat, 15, 8);  // 奇数错位
+    bool blit_ok = true;
+    for (int y = 0; y < 8 && blit_ok; ++y) {
+        for (int x = 0; x < 15 && blit_ok; ++x) {
+            uint8_t expect = (uint8_t)((x + y * 3) & 0x0FU);
+            if (pp_canvas_get_pixel(&c, 20 + x, 30 + y) != expect ||
+                pp_canvas_get_pixel(&c, 21 + x, 50 + y) != expect) {
+                blit_ok = false;
+            }
+        }
+    }
+    T_ASSERT(blit_ok, "pp_canvas_blit_4bpp matches pixel-for-pixel on both even and odd x");
+
+    // 3. 验证 TXT 窗口复用 + 空闲下一页预取与无预取逐页完全等价，且可完整回退首页
+    pp_psram_arenas_t arenas;
+    T_ASSERT(pp_arenas_init(&arenas), "arenas init for perf test");
+    T_ASSERT(pp_font_init(&arenas), "font init for perf test");
+    pp_book_bind_arenas(&arenas);
+
+    char perf_dir[320], perf_txt[360];
+    snprintf(perf_dir, sizeof(perf_dir), "%s/Books", s_sdcard_root);
+    mkdir_p(perf_dir);
+    snprintf(perf_txt, sizeof(perf_txt), "%s/perf_stream.txt", perf_dir);
+    FILE *ft = fopen(perf_txt, "wb");
+    T_ASSERT(ft != NULL, "create multi-page TXT for window reuse & prefetch test");
+    for (int p = 0; p < 120; ++p) {
+        fprintf(ft, "　　第%03d段：春风又绿江南岸，明月何时照我还。山重水复疑无路，柳暗花明又一村。"
+                    "读书破万卷，下笔如有神。墨简纯净排版测试文本。\n", p + 1);
+    }
+    fclose(ft);
+
+    pp_config_t cfg;
+    pp_config_set_defaults(&cfg);
+    uint32_t ref_starts[6] = { 0 }, ref_nexts[6] = { 0 };
+    uint16_t ref_glyphs[6] = { 0 };
+
+    pp_book_doc_t *d_ref = pp_book_open(perf_txt, &cfg, NULL);
+    T_ASSERT(d_ref != NULL, "opened reference TXT doc");
+    pp_typeset_page_t p_ref, p_pre;
+    T_ASSERT(pp_book_layout_current(d_ref, 684, 1216, &cfg, &p_ref), "ref page 0 layout");
+    for (int step = 0; step < 6; ++step) {
+        T_ASSERT(pp_book_next_page(d_ref, 684, 1216, &cfg, &p_ref), "ref next_page succeeds");
+        ref_starts[step] = p_ref.start_offset;
+        ref_nexts[step]  = p_ref.next_offset;
+        ref_glyphs[step] = p_ref.glyph_count;
+    }
+    pp_book_close(d_ref);
+
+    pp_book_doc_t *d_pre = pp_book_open(perf_txt, &cfg, NULL);
+    T_ASSERT(d_pre != NULL, "opened prefetch TXT doc");
+    T_ASSERT(pp_book_layout_current(d_pre, 684, 1216, &cfg, &p_pre), "pre page 0 layout");
+    uint32_t page0_off = p_pre.start_offset;
+
+    bool prefetch_match = true;
+    for (int step = 0; step < 6; ++step) {
+        T_ASSERT(pp_book_prefetch_next(d_pre, 684, 1216, &cfg), "pp_book_prefetch_next succeeds");
+        bool ok_p = pp_book_next_page(d_pre, 684, 1216, &cfg, &p_pre);
+        if (!ok_p || ref_starts[step] != p_pre.start_offset ||
+            ref_nexts[step] != p_pre.next_offset || ref_glyphs[step] != p_pre.glyph_count) {
+            prefetch_match = false;
+            break;
+        }
+    }
+    T_ASSERT(prefetch_match, "TXT window reuse + idle prefetch matches direct paging across 6 turns");
+    for (int step = 0; step < 6; ++step) {
+        T_ASSERT(pp_book_prev_page(d_pre, 684, 1216, &cfg, &p_pre), "prev_page steps back cleanly");
+    }
+    T_ASSERT(p_pre.start_offset == page0_off, "prev_page returned cleanly to exact page 0 offset");
+    pp_book_close(d_pre);
+    pp_font_shutdown();
+    pp_arenas_free(&arenas);
+
+    // 4. 验证翻页延迟落盘 + 空闲 3s 自动落盘 + PMU 节流 + 设置/字体面板局部脏区重绘
+    char cmd[600];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'/* '%s'/ReadingData '%s'/.picopure", s_state_root, s_sdcard_root, s_sdcard_root);
+    (void)system(cmd);
+    s_mock_sd_mounted = true;
+    s_mock_batt_pct   = 88;
+    s_mock_charging   = false;
+    s_mock_now_ms     = 20000ULL;
+    hal_display_init(-1620);
+
+    pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
+    T_ASSERT(pp_app_init(&opts), "pp_app_init for deferred I/O & partial UI test");
+    if (pp_app_current_view() == PP_VIEW_LIBRARY) {
+        send_tap(200, 120); // 打开 perf_stream.txt
+    }
+    if (pp_app_current_view() == PP_VIEW_READER) {
+        send_tap(340, 600);
+        if (pp_app_current_view() == PP_VIEW_READER_MENU) send_key(HAL_KEY_2, false);
+    }
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "active in Reader on perf_stream.txt");
+
+    // 翻 1 页：验证 PMU I2C 轮询被节流（0 新增轮询）且翻页不会在刷屏前立刻重刷 last_session.bin
+    pp_reading_anchor_t anc_before, anc_after;
+    T_ASSERT(pp_store_load_last_session(&anc_before), "initial last_session saved on book open");
+    uint32_t pmu_before = s_pmu_poll_counter;
+    uint32_t commits_before = s_commit_counter;
+    send_key(HAL_KEY_3, false);
+    T_ASSERT(s_commit_counter == commits_before + 1U, "page turn commits display frame immediately");
+    T_ASSERT(s_pmu_poll_counter == pmu_before, "active page turn skips redundant PMU I2C poll within 15s window");
+    T_ASSERT(pp_store_load_last_session(&anc_after) && anc_after.byte_offset == anc_before.byte_offset,
+             "single page turn defers flash/SD write until idle or batch threshold");
+
+    // 推进空闲 3.5 秒发送 idle 事件：验证延迟进度自动准确落盘！
+    s_mock_now_ms += 3500ULL;
+    hal_input_event_t idle_ev = { .type = INPUT_EVT_NONE };
+    pp_app_step_event(&idle_ev);
+    T_ASSERT(pp_store_load_last_session(&anc_after) && anc_after.byte_offset > anc_before.byte_offset,
+             "deferred reading progress flushes cleanly after 3s idle");
+
+    // 进字体精调面板移动焦点：验证局部脏区重绘面积 < 50% 整屏！
+    send_key(HAL_KEY_2, false); // Reader Menu
+    send_tap(340, 1075);        // Font Settings
+    T_ASSERT(pp_app_current_view() == PP_VIEW_FONT_SETTINGS, "entered PP_VIEW_FONT_SETTINGS");
+    send_key(HAL_KEY_3, false); // 下移焦点行 -> 局部脏区重绘
+    T_ASSERT((uint32_t)s_last_commit_w * (uint32_t)s_last_commit_h < (uint32_t)(684U * 1216U / 2U),
+             "font panel focus move uses partial dirty rect (<50% screen area)");
+
+    // 回书架进设置页移动焦点：验证设置页焦点移动局部脏区重绘！
+    send_key(HAL_KEY_2, true); // 回书架
+    send_key(HAL_KEY_2, true); // 进设置
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "entered PP_VIEW_SETTINGS");
+    send_key(HAL_KEY_3, false); // 焦点 0 -> 1 局部重绘
+    T_ASSERT((uint32_t)s_last_commit_w * (uint32_t)s_last_commit_h < (uint32_t)(684U * 1216U / 2U),
+             "settings focus move uses partial dirty rect (<50% screen area)");
+
+    pp_app_shutdown();
+    return true;
+}
+
 int main(void) {
     char tmp_tpl[] = "/tmp/picopure_test_XXXXXX";
     char *base = mkdtemp(tmp_tpl);
@@ -1978,6 +2676,10 @@ int main(void) {
     ok = ok && test_hardware_ux_regressions();
     ok = ok && test_wake_eof_battery_large_epub_and_cover();
     ok = ok && test_multi_wifi_vault_and_crypto();
+    ok = ok && test_3page_bookshelf_and_8mb_psram_budget();
+    ok = ok && test_bookshelf_unread_filter_and_sort();
+    ok = ok && test_firmware_audit_fixes();
+    ok = ok && test_performance_optimizations();
 
     char cleanup[320];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", base);

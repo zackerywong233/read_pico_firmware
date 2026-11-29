@@ -36,7 +36,7 @@ extern "C" {
 
 #define PP_HEATMAP_WEEKS       26
 #define PP_HEATMAP_DAYS        (PP_HEATMAP_WEEKS * 7) // 182 days
-#define PP_MAX_BOOK_RECORDS    64
+#define PP_MAX_BOOK_RECORDS    128
 #define PP_MAX_PAGE_EXCERPTS   32
 
 /// 阅读锚点双备份快照（同时适用于流式字节偏移与结构化章节块偏移） / Dual-backup session anchor
@@ -120,6 +120,13 @@ bool pp_store_save_config(const pp_config_t *cfg);
 /// 保存单书阅读进度（同步写入 ORD-1 /ReadingData/progress.tsv、.pos 与 LittleFS last_session.bin）。
 /// Save per-book progress to ORD-1 progress.tsv, .pos sidecar, and LittleFS last_session.bin.
 bool pp_store_save_progress(const pp_reading_anchor_t *anchor);
+
+/// 合并单次落盘阅读进度与活跃时长/翻页统计，避免每次翻页重复读写 progress.tsv。
+/// Coalesce progress persistence and reading activity into a single progress.tsv update per turn.
+bool pp_store_save_progress_and_activity(const pp_reading_anchor_t *anchor,
+                                         uint32_t add_read_sec, uint32_t add_pages,
+                                         bool new_session,
+                                         const hal_pmu_status_t *pmu_opt);
 
 /// 按书籍 CRC32（兼容读取外部固件写入的 ORD-1 progress.tsv）查询已保存的阅读进度与累计时长。
 /// Load saved reading progress & cumulative duration by CRC32 (interoperable with ORD-1 progress.tsv).

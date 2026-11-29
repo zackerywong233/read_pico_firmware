@@ -114,10 +114,10 @@ bool pp_image_probe_header(const uint8_t *hdr, size_t len, uint16_t *out_w, uint
                               ((uint32_t)hdr[20] << 16) | ((uint32_t)hdr[21] << 24));
         int32_t h = (int32_t)((uint32_t)hdr[22] | ((uint32_t)hdr[23] << 8) |
                               ((uint32_t)hdr[24] << 16) | ((uint32_t)hdr[25] << 24));
-        if (h < 0) h = -h;
-        if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
+        int64_t abs_h = (h < 0) ? -(int64_t)h : (int64_t)h;
+        if (w <= 0 || abs_h <= 0 || w > 16384 || abs_h > 16384) return false;
         *out_w = (uint16_t)w;
-        *out_h = (uint16_t)h;
+        *out_h = (uint16_t)abs_h;
         return true;
     }
 
@@ -182,6 +182,7 @@ static int tjpgd_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
     tjpgd_ctx_t *ctx = (tjpgd_ctx_t *)jd->device;
     const uint8_t *rgb = (const uint8_t *)bitmap;
     const int bw = (int)(rect->right - rect->left + 1);
+    const int bh = (int)(rect->bottom - rect->top + 1);
 
     int dy0 = (int)(((uint32_t)rect->top * ctx->dst_h) / ctx->scaled_h);
     int dy1 = (int)((((uint32_t)rect->bottom + 1U) * ctx->dst_h + ctx->scaled_h - 1U) / ctx->scaled_h);
@@ -189,18 +190,27 @@ static int tjpgd_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
     int dx1 = (int)((((uint32_t)rect->right + 1U) * ctx->dst_w + ctx->scaled_w - 1U) / ctx->scaled_w);
     if (dy1 > ctx->dst_h) dy1 = ctx->dst_h;
     if (dx1 > ctx->dst_w) dx1 = ctx->dst_w;
+    if (dy0 >= dy1 || dx0 >= dx1) return 1;
+
+    // 使用 16.16 定点步进替代每像素 32 位整数除法，加速基线 JPEG 下采样缩放。
+    // Use 16.16 fixed-point stepping instead of per-pixel integer division for faster JPEG scaling.
+    const uint32_t step_x = ((uint32_t)ctx->scaled_w << 16) / ctx->dst_w;
+    const uint32_t x_init = ((uint32_t)dx0 * (uint32_t)ctx->scaled_w << 16) / ctx->dst_w;
 
     for (int dy = dy0; dy < dy1; ++dy) {
         int sy = (int)(((uint32_t)dy * ctx->scaled_h) / ctx->dst_h) - (int)rect->top;
         if (sy < 0) sy = 0;
-        if (sy > (int)(rect->bottom - rect->top)) sy = (int)(rect->bottom - rect->top);
+        if (sy >= bh) sy = bh - 1;
+        const uint8_t *srow = &rgb[(size_t)sy * (size_t)bw * 3U];
+        uint8_t       *drow = &ctx->gray_dst[(size_t)dy * ctx->dst_w];
+        uint32_t sx_fp = x_init;
         for (int dx = dx0; dx < dx1; ++dx) {
-            int sx = (int)(((uint32_t)dx * ctx->scaled_w) / ctx->dst_w) - (int)rect->left;
+            int sx = (int)(sx_fp >> 16) - (int)rect->left;
+            sx_fp += step_x;
             if (sx < 0) sx = 0;
             if (sx >= bw) sx = bw - 1;
-            const uint8_t *p = &rgb[(sy * bw + sx) * 3];
-            ctx->gray_dst[(size_t)dy * ctx->dst_w + dx] =
-                (uint8_t)((77U * p[0] + 150U * p[1] + 29U * p[2]) >> 8);
+            const uint8_t *p = &srow[(size_t)sx * 3U];
+            drow[dx] = (uint8_t)((77U * p[0] + 150U * p[1] + 29U * p[2]) >> 8);
         }
     }
     return 1;
@@ -228,8 +238,10 @@ static void compute_aspect_fit(uint16_t src_w, uint16_t src_h,
 // Histogram endpoint stretch + S-curve contrast LUT tailored for narrow-DR E-Ink panels.
 static void enhance_eink_contrast(uint8_t *gray, size_t count) {
     if (!gray || count < 16) return;
-    uint32_t *hist = (uint32_t *)hal_psram_alloc(256U * sizeof(uint32_t));
-    if (!hist) return;
+    // 1KB 直方图直接驻留片上栈，避免 PSRAM 分配与高频随机写失配。
+    // Keep 1KB histogram on internal stack to avoid PSRAM allocation and cache misses.
+    uint32_t hist[256];
+    memset(hist, 0, sizeof(hist));
     for (size_t i = 0; i < count; ++i) hist[gray[i]]++;
 
     uint32_t cut = (uint32_t)(count / 100U); // 1% percentile clip
@@ -244,7 +256,6 @@ static void enhance_eink_contrast(uint8_t *gray, size_t count) {
         acc += hist[i];
         if (acc > cut) { hi = i; break; }
     }
-    hal_psram_free(hist);
     if (hi - lo < 40) { lo = 0; hi = 255; }
 
     uint8_t lut[256];
@@ -263,56 +274,76 @@ static void enhance_eink_contrast(uint8_t *gray, size_t count) {
     }
 }
 
+#define DITHER_STATIC_MAX_W 1280U
+static int16_t s_dither_err_static[3U * (DITHER_STATIC_MAX_W + 4U)];
+
 // 误差扩散抖动量化为 4bpp：
 // - binary_halftone_only == true : Atkinson 1-bit 超清网点（仅输出 0x0 与 0xF，适配 DU 极速刷屏）
 // - binary_halftone_only == false: Floyd-Steinberg 4-bit 16 灰阶细腻抖动（自动触发 GC16）
 static void dither_gray8_to_4bpp(const uint8_t *gray, uint16_t w, uint16_t h,
                                  bool binary_only, uint8_t *out_4bpp) {
     const uint16_t stride = (uint16_t)((w + 1U) / 2U);
-    memset(out_4bpp, 0xFF, (size_t)stride * h);
+    const int rw = (int)w + 4;
+    const size_t err_bytes = (size_t)rw * 3U * sizeof(int16_t);
 
-    int16_t *err_rows = (int16_t *)hal_psram_alloc((size_t)(w + 4) * 3U * sizeof(int16_t));
+    bool heap_err = false;
+    int16_t *err_rows = NULL;
+    if (w <= DITHER_STATIC_MAX_W) {
+        err_rows = s_dither_err_static;
+        memset(err_rows, 0, err_bytes);
+    } else {
+        err_rows = (int16_t *)hal_psram_alloc(err_bytes);
+        heap_err = (err_rows != NULL);
+    }
+
     if (!err_rows) {
         for (uint16_t y = 0; y < h; ++y) {
-            for (uint16_t x = 0; x < w; ++x) {
-                uint8_t v = gray[(size_t)y * w + x];
-                uint8_t g4 = binary_only ? (v < 128 ? 0x0U : 0xFU) : (uint8_t)(v >> 4);
-                uint8_t *p = &out_4bpp[(size_t)y * stride + (x >> 1)];
-                if ((x & 1) == 0) *p = (uint8_t)((*p & 0x0FU) | (g4 << 4));
-                else              *p = (uint8_t)((*p & 0xF0U) | g4);
+            const uint8_t *grow = &gray[(size_t)y * w];
+            uint8_t       *prow = &out_4bpp[(size_t)y * stride];
+            for (uint16_t x = 0; x < w; x += 2) {
+                uint8_t v0 = grow[x];
+                uint8_t g0 = binary_only ? (v0 < 128 ? 0x0U : 0xFU) : (uint8_t)(v0 >> 4);
+                uint8_t g1 = PP_GRAY_WHITE;
+                if (x + 1U < w) {
+                    uint8_t v1 = grow[x + 1U];
+                    g1 = binary_only ? (v1 < 128 ? 0x0U : 0xFU) : (uint8_t)(v1 >> 4);
+                }
+                prow[x >> 1] = (uint8_t)((g0 << 4) | g1);
             }
         }
         return;
     }
 
-    const int rw = (int)w + 4;
+    uint8_t quant_lut[256];
+    if (!binary_only) {
+        for (int i = 0; i < 256; ++i) {
+            quant_lut[i] = (uint8_t)((i * 15 + 127) / 255);
+        }
+    }
+
     int16_t *r0 = err_rows;
     int16_t *r1 = err_rows + rw;
     int16_t *r2 = err_rows + rw * 2;
 
     for (uint16_t y = 0; y < h; ++y) {
+        const uint8_t *grow = &gray[(size_t)y * w];
+        uint8_t       *prow = &out_4bpp[(size_t)y * stride];
+        uint8_t hi_nib = 0xFU;
         for (uint16_t x = 0; x < w; ++x) {
-            int val = (int)gray[(size_t)y * w + x] + r0[x + 2];
+            int val = (int)grow[x] + r0[x + 2];
             if (val < 0) val = 0;
-            if (val > 255) val = 255;
+            else if (val > 255) val = 255;
 
             uint8_t g4;
-            int quant8;
+            int err;
             if (binary_only) {
-                g4     = (val < 128) ? PP_GRAY_BLACK : PP_GRAY_WHITE;
-                quant8 = (g4 == PP_GRAY_BLACK) ? 0 : 255;
-            } else {
-                g4     = (uint8_t)((val * 15 + 127) / 255);
-                quant8 = (int)g4 * 17;
-            }
-
-            uint8_t *p = &out_4bpp[(size_t)y * stride + (x >> 1)];
-            if ((x & 1) == 0) *p = (uint8_t)((*p & 0x0FU) | (g4 << 4));
-            else              *p = (uint8_t)((*p & 0xF0U) | g4);
-
-            int err = val - quant8;
-            if (binary_only) {
-                // Atkinson dithering (diffuses 6/8 of error -> crisp E-Ink line art!)
+                if (val < 128) {
+                    g4  = PP_GRAY_BLACK;
+                    err = val;
+                } else {
+                    g4  = PP_GRAY_WHITE;
+                    err = val - 255;
+                }
                 int e8 = err >> 3;
                 r0[x + 3] += (int16_t)e8;
                 r0[x + 4] += (int16_t)e8;
@@ -321,12 +352,22 @@ static void dither_gray8_to_4bpp(const uint8_t *gray, uint16_t w, uint16_t h,
                 r1[x + 3] += (int16_t)e8;
                 r2[x + 2] += (int16_t)e8;
             } else {
-                // Floyd-Steinberg 4bpp dithering
+                g4  = quant_lut[val];
+                err = val - ((int)g4 * 17);
                 r0[x + 3] += (int16_t)((err * 7) >> 4);
                 r1[x + 1] += (int16_t)((err * 3) >> 4);
                 r1[x + 2] += (int16_t)((err * 5) >> 4);
                 r1[x + 3] += (int16_t)((err * 1) >> 4);
             }
+
+            if ((x & 1U) == 0U) {
+                hi_nib = g4;
+            } else {
+                prow[x >> 1] = (uint8_t)((hi_nib << 4) | g4);
+            }
+        }
+        if ((w & 1U) != 0U) {
+            prow[w >> 1] = (uint8_t)((hi_nib << 4) | PP_GRAY_WHITE);
         }
         int16_t *tmp = r0;
         r0 = r1;
@@ -334,7 +375,9 @@ static void dither_gray8_to_4bpp(const uint8_t *gray, uint16_t w, uint16_t h,
         r2 = tmp;
         memset(r2, 0, (size_t)rw * sizeof(int16_t));
     }
-    hal_psram_free(err_rows);
+    if (heap_err) {
+        hal_psram_free(err_rows);
+    }
 }
 
 static void clamp_fit_arena(uint16_t *io_w, uint16_t *io_h, size_t cap_4bpp) {
@@ -422,20 +465,35 @@ bool pp_image_decode_to_4bpp(const uint8_t *encoded, size_t encoded_len,
             stbi_image_free(pix);
             return false;
         }
+        const uint32_t step_x = ((uint32_t)sw << 16) / dst_w;
         for (uint16_t dy = 0; dy < dst_h; ++dy) {
             uint32_t sy = ((uint32_t)dy * (uint32_t)sh) / dst_h;
-            for (uint16_t dx = 0; dx < dst_w; ++dx) {
-                uint32_t sx = ((uint32_t)dx * (uint32_t)sw) / dst_w;
-                if (req_ch == 1) {
-                    gray_buf[(size_t)dy * dst_w + dx] = pix[(size_t)sy * (size_t)sw + sx];
-                } else {
-                    const uint8_t *p = &pix[((size_t)sy * (size_t)sw + sx) * 2U];
-                    uint32_t lum   = p[0];
+            uint8_t *drow = &gray_buf[(size_t)dy * dst_w];
+            uint32_t sx_fp = 0;
+            if (req_ch == 1) {
+                const uint8_t *srow = &pix[(size_t)sy * (size_t)sw];
+                for (uint16_t dx = 0; dx < dst_w; ++dx) {
+                    uint32_t sx = sx_fp >> 16;
+                    sx_fp += step_x;
+                    drow[dx] = srow[sx];
+                }
+            } else {
+                const uint8_t *srow = &pix[(size_t)sy * (size_t)sw * 2U];
+                for (uint16_t dx = 0; dx < dst_w; ++dx) {
+                    uint32_t sx = sx_fp >> 16;
+                    sx_fp += step_x;
+                    const uint8_t *p = &srow[sx * 2U];
                     uint32_t alpha = p[1];
-                    // 透明像素与纯白纸底 255 融合，杜绝透明图标变黑块！
-                    // Composite grey+alpha over pure white paper (255).
-                    gray_buf[(size_t)dy * dst_w + dx] =
-                        (uint8_t)((lum * alpha + 255U * (255U - alpha) + 127U) / 255U);
+                    if (alpha == 255U) {
+                        drow[dx] = p[0];
+                    } else if (alpha == 0U) {
+                        drow[dx] = 255U;
+                    } else {
+                        // 透明像素与纯白纸底 255 融合（移位精确替代 /255），杜绝透明图标变黑块！
+                        // Composite grey+alpha over pure white paper (255) using exact shift-div255.
+                        uint32_t v = (uint32_t)p[0] * alpha + 255U * (255U - alpha) + 128U;
+                        drow[dx] = (uint8_t)((v + (v >> 8)) >> 8);
+                    }
                 }
             }
         }

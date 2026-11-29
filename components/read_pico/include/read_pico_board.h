@@ -43,6 +43,10 @@ extern "C" {
 extern const EpdBoardDefinition epd_board_read_pico;
 
 i2c_master_bus_handle_t read_pico_i2c_bus(void);
+/// 获取/释放板级共享 I2C 递归互斥锁，避免触控、PMU、SY7636A 与 SD_CD 跨任务并发撞线。
+/// Acquire/release the board-wide recursive I2C bus mutex across touch, PMU, SY7636A, and SD_CD tasks.
+void read_pico_i2c_lock(void);
+void read_pico_i2c_unlock(void);
 sy7636a_handle_t read_pico_sy7636a(void);
 fca9555_handle_t read_pico_fca9555(void);
 

@@ -127,10 +127,22 @@ void pp_canvas_invert_rect(pp_canvas_t *c, int x, int y, int w, int h) {
     if (!c || !c->fb) return;
     clip_and_mark(c, &x, &y, &w, &h);
     if (w <= 0 || h <= 0) return;
+    const int x_end = x + w;
     for (int yy = y; yy < y + h; ++yy) {
-        for (int xx = x; xx < x + w; ++xx) {
-            uint8_t cur = pp_canvas_get_pixel(c, xx, yy);
-            pp_canvas_set_pixel(c, xx, yy, (uint8_t)(0x0FU - cur));
+        uint8_t *row = &c->fb[(size_t)yy * c->stride];
+        int xx = x;
+        if ((xx & 1) != 0 && xx < x_end) {
+            row[xx >> 1] ^= 0x0FU;
+            xx++;
+        }
+        int pairs = (x_end - xx) >> 1;
+        uint8_t *p = &row[xx >> 1];
+        for (int k = 0; k < pairs; ++k) {
+            p[k] ^= 0xFFU;
+        }
+        xx += pairs << 1;
+        if (xx < x_end) {
+            row[xx >> 1] ^= 0xF0U;
         }
     }
 }
@@ -146,13 +158,57 @@ void pp_canvas_blit_4bpp(pp_canvas_t *c, int dst_x, int dst_y,
     const int sx0 = rx - dst_x;
     const int sy0 = ry - dst_y;
 
+    // 当源与目标水平奇偶对齐时走整行 memcpy 快路径，大幅加速插图与书封绘制。
+    // Fast row memcpy path when source and destination x share nibble alignment.
+    if ((sx0 & 1) == (rx & 1)) {
+        for (int j = 0; j < rh; ++j) {
+            const uint8_t *srow = &src_4bpp[(size_t)(sy0 + j) * src_stride];
+            uint8_t       *drow = &c->fb[(size_t)(ry + j) * c->stride];
+            int i = 0;
+            if ((rx & 1) != 0 && i < rw) {
+                uint8_t g = (uint8_t)(srow[sx0 >> 1] & 0x0FU);
+                drow[rx >> 1] = (uint8_t)((drow[rx >> 1] & 0xF0U) | g);
+                i++;
+            }
+            const int pairs = (rw - i) >> 1;
+            if (pairs > 0) {
+                memcpy(&drow[(rx + i) >> 1], &srow[(sx0 + i) >> 1], (size_t)pairs);
+                i += pairs << 1;
+            }
+            if (i < rw) {
+                uint8_t g = (uint8_t)(srow[(sx0 + i) >> 1] & 0xF0U);
+                drow[(rx + i) >> 1] = (uint8_t)((drow[(rx + i) >> 1] & 0x0FU) | g);
+            }
+        }
+        return;
+    }
+
+    // 奇偶错位路径：按行指针成对移位拼接写入，避免逐像素函数调用开销。
+    // Unaligned nibble path: shift-combine whole bytes directly via row pointers.
     for (int j = 0; j < rh; ++j) {
         const uint8_t *srow = &src_4bpp[(size_t)(sy0 + j) * src_stride];
-        for (int i = 0; i < rw; ++i) {
-            const int sx = sx0 + i;
-            const uint8_t b = srow[sx >> 1];
-            const uint8_t g = (sx & 1) == 0 ? (uint8_t)(b >> 4) : (uint8_t)(b & 0x0FU);
-            pp_canvas_set_pixel(c, rx + i, ry + j, g);
+        uint8_t       *drow = &c->fb[(size_t)(ry + j) * c->stride];
+        int sx = sx0;
+        int dx = rx;
+        int rem = rw;
+        if ((dx & 1) != 0 && rem > 0) {
+            uint8_t g = (uint8_t)(srow[sx >> 1] >> 4); // sx 为偶 / sx is even
+            drow[dx >> 1] = (uint8_t)((drow[dx >> 1] & 0xF0U) | g);
+            sx++; dx++; rem--;
+        }
+        // 此时 dx 为偶、sx 为奇：目标字节 = (srow[sx>>1] 低半字节 << 4) | (srow[(sx>>1)+1] 高半字节)
+        const int pairs = rem >> 1;
+        const uint8_t *sp = &srow[sx >> 1];
+        uint8_t       *dp = &drow[dx >> 1];
+        for (int k = 0; k < pairs; ++k) {
+            dp[k] = (uint8_t)((uint8_t)(sp[k] << 4) | (uint8_t)(sp[k + 1] >> 4));
+        }
+        sx += pairs << 1;
+        dx += pairs << 1;
+        rem -= pairs << 1;
+        if (rem > 0) {
+            uint8_t g = (uint8_t)(srow[sx >> 1] & 0x0FU);
+            drow[dx >> 1] = (uint8_t)((drow[dx >> 1] & 0x0FU) | (uint8_t)(g << 4));
         }
     }
 }
