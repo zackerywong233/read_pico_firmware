@@ -2418,10 +2418,12 @@ static void fast_sync_orient(const uint8_t *src_fb, uint8_t *dst_fb, epd_orienta
     uint8_t tile[16][8];
     if (orient == EPD_ORIENT_0_PORTRAIT) {
         for (uint16_t by = ay0; by < ay1; by += 16U) {
-            uint16_t bh = (ay1 - by > 16U) ? 16U : (uint16_t)(ay1 - by);
+            const int h_remaining = (int)ay1 - (int)by;
+            uint16_t bh = (h_remaining > 16) ? 16U : (uint16_t)h_remaining;
             uint16_t nb_y = bh >> 1, pb_dst = by >> 1;
             for (uint16_t bx = ax0; bx < ax1; bx += 16U) {
-                uint16_t bw = (ax1 - bx > 16U) ? 16U : (uint16_t)(ax1 - bx);
+                const int w_remaining = (int)ax1 - (int)bx;
+                uint16_t bw = (w_remaining > 16) ? 16U : (uint16_t)w_remaining;
                 uint16_t nb_x = bw >> 1, sb_src = bx >> 1;
                 for (uint16_t ty = 0; ty < nb_y; ++ty) {
                     const uint8_t *row0 = &src_fb[(size_t)(by + (ty << 1)) * c_stride + sb_src];
@@ -2442,11 +2444,13 @@ static void fast_sync_orient(const uint8_t *src_fb, uint8_t *dst_fb, epd_orienta
         return;
     }
     for (uint16_t by = ay0; by < ay1; by += 16U) {
-        uint16_t bh = (ay1 - by > 16U) ? 16U : (uint16_t)(ay1 - by);
+        const int h_remaining = (int)ay1 - (int)by;
+        uint16_t bh = (h_remaining > 16) ? 16U : (uint16_t)h_remaining;
         uint16_t nb_y = bh >> 1;
         uint16_t pb_dst = (uint16_t)((EPD_LANDSCAPE_WIDTH - (by + bh)) >> 1);
         for (uint16_t bx = ax0; bx < ax1; bx += 16U) {
-            uint16_t bw = (ax1 - bx > 16U) ? 16U : (uint16_t)(ax1 - bx);
+            const int w_remaining = (int)ax1 - (int)bx;
+            uint16_t bw = (w_remaining > 16) ? 16U : (uint16_t)w_remaining;
             uint16_t nb_x = bw >> 1, sb_src = bx >> 1;
             for (uint16_t ty = 0; ty < nb_y; ++ty) {
                 const uint8_t *row0 = &src_fb[(size_t)(by + (ty << 1)) * c_stride + sb_src];
