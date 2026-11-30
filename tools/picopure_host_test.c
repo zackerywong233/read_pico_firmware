@@ -4543,8 +4543,6 @@ static bool test_comprehensive_bugfix_regressions(void) {
         send_key(HAL_KEY_3, true); // 0 -> 1
         send_key(HAL_KEY_3, true); // 1 -> 2
         // 回到 Page 2 后仅点 1 次 Row 5：若武装已被清除，本次仅重新武装而不执行重置
-        pp_config_t cfg_mod = *pp_app_config();
-        cfg_mod.style.font_size_px = 42;
         // 通过切换回书架打开书籍测阅读器与字体面板
         send_key(HAL_KEY_2, true); // 回书架
         T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "returned to Library from Settings");
