@@ -156,9 +156,28 @@ void hal_display_commit_frame(epd_refresh_mode_t mode) {
     s_mock_dirty = false;
 }
 
+static uint8_t  s_wake_hint_border_g = 0xFFU;
+static int      s_wake_hint_white_px = 0;
+static int      s_wake_hint_dark_px  = 0;
+
 void hal_display_commit_wake_hint(void) {
     if (!s_mock_dirty) return;
     s_wake_hint_counter++;
+    uint16_t w = hal_display_width();
+    uint16_t stride = (uint16_t)((w + 1U) / 2U);
+    int bx0 = s_dirty_x0, by0 = s_dirty_y0, bx1 = s_dirty_x1, by1 = s_dirty_y1;
+    uint8_t b = s_mock_fb[(size_t)by0 * stride + (size_t)(bx0 >> 1)];
+    s_wake_hint_border_g = (bx0 & 1) == 0 ? (uint8_t)(b >> 4) : (uint8_t)(b & 0x0FU);
+    s_wake_hint_white_px = 0;
+    s_wake_hint_dark_px  = 0;
+    for (int y = by0 + 2; y < by1 - 2; ++y) {
+        for (int x = bx0 + 2; x < bx1 - 2; ++x) {
+            uint8_t pb = s_mock_fb[(size_t)y * stride + (size_t)(x >> 1)];
+            uint8_t g  = (x & 1) == 0 ? (uint8_t)(pb >> 4) : (uint8_t)(pb & 0x0FU);
+            if (g == PP_GRAY_WHITE) s_wake_hint_white_px++;
+            else if (g <= PP_GRAY_MID) s_wake_hint_dark_px++;
+        }
+    }
     s_mock_dirty = false;
 }
 
@@ -3416,6 +3435,204 @@ static bool test_dict_import_subfolders_dictzip_and_diagnostics(void) {
     return true;
 }
 
+static uint8_t mock_fb_pixel(int x, int y) {
+    uint16_t w = hal_display_width();
+    uint16_t h = hal_display_height();
+    if (x < 0 || y < 0 || x >= (int)w || y >= (int)h) return PP_GRAY_WHITE;
+    uint16_t stride = (uint16_t)((w + 1U) / 2U);
+    uint8_t b = s_mock_fb[(size_t)y * stride + (size_t)(x >> 1)];
+    return (x & 1) == 0 ? (uint8_t)(b >> 4) : (uint8_t)(b & 0x0FU);
+}
+
+static int count_fb_pixels_in_rect(int x0, int y0, int x1, int y1, bool count_light) {
+    int cnt = 0;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            uint8_t g = mock_fb_pixel(x, y);
+            if (count_light ? (g >= PP_GRAY_LIGHT) : (g <= PP_GRAY_MID)) {
+                cnt++;
+            }
+        }
+    }
+    return cnt;
+}
+
+static bool test_reader_font_truncation_settings_gl16_and_dict_bounce_guard(void) {
+    printf("[21/21] Testing long third-party font label fit, Settings partial GL16 & dict bounce guard...\n");
+
+    char books_dir[320], fonts_dir[320], book_path[384], long_font_path[440];
+    snprintf(books_dir, sizeof(books_dir), "%s/Books", s_sdcard_root);
+    snprintf(fonts_dir, sizeof(fonts_dir), "%s/Fonts", s_sdcard_root);
+    char clear_cmd[600];
+    snprintf(clear_cmd, sizeof(clear_cmd), "rm -rf '%s'/* '%s'/* '%s'/.picopure",
+             s_state_root, s_sdcard_root, s_sdcard_root);
+    (void)system(clear_cmd);
+    mkdir_p(books_dir);
+    mkdir_p(fonts_dir);
+
+    // 1. 准备一本测试中文书籍与一个超长名称第三方字体（将拷贝的 TTF 的 name 表标为 XXXX 以触发文件名 stem 回退）
+    snprintf(book_path, sizeof(book_path), "%s/regression_reader.txt", books_dir);
+    FILE *fb = fopen(book_path, "wb");
+    T_ASSERT(fb != NULL, "create regression_reader.txt");
+    for (int i = 0; i < 40; ++i) {
+        fprintf(fb, "　　墨简阅读器长按离线查词测试正文，春风拂柳绿波平，细雨斜织青瓦檐。\n");
+    }
+    fclose(fb);
+
+    // 复制内置 TTF 到 /sdcard/Fonts/<超长字体名>.ttf 并屏蔽 name 表，模拟超长第三方字体名
+    snprintf(long_font_path, sizeof(long_font_path),
+             "%s/SuperLongThirdPartyChineseSerifFontNameForTruncationCheck_Regular.ttf", fonts_dir);
+    FILE *fin = fopen("assets/builtin_subset.ttf", "rb");
+    T_ASSERT(fin != NULL, "open builtin_subset.ttf for third-party font clone");
+    fseek(fin, 0, SEEK_END);
+    long fsz = ftell(fin);
+    fseek(fin, 0, SEEK_SET);
+    T_ASSERT(fsz > 256, "builtin_subset.ttf size > 256");
+    uint8_t *fbuf = (uint8_t *)malloc((size_t)fsz);
+    T_ASSERT(fbuf != NULL && fread(fbuf, 1, (size_t)fsz, fin) == (size_t)fsz, "read builtin_subset.ttf");
+    fclose(fin);
+    uint16_t ntables = (uint16_t)(((uint16_t)fbuf[4] << 8) | fbuf[5]);
+    for (uint16_t t = 0; t < ntables && (size_t)(12 + (t + 1) * 16) <= (size_t)fsz; ++t) {
+        if (memcmp(fbuf + 12 + t * 16, "name", 4) == 0) {
+            memcpy(fbuf + 12 + t * 16, "XXXX", 4);
+        }
+    }
+    FILE *fout = fopen(long_font_path, "wb");
+    T_ASSERT(fout != NULL && fwrite(fbuf, 1, (size_t)fsz, fout) == (size_t)fsz, "write long-name third-party font");
+    fclose(fout);
+    free(fbuf);
+
+    s_mock_sd_mounted = true;
+    s_mock_orient     = EPD_ORIENT_0_PORTRAIT;
+    s_mock_now_ms     = 90000ULL;
+
+    pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
+    T_ASSERT(pp_app_init(&opts), "pp_app_init for v2.1.7 regression tests");
+    if (pp_app_current_view() == PP_VIEW_READER) {
+        send_tap(340, 1140); // 关闭首次导览（若弹出）
+    }
+    if (pp_app_current_view() != PP_VIEW_LIBRARY) {
+        send_key(HAL_KEY_2, true);
+    }
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "on PP_VIEW_LIBRARY");
+
+    // 2. 验证设置页连续点按「5. 休眠锁屏画面」：全程走无闪局部 GL16、清旧焦点且标题与选项值绝不空白
+    send_key(HAL_KEY_2, true);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "entered PP_VIEW_SETTINGS");
+    uint8_t prev_style = pp_app_config()->sleep_screen_style;
+    for (int step = 0; step < PP_SLEEP_STYLE_COUNT; ++step) {
+        s_last_refresh_mode = EPD_REFRESH_FAST_DU;
+        send_tap(340, 882); // Row 4: 5. 休眠锁屏画面 (top_h=72, row_h=180 -> y=792..972)
+        T_ASSERT(s_last_refresh_mode == EPD_REFRESH_PARTIAL_GC16,
+                 "Settings sleep-style tap commits via non-flashing EPD_REFRESH_PARTIAL_GC16");
+        uint8_t cur_style = pp_app_config()->sleep_screen_style;
+        T_ASSERT(cur_style == (uint8_t)((prev_style + 1U) % PP_SLEEP_STYLE_COUNT),
+                 "Settings sleep-style advances cleanly across all styles");
+        prev_style = cur_style;
+
+        // 标题行 (y=826..862) 与选项值行 (y=894..928) 必须有足够深色字形像素，绝不空白
+        int title_ink = count_fb_pixels_in_rect(28, 824, 340, 864, false);
+        int val_ink   = count_fb_pixels_in_rect(240, 892, 660, 932, false);
+        T_ASSERT(title_ink > 200 && val_ink > 150,
+                 "Settings Row 4 title & value remain crisply rendered with non-blank ink on every tap");
+
+        // 首次从 Row 0 跳到 Row 4 时应清掉 Row 0 的旧黑边焦点条
+        if (step == 0) {
+            int old_bar_ink = count_fb_pixels_in_rect(16, 80, 20, 240, false);
+            T_ASSERT(old_bar_ink == 0, "Previous Settings focus bar on Row 0 is cleared on touch jump to Row 4");
+        } else {
+            T_ASSERT(s_last_commit_h <= 184, "Repeated Row 4 taps keep dirty rect scoped to Row 4");
+        }
+    }
+
+    // 返回书架并打开测试书籍
+    send_tap(40, 36);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "returned to PP_VIEW_LIBRARY");
+    send_tap(300, 220); // 打开 regression_reader.txt
+    if (pp_app_current_view() != PP_VIEW_READER) {
+        send_tap(300, 340);
+    }
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "opened regression_reader.txt");
+
+    // 3. 切换至超长第三方字体，验证阅读展开页 Row 3 按钮右侧「版式 ▶」完整显示、未被截断！
+    send_key(HAL_KEY_2, false);
+    if (pp_app_current_view() == PP_VIEW_READER) {
+        send_key(HAL_KEY_2, false); // 若首次进阅读页先关掉了导览浮层，再按一次展开菜单
+    }
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU, "opened PP_VIEW_READER_MENU");
+    send_tap(280, 1075); // 进入字体与版式精调专页
+    T_ASSERT(pp_app_current_view() == PP_VIEW_FONT_SETTINGS, "entered PP_VIEW_FONT_SETTINGS");
+    T_ASSERT(pp_font_count() >= 2, "scanned super-long third-party font");
+
+    // 点击第 0 行切换至超长第三方字体（同时验证字体页局部刷新也走 EPD_REFRESH_PARTIAL_GC16）
+    s_last_refresh_mode = EPD_REFRESH_FAST_DU;
+    send_tap(340, 460); // Row 0: 正文字体
+    T_ASSERT(s_last_refresh_mode == EPD_REFRESH_PARTIAL_GC16,
+             "Font panel partial update commits via EPD_REFRESH_PARTIAL_GC16");
+
+    // 返回正文（应用 pending_style）并再次展开阅读菜单
+    send_tap(60, 36);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "returned from Font Settings to Reader");
+    T_ASSERT(strstr(pp_app_config()->style.font_file, "SuperLongThirdParty") != NULL,
+             "selected super-long third-party font applied to config");
+    send_key(HAL_KEY_2, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU, "re-opened PP_VIEW_READER_MENU with long font");
+
+    // 验证 r3_font (x=24..534, y=1042..1116) 反色按钮中尾部「· 版式 ▶」像素完整可见
+    // 并验证其与内置字体版本一样：右侧按钮区有充足反白字形像素，且 r3_search 按钮独立未被污染
+    {
+        const pp_font_entry_t *fe = pp_font_get_entry(1);
+        T_ASSERT(strlen(fe->display_name) > 40, "third-party font display_name is genuinely long");
+        int full_w = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, fe->display_name);
+        T_ASSERT(full_w > 510, "untruncated font display_name exceeds r3_font button width");
+
+        // 测量「版式 ▶」区域落在按钮最右端 ~100px 内（反色按钮中白字像素应明显存在）
+        int tail_white_px = count_fb_pixels_in_rect(430, 1054, 528, 1106, true);
+        T_ASSERT(tail_white_px > 120,
+                 "Reader Menu r3_font preserves trailing '版式 ▶' glyphs with long third-party font");
+        // 同时验证右侧 [搜索] 按钮 (x=544..660) 边框外无溢出
+        int gap_ink = count_fb_pixels_in_rect(535, 1044, 543, 1114, false);
+        T_ASSERT(gap_ink == 0, "Gap between r3_font and r3_search remains clean without overflow");
+    }
+
+    // 4. 验证长按查词防抬指回弹自动关闭保护：
+    send_tap(340, 200); // 关闭阅读菜单回正文
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "closed Reader Menu back to Reader");
+
+    send_long_touch(200, 210);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_DICT_POPOVER, "long-press opened PP_VIEW_DICT_POPOVER");
+
+    // 在 450ms 保护窗内模拟两次长按抬指回弹轻触（+100ms、+200ms）：词典不得自动关闭！
+    send_tap(200, 210);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_DICT_POPOVER,
+             "Bounce tap at +100ms on backdrop does NOT auto-close dictionary popover");
+    send_tap(212, 218);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_DICT_POPOVER,
+             "Bounce tap at +200ms on backdrop does NOT auto-close dictionary popover");
+
+    // 保护窗内点击远离长按点的右上角 [×] (635, 812) 仍可立即手动关闭
+    send_tap(635, 812);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER,
+             "Explicit tap on [x] still closes dictionary popover immediately");
+
+    // 再次长按打开词典，等待超过 450ms 后轻触正文区应正常关闭词典
+    send_long_touch(200, 210);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_DICT_POPOVER, "re-opened PP_VIEW_DICT_POPOVER");
+    s_mock_now_ms += 500ULL;
+    send_tap(200, 210);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER,
+             "Backdrop tap after 450ms guard cleanly dismisses dictionary popover");
+
+    // 5. 验证唤醒微标为白底黑框黑字（与黑底白字休眠提示形成反差，不重叠糊成一团）
+    T_ASSERT(s_wake_hint_border_g == PP_GRAY_BLACK,
+             "Wake hint badge has crisp black border");
+    T_ASSERT(s_wake_hint_white_px > s_wake_hint_dark_px * 2 && s_wake_hint_dark_px > 200,
+             "Wake hint badge renders black text on white background");
+
+    pp_app_shutdown();
+    return true;
+}
+
 int main(void) {
     char tmp_tpl[] = "/tmp/picopure_test_XXXXXX";
     char *base = mkdtemp(tmp_tpl);
@@ -3450,6 +3667,7 @@ int main(void) {
     ok = ok && test_sleep_wake_and_phase2_upgrades();
     ok = ok && test_borrowed_pico_os_enhancements();
     ok = ok && test_dict_import_subfolders_dictzip_and_diagnostics();
+    ok = ok && test_reader_font_truncation_settings_gl16_and_dict_bounce_guard();
 
     char cleanup[320];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", base);

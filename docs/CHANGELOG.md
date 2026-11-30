@@ -1,5 +1,18 @@
 # 版本变更 / Changelog
 
+## v2.1.7 · 墨简 (PicoPure) · 2026-11-30
+
+- **阅读菜单长字体名排版、设置局部灰阶刷新、长按查词防误关与白底唤醒提示修复**：
+  1. **阅读展开页与字体页长字体名防截断**：新增 `fit_utf8_with_ellipsis()` 按像素预算仅对超长第三方字体名做省略号截断，确保阅读展开页 Row 3 按钮右侧「`(+字重) · 版式 ▶`」与字体精调页「`(%d/%d) ▶`」始终完整可见；
+  2. **设置页局部刷新防欠驱缺字/空白**：将设置页与字体面板局部刷新改为无闪 16 灰阶 `EPD_REFRESH_PARTIAL_GC16`（`MODE_GL16` 全像素区域驱动 + `SCAN_FULL`），点按跳转焦点时同步清理旧焦点行，根治连续切换「休眠锁屏画面」7 档时因 `0xE` 纸感底色叠加 `MODE_DU` 欠驱导致的缺字与空白；同步修复 `board_read_pico.c` 中 `FAST` 扫描欠载回退仍走差分 `MODE_DU` 被跳过的问题（改用 `epd_hl_update_area_full(..., MODE_GC16, ...)` 强制恢复）；
+  3. **长按查词防抬指回弹自动关闭**：在 `board_read_pico.c` 中保护队列内 `INPUT_EVT_TOUCH_LONG` 不被普通轻触覆盖，长按触发后要求连续 4 帧（约 32 ms）稳定抬指才结单并启用 350 ms `s_touch_lockout_ms` 屏蔽抬指回弹与 `event==1` 补录；在 `pp_app.c` 词典弹出后叠加 450 ms 背景防误关保护窗（手动点 `[×]` 与词典内按钮仍即时响应）；
+  4. **白底黑字唤醒提示**：将休眠按键唤醒右下角「正在唤醒 · 加载中…」提示改为白底黑框黑字，并在深睡冷启唤醒（`!s_panel_cleared_since_boot`）时对该局部区域走全像素 `MODE_GC16` 擦白，避免与黑底白字休眠提示重叠难以辨认，宿主回归测试扩充至 597 项断言。
+  **Reader menu long-font fit, Settings partial GL16 refresh, dictionary bounce guard & black-on-white wake badge**:
+  1. **Preserve trailing layout label with long third-party fonts**: add `fit_utf8_with_ellipsis()` so overly long font display names ellipsize within remaining pixel budget without clipping `(+weight) · 版式 ▶` in Reader Menu Row 3 or `(%d/%d) ▶` in Font Settings;
+  2. **Fix missing/blank text on Settings partial updates**: switch Settings and Font Settings partial commits to non-flashing `EPD_REFRESH_PARTIAL_GC16` (`MODE_GL16` full-area update on `SCAN_FULL`) and repaint previous focus rows on tap jumps to eliminate `0xE` paper-tint DU under-drive blanking while cycling Sleep Screen styles; also fix `FAST`-scan underrun recovery in `board_read_pico.c` to run `epd_hl_update_area_full(..., MODE_GC16, ...)` instead of a zero-diff no-op `MODE_DU`;
+  3. **Prevent dictionary popover auto-close after long-press**: protect `INPUT_EVT_TOUCH_LONG` in the input queue, require 4 clean untouched frames (~32 ms) after long-press before release, apply a 350 ms `s_touch_lockout_ms` bounce/lift-IRQ lockout in `board_read_pico.c`, and enforce a 450 ms post-paint backdrop dismiss guard in `pp_app.c` (while keeping explicit `[×]` and in-card actions instant);
+  4. **Black-on-white wake hint badge**: restyle the bottom-right waking badge to black text on a white box with a 2 px black border and use partial full-area `MODE_GC16` on cold wake (`!s_panel_cleared_since_boot`) so it cleanly erases any underlying dark sleep badge, backed by 597 host test assertions.
+
 ## v2.1.6 · 墨简 (PicoPure) · 2026-11-30
 
 - **离线词典导入兼容性、大词库稀疏索引与查词诊断修复**：支持递归扫描 `/sdcard/Dicts` 多级子目录内的 `.pdict` 与 StarDict 词典包；原生支持 dictzip 压缩的 `.dict.dz`（O(1) 分块随机解压）与 `.idx.gz` 首次自动流式解压；将 StarDict 索引改为最多 4096 锚点的稀疏块索引（单本上限仅 16 KB PSRAM，词条上限提升至 200 万且支持自动识别 `stardict_strcmp`/`strcmp` 排序），并取消空闲态常驻 FATFS 句柄以消除 `max_files=16` 压力与 USB U 盘挂载前句柄残留；修复 `.ifo` 中 `synwordcount=` 遮蔽 `wordcount=`、超长头部截断、大小写敏感漏检、`sametypesequence` 多段音标/HTML/XDXF 清洗及中文点按多字词非首字漏查问题；新增 `pp_dict_get_status()` 在查词浮层直出已启用外置词典名或未加载诊断原因，同步放宽无线传书接口长 UTF-8 文件名缓冲区。

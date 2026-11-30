@@ -150,6 +150,10 @@ typedef struct {
     uint64_t            opening_guard_clear_ms;
     bool                opening_guard_active;
     uint64_t            lib_key2_guard_until_ms;
+    uint64_t            dict_dismiss_guard_until_ms;
+    uint16_t            dict_open_x;
+    uint16_t            dict_open_y;
+    bool                dict_open_has_pos;
     epd_orientation_t   auto_rot_cand;
     uint64_t            auto_rot_since_ms;
     uint64_t            last_auto_rot_poll_ms;
@@ -837,6 +841,47 @@ static void draw_button_ex(pp_canvas_t *c, pp_rect_t r, const char *label,
 
 static void draw_button(pp_canvas_t *c, pp_rect_t r, const char *label, bool inverted) {
     draw_button_ex(c, r, label, PP_UI_PX_BADGE, inverted, false);
+}
+
+// 按像素宽度截断 UTF-8 文本并保留省略号，确保按钮/列表的固定前后缀永不被长字体名挤出画面。
+// Fit a UTF-8 label within max_px (appending "…" on overflow) so surrounding prefix/suffix never clip.
+static void fit_utf8_with_ellipsis(pp_font_role_t role, uint8_t px_size,
+                                   const char *src, int max_px,
+                                   char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return;
+    dst[0] = '\0';
+    if (!src || !*src || max_px <= 0) return;
+
+    if (pp_font_measure_utf8(role, px_size, src) <= max_px) {
+        size_t slen = strlen(src);
+        if (slen >= dst_cap) slen = dst_cap - 1U;
+        memcpy(dst, src, slen);
+        dst[slen] = '\0';
+        return;
+    }
+
+    static const char k_ell[] = "\xE2\x80\xA6"; // "…" (U+2026)
+    const size_t ell_len = sizeof(k_ell) - 1U;
+    const int ell_w = pp_font_measure_advance(role, px_size, 0x2026U);
+    if (ell_w > max_px || ell_len >= dst_cap) return;
+
+    int cur_w = 0;
+    size_t out = 0;
+    const char *p = src;
+    while (*p) {
+        const char *prev = p;
+        uint32_t cp = pp_utf8_next(&p);
+        if (!cp) break;
+        size_t clen = (size_t)(p - prev);
+        int adv = pp_font_measure_advance(role, px_size, cp);
+        if (cur_w + adv + ell_w > max_px) break;
+        if (out + clen + ell_len >= dst_cap) break;
+        memcpy(dst + out, prev, clen);
+        out += clen;
+        cur_w += adv;
+    }
+    memcpy(dst + out, k_ell, ell_len);
+    dst[out + ell_len] = '\0';
 }
 
 static bool rect_contains(pp_rect_t r, int x, int y) {
@@ -1959,10 +2004,23 @@ static void render_reader_base_and_overlays(pp_canvas_t *c, bool partial_popover
         draw_button(c, M.r2_ori, ori_btn, false);
 
         // Row 3: 左侧 [字体与版式精调专页] + 右侧 [本章搜索]
+        // 优先保证右侧「(+字重) · 版式 ▶」完整可见，仅对超长第三方字体名做省略号截断。
+        // Preserve the trailing "(+weight) · 版式 ▶" suffix by eliding only overly long font names.
         const pp_font_entry_t *fe = pp_font_get_entry(s_app.selected_font_idx);
-        char fp_lbl[128];
-        snprintf(fp_lbl, sizeof(fp_lbl), "字体：%s (+%u) · 版式 ▶",
-                 fe->display_name, (unsigned)s_app.cfg.style.weight_level);
+        const char *fp_prefix = "字体：";
+        char fp_suffix[40];
+        snprintf(fp_suffix, sizeof(fp_suffix), " (+%u) · 版式 ▶",
+                 (unsigned)s_app.cfg.style.weight_level);
+        int fp_max_w = M.r3_font.w - 12;
+        if (fp_max_w < 8) fp_max_w = 8;
+        int fp_fixed_w = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, fp_prefix) +
+                         pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, fp_suffix);
+        char fp_short_name[PP_MAX_NAME];
+        fit_utf8_with_ellipsis(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE,
+                               fe->display_name, fp_max_w - fp_fixed_w,
+                               fp_short_name, sizeof(fp_short_name));
+        char fp_lbl[160];
+        snprintf(fp_lbl, sizeof(fp_lbl), "%s%s%s", fp_prefix, fp_short_name, fp_suffix);
         draw_button(c, M.r3_font, fp_lbl, true);
         draw_button(c, M.r3_search, "搜索", false);
 
@@ -2021,12 +2079,23 @@ static void draw_font_panel_row(pp_canvas_t *c, int top_h, int i, bool clear_bg)
     static const char *im_names[3] = { "自动 16 灰阶", "黑白网点速刷", "仅占位框" };
 
     char label[48] = { 0 };
-    char val[96]   = { 0 };
+    char val[160]  = { 0 };
     if (s_app.font_panel_tab == 0) {
         if (i == 0) {
             const pp_font_entry_t *fe = pp_font_get_entry(s_app.selected_font_idx);
             snprintf(label, sizeof(label), "正文字体");
-            snprintf(val, sizeof(val), "◀ %s (%d/%d) ▶", fe->display_name, s_app.selected_font_idx + 1, pp_font_count());
+            const char *fn_prefix = "◀ ";
+            char fn_suffix[32];
+            snprintf(fn_suffix, sizeof(fn_suffix), " (%d/%d) ▶",
+                     s_app.selected_font_idx + 1, pp_font_count());
+            int val_max_w = c->width - 28 - 272;
+            int fn_fixed_w = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, fn_prefix) +
+                             pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, fn_suffix);
+            char fn_short[PP_MAX_NAME];
+            fit_utf8_with_ellipsis(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE,
+                                   fe->display_name, val_max_w - fn_fixed_w,
+                                   fn_short, sizeof(fn_short));
+            snprintf(val, sizeof(val), "%s%s%s", fn_prefix, fn_short, fn_suffix);
         } else if (i == 1) {
             snprintf(label, sizeof(label), "笔画字重");
             snprintf(val, sizeof(val), "%s ⇄", wt_names[st->weight_level & 3]);
@@ -2107,7 +2176,9 @@ static void paint_font_panel_partial(bool repaint_preview, bool repaint_presets,
     if (row_a >= 0) draw_font_panel_row(&c, top_h, row_a, true);
     if (row_b >= 0 && row_b != row_a) draw_font_panel_row(&c, top_h, row_b, true);
     if (repaint_presets) draw_font_panel_presets(&c);
-    pp_canvas_commit(EPD_REFRESH_FAST_DU);
+    // 预览窗与焦点行含 16 灰阶纸感底色 (0xE)，走无闪局部 GL16 防止 DU 下 0xE 欠驱缺字。
+    // Use non-flashing partial GL16 so 0xE paper-tint preview & focus rows never under-drive in DU.
+    pp_canvas_commit(EPD_REFRESH_PARTIAL_GC16);
 }
 
 static void render_view_font_settings(pp_canvas_t *c) {
@@ -2662,7 +2733,10 @@ static void paint_settings_rows_partial(int row_a, int row_b) {
         if (row_b < 6) draw_settings_row(&c, &S, row_b, true);
         else if (row_b == 6) draw_settings_footer(&c, &S);
     }
-    pp_canvas_commit(EPD_REFRESH_FAST_DU);
+    // 设置焦点行使用 0xE 纸感底色与 0x3 深灰选项值，改走无闪局部 GL16 杜绝 DU 连续切换时欠驱空白/缺字。
+    // Settings focus rows use 0xE paper tint and 0x3 dark-gray values; commit via non-flashing partial GL16
+    // to eliminate DU under-drive blanking when cycling multi-option items such as Sleep Screen Style.
+    pp_canvas_commit(EPD_REFRESH_PARTIAL_GC16);
 }
 
 static void render_view_settings(pp_canvas_t *c) {
@@ -3317,9 +3391,10 @@ static epd_refresh_mode_t decide_reader_flip_mode(void) {
     return EPD_REFRESH_FAST_DU;
 }
 
-// 唤醒加载期单步轻量局部提示：在右下角休眠徽标同位置快速 DU 刷出“正在唤醒 · 加载中…”，
-// 既即时反馈电源键已响应，又不消耗冷启完整清屏基准、不拖慢进入正文。
-// Fast single-step DU wake badge in the bottom-right corner confirming key press immediately.
+// 唤醒加载期单步轻量局部提示：在右下角以白底黑框黑字刷出“正在唤醒 · 加载中…”，
+// 与黑底白字休眠徽标形成清晰反差，既即时反馈电源键已响应，又不消耗冷启完整清屏基准。
+// Fast partial wake badge (black text on white box with black border) in the bottom-right corner
+// so it contrasts sharply against the white-on-black sleep badge without consuming cold clear.
 static void paint_wake_hint_badge(void) {
     pp_canvas_t c;
     if (!pp_canvas_begin(&c)) return;
@@ -3328,9 +3403,9 @@ static void paint_wake_hint_badge(void) {
     if (bw > c.width - 32) bw = c.width - 32;
     int bx = c.width - bw - 16;
     int by = c.height - 50;
-    pp_canvas_fill_rect(&c, bx, by, bw, 36, PP_GRAY_BLACK);
-    pp_canvas_stroke_rect(&c, bx, by, bw, 36, 1, PP_GRAY_WHITE);
-    pp_font_draw_utf8(&c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 1, 3, PP_GRAY_WHITE,
+    pp_canvas_fill_rect(&c, bx, by, bw, 36, PP_GRAY_WHITE);
+    pp_canvas_stroke_rect(&c, bx, by, bw, 36, 2, PP_GRAY_BLACK);
+    pp_font_draw_utf8(&c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 1, 3, PP_GRAY_BLACK,
                       bx + 16, by + 6, bw - 24, msg);
     hal_display_commit_wake_hint();
 }
@@ -3736,11 +3811,11 @@ static void trigger_local_ota_from_settings(void) {
         char msg[96];
         snprintf(msg, sizeof(msg), "离线升级失败：%s", err[0] ? err : "校验错误");
         show_toast(msg, 2600ULL);
-        paint_current_view(EPD_REFRESH_FAST_DU, false);
+        paint_current_view(EPD_REFRESH_PARTIAL_GC16, false);
     }
 }
 
-static void cycle_setting_row(int row) {
+static void cycle_setting_row_ex(int row, int prev_focus) {
     if (row == 6) {
         // 原地弹出「开源致谢」卡片，关闭后返回设置页。
         // Open the Open-Source Credits overlay over Settings so dismissing returns cleanly.
@@ -3779,7 +3854,11 @@ static void cycle_setting_row(int row) {
             if (!s_app.reset_prefs_armed) {
                 s_app.reset_prefs_armed = true;
                 show_toast("再点一次确认重置（保留书库、ORD-1 记录、Wi-Fi 与 VCOM）", 2600ULL);
-                paint_settings_rows_partial(row, -1);
+                if (prev_focus >= 0 && prev_focus != row) {
+                    paint_current_view(EPD_REFRESH_PARTIAL_GC16, false);
+                } else {
+                    paint_settings_rows_partial(row, 6);
+                }
                 return;
             }
             s_app.reset_prefs_armed = false;
@@ -3801,7 +3880,7 @@ static void cycle_setting_row(int row) {
             paint_current_view(EPD_REFRESH_FULL_GC16, false);
             return;
         }
-        paint_settings_rows_partial(row, -1);
+        paint_settings_rows_partial(prev_focus, row);
         (void)pp_store_save_config(&s_app.cfg);
         return;
     }
@@ -3827,13 +3906,13 @@ static void cycle_setting_row(int row) {
             char msg[80];
             snprintf(msg, sizeof(msg), removed > 0 ? "已清理 %d 个锁屏/封面缓存文件" : "锁屏与封面缓存已是空的", removed);
             show_toast(msg, 2200ULL);
-            paint_current_view(EPD_REFRESH_FAST_DU, false);
+            paint_current_view(EPD_REFRESH_PARTIAL_GC16, false);
             return;
         }
         if (need_full) {
             paint_current_view(EPD_REFRESH_FULL_GC16, false);
         } else {
-            paint_settings_rows_partial(row, -1);
+            paint_settings_rows_partial(prev_focus, row);
         }
         (void)pp_store_save_config(&s_app.cfg);
         return;
@@ -3864,10 +3943,14 @@ static void cycle_setting_row(int row) {
         paint_current_view(EPD_REFRESH_FULL_GC16, false);
         return;
     }
-    // 先局部快刷更新变更行，再写入配置，显著压低设置点击响应延迟。
-    // Paint changed row partially first, then persist config for snappier Settings feedback.
-    paint_settings_rows_partial(row, -1);
+    // 先局部无闪更新变更行（同步清旧焦点行），再写入配置，兼顾响应速度与灰阶清晰度。
+    // Partially update changed/previous-focus rows via non-flashing GL16 first, then persist config.
+    paint_settings_rows_partial(prev_focus, row);
     (void)pp_store_save_config(&s_app.cfg);
+}
+
+static void cycle_setting_row(int row) {
+    cycle_setting_row_ex(row, row);
 }
 
 static void cycle_orientation_and_relayout(void) {
@@ -3913,6 +3996,9 @@ static void open_dict_popover_at_glyph(int gidx) {
     (void)pp_dict_lookup_on_page(&s_app.cur_page, gidx, &s_app.dict_res);
     s_app.view = PP_VIEW_DICT_POPOVER;
     paint_current_view(EPD_REFRESH_FAST_DU, false);
+    // 刷屏结束后启动 450ms 防回弹保护窗：拦截长按抬指瞬间或刷屏期残留轻触导致词典自动关闭。
+    // Start a 450ms post-paint guard so lift bounce or queued taps during refresh cannot auto-dismiss.
+    s_app.dict_dismiss_guard_until_ms = hal_uptime_ms() + 450ULL;
 }
 
 static void open_excerpt_popover_at_glyph(int seed_glyph) {
@@ -4609,7 +4695,23 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
     if (s_app.view == PP_VIEW_DICT_POPOVER) {
         lookup_popover_layout_t P;
         compute_lookup_popover_layout((uint16_t)cw, (uint16_t)ch, false, &P);
-        if (y < P.py || rect_contains(P.btn_close, x, y)) {
+        const bool in_guard = (hal_uptime_ms() < s_app.dict_dismiss_guard_until_ms);
+        if (rect_contains(P.btn_close, x, y)) {
+            if (in_guard && s_app.dict_open_has_pos &&
+                abs((int)x - (int)s_app.dict_open_x) <= 64 &&
+                abs((int)y - (int)s_app.dict_open_y) <= 64) {
+                return;
+            }
+            s_app.view = PP_VIEW_READER;
+            paint_current_view(EPD_REFRESH_FAST_DU, false);
+            return;
+        }
+        if (y < P.py) {
+            // 保护窗内忽略正文区背景轻触，防止长按抬指回弹瞬间把词典浮层自动关掉。
+            // Ignore backdrop dismiss taps during the post-open guard window after long-press.
+            if (in_guard) {
+                return;
+            }
             s_app.view = PP_VIEW_READER;
             paint_current_view(EPD_REFRESH_FAST_DU, false);
             return;
@@ -4691,6 +4793,7 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
             int seed = (s_app.long_press_glyph >= 0 && s_app.long_press_glyph < (int)s_app.cur_page.glyph_count)
                            ? s_app.long_press_glyph
                            : s_app.exc_sel_start;
+            s_app.dict_open_has_pos = false;
             open_dict_popover_at_glyph(seed);
             return;
         }
@@ -5131,6 +5234,7 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
             int r = (y - S.top_h) / S.row_h;
             if (r < 0) r = 0;
             if (r > 5) r = 5;
+            int old_focus = (int)s_app.setting_focus_idx;
             s_app.setting_focus_idx = (uint8_t)r;
 
             if (s_app.setting_page == 0 && r == 0) {
@@ -5139,7 +5243,7 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
                 } else if (rect_contains(S.row0_usb, x, y)) {
                     start_usb_msc_view();
                 } else {
-                    paint_current_view(EPD_REFRESH_FAST_DU, false);
+                    paint_settings_rows_partial(old_focus, r);
                 }
                 return;
             }
@@ -5150,11 +5254,11 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
                 } else if (rect_contains(S.row5_ota, x, y)) {
                     trigger_local_ota_from_settings();
                 } else {
-                    paint_current_view(EPD_REFRESH_FAST_DU, false);
+                    paint_settings_rows_partial(old_focus, r);
                 }
                 return;
             }
-            cycle_setting_row(r);
+            cycle_setting_row_ex(r, old_focus);
         }
         return;
     }
@@ -5315,7 +5419,9 @@ void pp_app_step_event(const hal_input_event_t *evt) {
     // 自动消散顶部免打扰微提示
     if (s_app.toast_msg[0] && now >= s_app.toast_expire_ms) {
         s_app.toast_msg[0] = '\0';
-        if (s_app.view == PP_VIEW_READER || s_app.view == PP_VIEW_SETTINGS || s_app.view == PP_VIEW_LIBRARY) {
+        if (s_app.view == PP_VIEW_SETTINGS) {
+            paint_settings_rows_partial(6, -1);
+        } else if (s_app.view == PP_VIEW_READER || s_app.view == PP_VIEW_LIBRARY) {
             paint_current_view(EPD_REFRESH_FAST_DU, false);
         }
     }
@@ -5443,6 +5549,9 @@ void pp_app_step_event(const hal_input_event_t *evt) {
             if (s_app.view == PP_VIEW_READER && !s_app.show_onboarding) {
                 int gidx = pp_typeset_hit_glyph(&s_app.cur_page, evt->x, evt->y);
                 if (gidx >= 0) {
+                    s_app.dict_open_x       = evt->x;
+                    s_app.dict_open_y       = evt->y;
+                    s_app.dict_open_has_pos = true;
                     open_dict_popover_at_glyph(gidx);
                 }
             } else if (s_app.view == PP_VIEW_LIBRARY && !s_app.show_onboarding) {

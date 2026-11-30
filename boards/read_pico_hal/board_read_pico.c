@@ -532,7 +532,11 @@ void hal_display_commit_frame(epd_refresh_mode_t mode) {
             s_fast_scan_disabled = true;
             read_pico_epd_use_scan(READ_PICO_EPD_SCAN_FULL);
             epd_lcd_set_prefill_lines(32);
-            (void)epd_hl_update_area(&s_hw->hl, MODE_DU, temp_c, phys_area);
+            // epd_hl_update_area 欠载返回前已把 front_fb 回写到 back_fb；必须走全像素区域重刷，
+            // 否则再次差分重绘会因前后缓冲一致而被跳过，导致局部文字空白缺失！
+            // epd_hl_update_area already copied front_fb to back_fb before returning underrun;
+            // force full-pixel area GC16 so recovery is never skipped as a zero-diff no-op.
+            (void)epd_hl_update_area_full(&s_hw->hl, MODE_GC16, temp_c, phys_area);
             ESP_LOGW(TAG, "EPD FAST scan underrun recovered, locked to FULL scan");
         } else if (s_pclk_mhz > 12) {
             s_pclk_mhz = 12;
@@ -555,10 +559,12 @@ void hal_display_commit_wake_hint(void) {
     if (!s_hw || !s_canvas_fb || !s_dirty.has_dirty) return;
 
     epd_set_rotation(EPD_ROT_LANDSCAPE);
+    const bool cold_wake = !s_panel_cleared_since_boot;
+    epd_hl_waveform(&s_hw->hl, s_gray8_mode ? &E0470_GRAY8_WAVEFORM : &E0470_WAVEFORM);
     uint8_t *epd_fb = epd_hl_get_framebuffer(&s_hw->hl);
     EpdRect phys_area = sync_dirty_to_epdiy_fb(epd_fb);
 
-    const bool use_fast_scan = !s_fast_scan_disabled;
+    const bool use_fast_scan = (!cold_wake && !s_fast_scan_disabled);
     read_pico_epd_use_scan(use_fast_scan ? READ_PICO_EPD_SCAN_FAST : READ_PICO_EPD_SCAN_FULL);
     epd_lcd_set_prefill_lines(use_fast_scan ? 64 : 32);
     board_i2c_lock();
@@ -567,12 +573,17 @@ void hal_display_commit_wake_hint(void) {
     board_i2c_unlock();
 
     // 仅刷局部唤醒提示，不置位 s_panel_cleared_since_boot，确保紧随其后的正文页仍走完整清屏 GC16。
-    // Fast partial DU for wake hint without marking cold clear done so main content still runs clean GC16.
-    enum EpdDrawError err = epd_hl_update_area(&s_hw->hl, MODE_DU, temp_c, phys_area);
+    // 冷启唤醒时 back_fb 默认全白而屏幕底部可能残留黑底休眠条，需对该局部区做全像素 GC16 才能把黑底彻底擦白。
+    // Fast partial DU on warm light-sleep wake (back_fb matches screen); full-pixel area GC16 on cold wake
+    // so white-bg wake badge cleanly erases any underlying dark sleep badge while keeping cold clear intact.
+    enum EpdDrawError err = cold_wake
+        ? epd_hl_update_area_full(&s_hw->hl, MODE_GC16, temp_c, phys_area)
+        : epd_hl_update_area(&s_hw->hl, MODE_DU, temp_c, phys_area);
     if ((err & EPD_DRAW_EMPTY_LINE_QUEUE) && use_fast_scan) {
         s_fast_scan_disabled = true;
         read_pico_epd_use_scan(READ_PICO_EPD_SCAN_FULL);
         epd_lcd_set_prefill_lines(32);
+        (void)epd_hl_update_area_full(&s_hw->hl, MODE_GC16, temp_c, phys_area);
     }
     board_i2c_lock();
     epd_poweroff();
@@ -665,7 +676,8 @@ static void IRAM_ATTR touch_int_isr_handler(void *arg) {
 
 static bool is_high_priority_evt(const hal_input_event_t *evt) {
     return evt && ((evt->type == INPUT_EVT_KEY_SHORT && evt->key_id == HAL_KEY_POWER) ||
-                   evt->type == INPUT_EVT_KEY_LONG);
+                   evt->type == INPUT_EVT_KEY_LONG ||
+                   evt->type == INPUT_EVT_TOUCH_LONG);
 }
 
 static void push_input_event(const hal_input_event_t *evt) {
@@ -711,9 +723,10 @@ static void input_monitor_task(void *arg) {
     uint16_t s_last_raw_y      = 0;
     uint64_t s_down_since_ms   = 0;
     bool     s_long_emitted    = false;
-    uint8_t  s_release_streak  = 0;
-    uint64_t s_key_lockout_ms  = 0;
-    uint64_t s_last_release_ms = 0;
+    uint8_t  s_release_streak   = 0;
+    uint64_t s_key_lockout_ms   = 0;
+    uint64_t s_touch_lockout_ms = 0;
+    uint64_t s_last_release_ms  = 0;
     uint64_t s_last_pmu_ms     = 0;
 
     for (;;) {
@@ -778,10 +791,12 @@ static void input_monitor_task(void *arg) {
             s_release_streak = 0;
             if (!s_down) {
                 uint8_t cand_key = hit_chin_cap_key(tp.x, tp.y);
-                // 仅在长按返回触发后的 260ms 内屏蔽抬指回弹，不影响连续短按翻页。
-                // Block capacitive bounce for 260ms only after long-press, keeping rapid taps unrestricted.
+                // 长按触发后的回弹锁定期屏蔽抬指毛刺（电容键 260ms、屏幕长按查词 350ms），不影响正常短按翻页。
+                // Block capacitive lift bounce after long-press (260ms chin keys, 350ms touch) without slowing taps.
                 if (cand_key != HAL_KEY_NONE && now < s_key_lockout_ms) {
-                    // 等待长按回弹锁定期结束
+                    // 等待电容键长按回弹锁定期结束
+                } else if (cand_key == HAL_KEY_NONE && now < s_touch_lockout_ms) {
+                    // 等待屏幕长按查词抬指回弹锁定期结束
                 } else {
                     s_down          = true;
                     s_down_key      = cand_key;
@@ -812,7 +827,8 @@ static void input_monitor_task(void *arg) {
                         int dy = abs((int)tp.y - (int)s_start_raw_y);
                         if (dx <= TAP_SLOP_PX && dy <= TAP_SLOP_PX &&
                             now - s_down_since_ms >= TOUCH_DICT_HOLD_MS) {
-                            s_long_emitted = true;
+                            s_long_emitted     = true;
+                            s_touch_lockout_ms = now + 350ULL;
                             hal_input_event_t ev = { 0 };
                             ev.type = INPUT_EVT_TOUCH_LONG;
                             map_raw_touch_to_logical(s_start_raw_x, s_start_raw_y, &ev.x, &ev.y);
@@ -822,11 +838,16 @@ static void input_monitor_task(void *arg) {
                 }
             }
         } else if (s_down) {
-            // 仅在持续按住 >=120ms 的电容键长按过程中做两帧防掉点保护；短快点零延迟立即上报！
-            // Apply 2-frame drop filter only during chin-key holds >=120ms; report fast taps immediately!
+            // 长按已触发后（刷屏高压耦合易致 CST836U 单帧掉点）需连续 4 帧（~32ms）稳定抬指才结单；
+            // 普通持续按住 >=120ms 维持 2 帧防掉点；短快点零延迟立即上报！
+            // Require 4 clean release frames (~32ms) after long-press to survive EPD HV coupling glitches;
+            // keep 2-frame drop filter for >=120ms holds and zero-latency commit for short taps.
             s_release_streak++;
             uint64_t hold_dur = (now >= s_down_since_ms) ? (now - s_down_since_ms) : 0ULL;
-            if (s_down_key != HAL_KEY_NONE && hold_dur >= 120ULL && s_release_streak < 2U) {
+            if (s_long_emitted && s_release_streak < 4U) {
+                continue;
+            }
+            if (!s_long_emitted && hold_dur >= 120ULL && s_release_streak < 2U) {
                 continue;
             }
             s_down            = false;
@@ -836,6 +857,8 @@ static void input_monitor_task(void *arg) {
             if (s_long_emitted) {
                 if (s_down_key != HAL_KEY_NONE) {
                     s_key_lockout_ms = now + 260ULL;
+                } else {
+                    s_touch_lockout_ms = now + 350ULL;
                 }
             } else if (s_down_key != HAL_KEY_NONE) {
                 hal_input_event_t ev = { 0 };
@@ -881,10 +904,12 @@ static void input_monitor_task(void *arg) {
                     push_input_event(&ev);
                 }
             } else if (tp.y < EPD_PORTRAIT_HEIGHT) {
-                hal_input_event_t ev = { 0 };
-                ev.type = INPUT_EVT_TOUCH_TAP;
-                map_raw_touch_to_logical(tp.x, tp.y, &ev.x, &ev.y);
-                push_input_event(&ev);
+                if (now >= s_touch_lockout_ms) {
+                    hal_input_event_t ev = { 0 };
+                    ev.type = INPUT_EVT_TOUCH_TAP;
+                    map_raw_touch_to_logical(tp.x, tp.y, &ev.x, &ev.y);
+                    push_input_event(&ev);
+                }
             }
         }
     }
