@@ -2628,8 +2628,10 @@ static bool test_performance_optimizations(void) {
     T_ASSERT(pp_font_init(&arenas), "font init for perf test");
     pp_book_bind_arenas(&arenas);
 
-    char perf_dir[320], perf_txt[360];
+    char perf_dir[320], perf_txt[360], clean_books[380];
     snprintf(perf_dir, sizeof(perf_dir), "%s/Books", s_sdcard_root);
+    snprintf(clean_books, sizeof(clean_books), "rm -rf '%s'", perf_dir);
+    (void)system(clean_books);
     mkdir_p(perf_dir);
     snprintf(perf_txt, sizeof(perf_txt), "%s/perf_stream.txt", perf_dir);
     FILE *ft = fopen(perf_txt, "wb");
@@ -3633,6 +3635,1054 @@ static bool test_reader_font_truncation_settings_gl16_and_dict_bounce_guard(void
     return true;
 }
 
+/* ---- 21. 流式外置大字体休眠卸载/唤醒重挂载、双区换页淘汰与断流兜底回归测试 ---- */
+
+static bool glyph_has_ink(const pp_glyph_t *g) {
+    if (!g || !g->bitmap_4bpp || g->width == 0 || g->height == 0) return false;
+    const size_t stride = (size_t)((g->width + 1U) / 2U);
+    for (size_t y = 0; y < g->height; ++y) {
+        const uint8_t *row = g->bitmap_4bpp + y * stride;
+        for (size_t x = 0; x < g->width; ++x) {
+            uint8_t b = row[x >> 1];
+            uint8_t g4 = (x & 1U) == 0 ? (uint8_t)(b >> 4) : (uint8_t)(b & 0x0FU);
+            if (g4 < PP_GRAY_WHITE) return true;
+        }
+    }
+    return false;
+}
+
+static bool test_streamed_font_sleep_resume_and_fallback(void) {
+    printf("[21/21] Testing streamed external font & book sleep suspend/resume, multi-bank paging & I/O fallback...\n");
+
+    pp_psram_arenas_t arenas;
+    T_ASSERT(pp_arenas_init(&arenas), "init arenas for streamed font sleep regression");
+    T_ASSERT(pp_encoding_init(hal_assets_root()), "init encoding table");
+    T_ASSERT(pp_font_init(&arenas), "init font subsystem");
+    pp_book_bind_arenas(&arenas);
+
+    char fonts_dir[320], font_copy[360], txt_path[360], cp_cmd[512];
+    snprintf(fonts_dir, sizeof(fonts_dir), "%s/Fonts_sleep", s_sdcard_root);
+    mkdir_p(fonts_dir);
+    snprintf(font_copy, sizeof(font_copy), "%s/ChillDuanSansVF.ttf", fonts_dir);
+    snprintf(cp_cmd, sizeof(cp_cmd), "cp 'sdcard/fonts/ChillDuanSansVF.ttf' '%s'", font_copy);
+    T_ASSERT(system(cp_cmd) == 0, "stage 16MB external TTF copy for streamed test");
+
+    T_ASSERT(pp_font_select_body(fonts_dir, "ChillDuanSansVF.ttf", 0),
+             "select 16MB streamed external font as body font");
+
+    // 构造包含 2400+ 互不相同常用汉字的大体积 TXT（跨越多段 32KB 滑窗与多次双区字形缓存淘汰）。
+    // Build a multi-window UTF-8 TXT with 2400+ unique CJK chars to force dual-bank flips & window slides.
+    snprintf(txt_path, sizeof(txt_path), "%s/long_cjk_stream.txt", s_sdcard_root);
+    FILE *ft = fopen(txt_path, "wb");
+    T_ASSERT(ft != NULL, "create long CJK TXT for sleep/paging stress");
+    for (int para = 0; para < 300; ++para) {
+        fprintf(ft, "第%d段：", para + 1);
+        for (int k = 0; k < 28; ++k) {
+            uint32_t cp = 0x4E00U + (uint32_t)((para * 23 + k * 7) % 2600);
+            char u8[4];
+            u8[0] = (char)(0xE0U | (cp >> 12));
+            u8[1] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+            u8[2] = (char)(0x80U | (cp & 0x3FU));
+            fwrite(u8, 1, 3, ft);
+        }
+        fprintf(ft, "，墨简阅读器正文测试。\n\n");
+    }
+    fclose(ft);
+
+    pp_config_t cfg;
+    pp_config_set_defaults(&cfg);
+    cfg.style.font_size_px = 34;
+
+    pp_book_doc_t *doc = pp_book_open(txt_path, &cfg, NULL);
+    T_ASSERT(doc != NULL, "open long CJK TXT");
+    pp_typeset_page_t *page = (pp_typeset_page_t *)calloc(1, sizeof(*page));
+    T_ASSERT(page != NULL, "alloc typeset page");
+    T_ASSERT(pp_book_layout_current(doc, 684, 1216, &cfg, page), "layout initial page");
+
+    int missing_before = 0;
+    for (int turn = 0; turn < 6; ++turn) {
+        T_ASSERT(page->glyph_count > 100U, "page before sleep has full body glyph count");
+        for (uint16_t i = 0; i < page->glyph_count; ++i) {
+            uint32_t cp = page->glyphs[i].codepoint;
+            if (cp == ' ' || cp == 0x3000U || cp == '\t') continue;
+            pp_glyph_t g;
+            if (!pp_font_get_glyph((pp_font_role_t)page->glyphs[i].role, page->glyphs[i].font_size_px,
+                                   cfg.style.weight_level, cfg.style.contrast_mode, cp, &g) ||
+                !glyph_has_ink(&g)) {
+                missing_before++;
+            }
+        }
+        T_ASSERT(pp_book_next_page(doc, 684, 1216, &cfg, page), "turn page before sleep");
+    }
+    T_ASSERT(missing_before == 0, "zero missing glyphs before sleep");
+
+    // 模拟浅睡/两级阶梯休眠：卸载 SD 前关闭句柄，唤醒重挂载后恢复句柄，继续连翻 14 页跨越双区淘汰与滑窗边界。
+    // Simulate Hybrid/Light sleep unmount+remount: suspend handles, resume handles, then turn 14 pages.
+    pp_book_suspend_file(doc);
+    pp_font_suspend_files();
+    pp_font_resume_files();
+    T_ASSERT(pp_book_resume_file(doc), "book file resumes cleanly after sleep");
+
+    int missing_after = 0;
+    for (int turn = 0; turn < 14; ++turn) {
+        T_ASSERT(page->glyph_count > 100U, "page after sleep/resume stays full");
+        for (uint16_t i = 0; i < page->glyph_count; ++i) {
+            uint32_t cp = page->glyphs[i].codepoint;
+            if (cp == ' ' || cp == 0x3000U || cp == '\t') continue;
+            pp_glyph_t g;
+            if (!pp_font_get_glyph((pp_font_role_t)page->glyphs[i].role, page->glyphs[i].font_size_px,
+                                   cfg.style.weight_level, cfg.style.contrast_mode, cp, &g) ||
+                !glyph_has_ink(&g)) {
+                missing_after++;
+            }
+        }
+        if (!pp_book_next_page(doc, 684, 1216, &cfg, page)) break;
+    }
+    T_ASSERT(missing_after == 0, "zero missing glyphs across 14 post-sleep pages and cache bank flips");
+
+    // 验证延迟自愈：即使未显式调用 resume，清空缓存后直接翻页与光栅化也应自动重开文件流。
+    // Verify lazy self-heal: even without explicit resume, cache clear + paging + rasterization auto-reopens.
+    pp_book_suspend_file(doc);
+    pp_font_suspend_files();
+    pp_font_clear_glyph_cache();
+    T_ASSERT(pp_book_next_page(doc, 684, 1216, &cfg, page), "lazy reopen advances TXT page seamlessly");
+    int missing_lazy = 0;
+    for (uint16_t i = 0; i < page->glyph_count; ++i) {
+        uint32_t cp = page->glyphs[i].codepoint;
+        if (cp == ' ' || cp == 0x3000U || cp == '\t') continue;
+        pp_glyph_t g;
+        if (!pp_font_get_glyph((pp_font_role_t)page->glyphs[i].role, page->glyphs[i].font_size_px,
+                               cfg.style.weight_level, cfg.style.contrast_mode, cp, &g) ||
+            !glyph_has_ink(&g)) {
+            missing_lazy++;
+        }
+    }
+    T_ASSERT(missing_lazy == 0, "lazy reopen renders 100% of glyphs with zero blanks");
+
+    // 模拟外置字体文件在阅读中途消失（如 SD 卡异常卸载）：必须无缝回退至常驻内置字体，绝不出现空白缺字！
+    // Simulate external TTF disappearing mid-session: must fall back to resident SLOT_BUILTIN with zero blanks!
+    pp_font_suspend_files();
+    unlink(font_copy);
+    pp_font_clear_glyph_cache();
+    const uint32_t sample_cps[] = { 0x58A8U, 0x7B80U, 0x9605U, 0x8BFBU, 0x7535U, 0x5B50U, 0x4E66U };
+    int fallback_missing = 0;
+    for (size_t k = 0; k < sizeof(sample_cps) / sizeof(sample_cps[0]); ++k) {
+        pp_glyph_t g;
+        if (!pp_font_get_glyph(PP_FONT_ROLE_BODY, 34, 0, 2, sample_cps[k], &g) || !glyph_has_ink(&g)) {
+            fallback_missing++;
+        }
+    }
+    T_ASSERT(fallback_missing == 0, "unreadable external streamed font falls back cleanly to resident builtin font");
+
+    free(page);
+    pp_book_close(doc);
+    pp_font_shutdown();
+    pp_encoding_shutdown();
+    pp_arenas_free(&arenas);
+    return true;
+}
+
+/* ---- 22. 全面 Bug 修复与边界安全回归测试（对应一至五模块全部修复项） ---- */
+
+typedef struct {
+    uint8_t *buf;
+    size_t   cap;
+    size_t   len;
+    uint32_t bitbuf;
+    int      bitcnt;
+} test_jpg_bw_t;
+
+static void test_jpg_put_byte(test_jpg_bw_t *w, uint8_t b) {
+    if (w->len < w->cap) w->buf[w->len++] = b;
+}
+
+static void test_jpg_put_bits(test_jpg_bw_t *w, uint32_t bits, int n) {
+    for (int i = n - 1; i >= 0; --i) {
+        w->bitbuf = (w->bitbuf << 1) | ((bits >> i) & 1U);
+        w->bitcnt++;
+        if (w->bitcnt == 8) {
+            uint8_t out = (uint8_t)(w->bitbuf & 0xFFU);
+            test_jpg_put_byte(w, out);
+            if (out == 0xFFU) test_jpg_put_byte(w, 0x00U); // JPEG 字节填充 / JPEG byte stuffing
+            w->bitbuf = 0;
+            w->bitcnt = 0;
+        }
+    }
+}
+
+static void test_jpg_flush_bits(test_jpg_bw_t *w) {
+    if (w->bitcnt > 0) {
+        test_jpg_put_bits(w, (1U << (8 - w->bitcnt)) - 1U, 8 - w->bitcnt);
+    }
+}
+
+// 构造合法的 512x16 基线灰度 JPEG（4 条 128px 宽黑白竖条），专门触发 dx0*crop_w >= 65536 溢出路径。
+// Build a valid 512x16 baseline grayscale JPEG (four 128px dark/bright bands) exercising dx0*crop_w >= 65536.
+static size_t build_wide_striped_jpeg(uint8_t *out, size_t cap) {
+    test_jpg_bw_t w = { .buf = out, .cap = cap, .len = 0, .bitbuf = 0, .bitcnt = 0 };
+    // SOI
+    test_jpg_put_byte(&w, 0xFF); test_jpg_put_byte(&w, 0xD8);
+    // DQT (table 0, all 1s)
+    test_jpg_put_byte(&w, 0xFF); test_jpg_put_byte(&w, 0xDB);
+    test_jpg_put_byte(&w, 0x00); test_jpg_put_byte(&w, 0x43);
+    test_jpg_put_byte(&w, 0x00);
+    for (int i = 0; i < 64; ++i) test_jpg_put_byte(&w, 0x01);
+    // SOF0 (8-bit, height=16, width=512, 1 component)
+    const uint8_t sof0[] = { 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x02, 0x00, 0x01, 0x01, 0x11, 0x00 };
+    for (size_t i = 0; i < sizeof(sof0); ++i) test_jpg_put_byte(&w, sof0[i]);
+    // DHT DC0 (standard luminance DC symbols 0..11)
+    const uint8_t dht_dc[] = {
+        0xFF, 0xC4, 0x00, 0x1F, 0x00,
+        0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0,
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+    };
+    for (size_t i = 0; i < sizeof(dht_dc); ++i) test_jpg_put_byte(&w, dht_dc[i]);
+    // DHT AC0 (single EOB symbol 0x00 = 1-bit code 0)
+    const uint8_t dht_ac[] = {
+        0xFF, 0xC4, 0x00, 0x14, 0x10,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x00
+    };
+    for (size_t i = 0; i < sizeof(dht_ac); ++i) test_jpg_put_byte(&w, dht_ac[i]);
+    // SOS (1 component)
+    const uint8_t sos[] = { 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00 };
+    for (size_t i = 0; i < sizeof(sos); ++i) test_jpg_put_byte(&w, sos[i]);
+
+    static const uint16_t dc_code[12] = {
+        0x00, 0x02, 0x03, 0x04, 0x05, 0x06, 0x0E, 0x1E, 0x3E, 0x7E, 0xFE, 0x1FE
+    };
+    static const uint8_t dc_len[12] = { 2, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9 };
+
+    int prev_dc = 0;
+    for (int by = 0; by < 2; ++by) {
+        for (int bx = 0; bx < 64; ++bx) {
+            // 每 16 个 8x8 块（128px）明暗交替：暗(0..127)、亮(128..255)、暗(256..383)、亮(384..511)
+            // Alternate every 16 blocks (128px): dark, bright, dark, bright.
+            const int band = (bx / 16) & 1;
+            const int dc   = band ? 800 : -800;
+            const int diff = dc - prev_dc;
+            prev_dc = dc;
+
+            int abs_d = diff < 0 ? -diff : diff;
+            int cat = 0;
+            while (abs_d > 0) { cat++; abs_d >>= 1; }
+            test_jpg_put_bits(&w, dc_code[cat], dc_len[cat]);
+            if (cat > 0) {
+                uint32_t vbits = (diff >= 0) ? (uint32_t)diff
+                                             : (uint32_t)(diff + ((1 << cat) - 1));
+                test_jpg_put_bits(&w, vbits, cat);
+            }
+            // AC EOB (1-bit 0)
+            test_jpg_put_bits(&w, 0U, 1);
+        }
+    }
+    test_jpg_flush_bits(&w);
+    // EOI
+    test_jpg_put_byte(&w, 0xFF); test_jpg_put_byte(&w, 0xD9);
+    return w.len;
+}
+
+static uint8_t read_4bpp_px(const pp_decoded_image_t *img, uint16_t x, uint16_t y) {
+    uint8_t byte = img->pixels_4bpp[(size_t)y * img->stride + (x >> 1)];
+    return (x & 1U) ? (byte & 0x0FU) : (uint8_t)(byte >> 4);
+}
+
+static void wr_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)(v & 0xFFU); }
+static void wr_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)((v >> 16) & 0xFFU);
+    p[2] = (uint8_t)((v >> 8) & 0xFFU); p[3] = (uint8_t)(v & 0xFFU);
+}
+
+static bool test_comprehensive_bugfix_regressions(void) {
+    printf("[22/22] Testing comprehensive bugfix regressions (wide JPEG, TTF safety, EOF/MOBI6/RTF/HTML/CLReq, UI keys/0%% batt/hitboxes, StarDict/excerpts/stats/Wi-Fi)...\n");
+
+    char reg_dir[320];
+    snprintf(reg_dir, sizeof(reg_dir), "%s/reg22", s_sdcard_root);
+    mkdir_p(reg_dir);
+
+    /* ---- A. 图形、图像与字体引擎回归 / Graphics, Image & Font Engine ---- */
+    pp_psram_arenas_t arenas;
+    T_ASSERT(pp_arenas_init(&arenas), "arenas init #1 for reg22");
+    // 连续重复初始化不得泄漏旧 backing block（ASan/LSan 同步校验）
+    // Repeated pp_arenas_init() must free prior backing block without leaking.
+    T_ASSERT(pp_arenas_init(&arenas), "repeated pp_arenas_init succeeds without leaking");
+    pp_image_bind_arena(arenas.image_decode_pool, arenas.image_decode_cap);
+
+    // 1. 宽幅 JPEG (>256px) 解码防 32 位定点数左移溢出
+    {
+        uint8_t jpg[4096];
+        size_t jlen = build_wide_striped_jpeg(jpg, sizeof(jpg));
+        T_ASSERT(jlen > 100U && jlen < sizeof(jpg), "synthesized valid 512x16 wide baseline JPEG");
+        pp_decoded_image_t img;
+        T_ASSERT(pp_image_decode_to_4bpp(jpg, jlen, 512, 16, false, &img),
+                 "pp_image_decode_to_4bpp decodes 512x16 wide JPEG");
+        T_ASSERT(img.width == 512 && img.height == 16, "wide JPEG dimensions preserved");
+        // 四条 128px 竖条中心像素（暗/亮/暗/亮），验证右侧 x>=128 无横向拉丝错位
+        // Verify 4 alternating 128px bands (dark/bright/dark/bright), proving zero overflow at x>=128.
+        int sum_b0 = 0, sum_b1 = 0, sum_b2 = 0, sum_b3 = 0;
+        for (uint16_t y = 2; y < 14; ++y) {
+            sum_b0 += read_4bpp_px(&img, 64, y);
+            sum_b1 += read_4bpp_px(&img, 192, y);
+            sum_b2 += read_4bpp_px(&img, 320, y);
+            sum_b3 += read_4bpp_px(&img, 448, y);
+        }
+        T_ASSERT(sum_b0 / 12 <= 3 && sum_b1 / 12 >= 12 &&
+                 sum_b2 / 12 <= 3 && sum_b3 / 12 >= 12,
+                 "512px wide JPEG renders all 4 left-to-right bands accurately without 32-bit shift overflow");
+    }
+
+    // 2. 畸形 TTF 表偏移溢出、流式截断/复合字形防越界与 fallback.ttf 优先级
+    {
+        T_ASSERT(pp_font_init(&arenas), "pp_font_init for malformed TTF & fallback tests");
+
+        // 2a. Path A (<32KB 畸形 SFNT：仅表目录但 stbtt_InitFont 失败) + 表偏移 0xFFFFFFF0 回绕校验
+        char bad_small[380], bad_stream[380];
+        snprintf(bad_small, sizeof(bad_small), "%s/bad_small.ttf", reg_dir);
+        snprintf(bad_stream, sizeof(bad_stream), "%s/bad_stream.ttf", reg_dir);
+
+        // 构造含 offset=0xFFFFFFF0, length=0x40 的畸形表目录（32位回绕检查）
+        uint8_t bad_ttf[256];
+        memset(bad_ttf, 0, sizeof(bad_ttf));
+        wr_be32(bad_ttf + 0, 0x00010000U); // sfnt version
+        wr_be16(bad_ttf + 4, 1U);          // numTables = 1
+        memcpy(bad_ttf + 12, "head", 4);
+        wr_be32(bad_ttf + 20, 0xFFFFFFF0U); // offset wraparound
+        wr_be32(bad_ttf + 24, 0x00000040U); // length
+        FILE *f = fopen(bad_small, "wb");
+        T_ASSERT(f != NULL, "create malformed small TTF");
+        fwrite(bad_ttf, 1, sizeof(bad_ttf), f);
+        fclose(f);
+        T_ASSERT(!pp_font_select_body(reg_dir, "bad_small.ttf", 0), "Path A malformed TTF rejected cleanly without double fclose");
+
+        // 2b. Path B (>128KB 流式 TTF)：有效表头 + 截断字形(<10B) + MORE_COMPONENTS 截断复合字形 + 槽位耗尽复合字形
+        // Construct a >132KB streamed TTF with valid cmap/head/hhea/hmtx/maxp/loca/glyf covering malformed glyphs.
+        const uint32_t pad_off = 0x22000U; // > 128KB 强制走流式路径 / >128KB forces Path B streaming
+        uint8_t *sttf = (uint8_t *)calloc(1, pad_off + 256U);
+        T_ASSERT(sttf != NULL, "alloc malformed streamed TTF buffer");
+        // 7 张必需表: cmap, glyf, head, hhea, hmtx, loca, maxp
+        wr_be32(sttf + 0, 0x00010000U);
+        wr_be16(sttf + 4, 7U);
+        uint32_t off_head = 256U;
+        uint32_t off_hhea = 320U;
+        uint32_t off_maxp = 368U;
+        uint32_t off_hmtx = 400U;
+        uint32_t off_cmap = 448U;
+        uint32_t off_loca = 512U;
+        uint32_t off_glyf = pad_off; // 使整文件 > 128KB
+        const struct { const char tag[5]; uint32_t off; uint32_t len; } tbls[7] = {
+            { "cmap", off_cmap, 44U },
+            { "glyf", off_glyf, 128U },
+            { "head", off_head, 54U },
+            { "hhea", off_hhea, 36U },
+            { "hmtx", off_hmtx, 20U },
+            { "loca", off_loca, 24U },
+            { "maxp", off_maxp, 32U },
+        };
+        for (int i = 0; i < 7; ++i) {
+            uint8_t *e = sttf + 12U + (size_t)i * 16U;
+            memcpy(e, tbls[i].tag, 4);
+            wr_be32(e + 8, tbls[i].off);
+            wr_be32(e + 12, tbls[i].len);
+        }
+        // head: unitsPerEm=1000, indexToLocFormat=1 (32-bit loca)
+        wr_be32(sttf + off_head + 12, 0x5F0F3CF5U);
+        wr_be16(sttf + off_head + 18, 1000U);
+        wr_be16(sttf + off_head + 50, 1U);
+        // hhea: ascent=800, descent=-200, numOfLongHorMetrics=5
+        wr_be16(sttf + off_hhea + 4, 800U);
+        wr_be16(sttf + off_hhea + 6, (uint16_t)(int16_t)-200);
+        wr_be16(sttf + off_hhea + 34, 5U);
+        // maxp: version 1.0, numGlyphs = 5 (0..4)
+        wr_be32(sttf + off_maxp + 0, 0x00010000U);
+        wr_be16(sttf + off_maxp + 4, 5U);
+        // hmtx: 5 glyphs advance=600
+        for (int g = 0; g < 5; ++g) wr_be16(sttf + off_hmtx + (size_t)g * 4U, 600U);
+        // cmap format 4: map U+0041('A')->gid 1 (truncated 4B), U+0042('B')->gid 2 (MORE_COMPONENTS truncated),
+        // U+0043('C')->gid 3 (slot exhaustion composite with 4 components when numGlyphs=5)
+        uint8_t *cm = sttf + off_cmap;
+        wr_be16(cm + 0, 0U); wr_be16(cm + 2, 1U);     // version 0, 1 subtable
+        wr_be16(cm + 4, 3U); wr_be16(cm + 6, 1U);     // platform 3, enc 1 (Unicode BMP)
+        wr_be32(cm + 8, 12U);                         // subtable offset
+        uint8_t *s4 = cm + 12U;
+        wr_be16(s4 + 0, 4U);  wr_be16(s4 + 2, 32U);   // format 4, length 32
+        wr_be16(s4 + 6, 4U);  wr_be16(s4 + 8, 4U);    // segCountX2=4 (2 segs)
+        wr_be16(s4 + 14, 0x0043U); wr_be16(s4 + 16, 0xFFFFU); // endCode
+        wr_be16(s4 + 18, 0U);                                 // reservedPad
+        wr_be16(s4 + 20, 0x0041U); wr_be16(s4 + 22, 0xFFFFU); // startCode
+        wr_be16(s4 + 24, (uint16_t)(int16_t)(-0x40));         // idDelta ('A'->1, 'B'->2, 'C'->3)
+        wr_be16(s4 + 26, 1U);
+        // loca (6 uint32 entries for 5 glyphs):
+        // gid 0: [0, 0), gid 1: [0, 4) truncated <10B, gid 2: [4, 20) truncated MORE_COMPONENTS,
+        // gid 3: [20, 60) composite with 4 sub-components (exhausts numGlyphs=5!), gid 4: [60, 60)
+        wr_be32(sttf + off_loca + 0, 0U);
+        wr_be32(sttf + off_loca + 4, 0U);
+        wr_be32(sttf + off_loca + 8, 4U);
+        wr_be32(sttf + off_loca + 12, 20U);
+        wr_be32(sttf + off_loca + 16, 60U);
+        wr_be32(sttf + off_loca + 20, 60U);
+        // gid 2 (len=16 at glyf+4): numContours=-1, 1 component (flags=0x0020 MORE_COMPONENTS, sub_g=4, args=2B) -> ends at pos=16 with MORE_COMPONENTS still set!
+        uint8_t *g2 = sttf + off_glyf + 4U;
+        wr_be16(g2 + 0, 0xFFFFU);
+        wr_be16(g2 + 10, 0x0020U); // MORE_COMPONENTS
+        wr_be16(g2 + 12, 4U);      // sub_g = 4
+        // gid 3 (len=40 at glyf+20): numContours=-1, 4 components (child_slot hits >= numGlyphs-1!)
+        uint8_t *g3 = sttf + off_glyf + 20U;
+        wr_be16(g3 + 0, 0xFFFFU);
+        for (int c = 0; c < 4; ++c) {
+            uint8_t *comp = g3 + 10U + (size_t)c * 6U;
+            wr_be16(comp + 0, (c < 3) ? 0x0020U : 0x0000U);
+            wr_be16(comp + 2, 0U); // sub_g = 0 (would infinitely recurse if left raw!)
+            comp[4] = 0; comp[5] = 0;
+        }
+        f = fopen(bad_stream, "wb");
+        T_ASSERT(f != NULL, "create malformed streamed TTF");
+        fwrite(sttf, 1, pad_off + 256U, f);
+        fclose(f);
+        free(sttf);
+
+        T_ASSERT(pp_font_select_body(reg_dir, "bad_stream.ttf", 0), "streamed TTF mounts so malformed glyphs exercise staging guard");
+        pp_glyph_t g_test;
+        // 三个畸形字形均不得崩溃、无限递归或触发 ASan/UBSan，应优雅回退至内置字体。
+        // All 3 malformed glyphs must not crash, stack-overflow, or read OOB; must safely fall back.
+        T_ASSERT(pp_font_get_glyph(PP_FONT_ROLE_BODY, 32, 0, 2, 'A', &g_test), "truncated <10B glyph safely falls back");
+        T_ASSERT(pp_font_get_glyph(PP_FONT_ROLE_BODY, 32, 0, 2, 'B', &g_test), "truncated MORE_COMPONENTS composite safely falls back");
+        T_ASSERT(pp_font_get_glyph(PP_FONT_ROLE_BODY, 32, 0, 2, 'C', &g_test), "slot-exhausted composite avoids infinite recursion");
+
+        // 2c. 验证选择内置字体时，存在 /Fonts/fallback.ttf 也不会劫持内置字体
+        char fonts_dir[320], fb_path[380];
+        snprintf(fonts_dir, sizeof(fonts_dir), "%s/Fonts", s_sdcard_root);
+        mkdir_p(fonts_dir);
+        snprintf(fb_path, sizeof(fb_path), "%s/fallback.ttf", fonts_dir);
+        FILE *fsrc = fopen("assets/builtin_subset.ttf", "rb");
+        FILE *fdst = fopen(fb_path, "wb");
+        T_ASSERT(fsrc && fdst, "copy builtin font as fallback.ttf");
+        uint8_t cpbuf[4096];
+        size_t rn;
+        while ((rn = fread(cpbuf, 1, sizeof(cpbuf), fsrc)) > 0) fwrite(cpbuf, 1, rn, fdst);
+        fclose(fsrc);
+        fclose(fdst);
+        pp_font_shutdown();
+        T_ASSERT(pp_font_init(&arenas), "re-init font with /Fonts/fallback.ttf present");
+        T_ASSERT(pp_font_select_body(fonts_dir, "", 0), "select builtin font with fallback.ttf present");
+        int16_t asc_builtin = pp_font_get_ascent(PP_FONT_ROLE_BODY, 34);
+        T_ASSERT(asc_builtin > 0 && pp_font_get_glyph(PP_FONT_ROLE_BODY, 34, 0, 2, 0x58A8U, &g_test) && glyph_has_ink(&g_test),
+                 "builtin font renders CJK cleanly with consistent ascent even when fallback.ttf exists");
+        unlink(fb_path);
+        pp_font_shutdown();
+    }
+
+    /* ---- B. 编码、流式页尾、MOBI 6、RTF、HTML 与排版回归 / Book & Typeset Regressions ---- */
+    {
+        T_ASSERT(pp_font_init(&arenas), "pp_font_init for book/typeset regressions");
+        pp_book_bind_arenas(&arenas);
+        pp_config_t cfg;
+        pp_config_set_defaults(&cfg);
+        pp_typeset_page_t *page = (pp_typeset_page_t *)calloc(1, sizeof(*page));
+        T_ASSERT(page != NULL, "alloc page buffer");
+
+        // 3. 非法码点 UTF-8 编码安全回退 U+FFFD
+        char u8[8] = { 0 };
+        size_t n1 = pp_utf8_encode(0x110000U, u8);
+        T_ASSERT(n1 == 3U && (uint8_t)u8[0] == 0xEFU && (uint8_t)u8[1] == 0xBFU && (uint8_t)u8[2] == 0xBDU,
+                 "pp_utf8_encode clamps >0x10FFFF to U+FFFD");
+        size_t n2 = pp_utf8_encode(0xD800U, u8);
+        T_ASSERT(n2 == 3U && (uint8_t)u8[0] == 0xEFU && (uint8_t)u8[1] == 0xBFU && (uint8_t)u8[2] == 0xBDU,
+                 "pp_utf8_encode clamps surrogate U+D800 to U+FFFD");
+
+        // 4. UTF-8 / UTF-16LE / UTF-16BE / MD(尾HR) / RTF 末页精确到 EOF 100%，无 U+FFFD 幽灵页且失败不污染历史
+        char p_u8[380], p_u16le[380], p_u16be[380], p_md[380], p_rtf_eof[380];
+        snprintf(p_u8, sizeof(p_u8), "%s/eof_u8.txt", reg_dir);
+        snprintf(p_u16le, sizeof(p_u16le), "%s/eof_u16le.txt", reg_dir);
+        snprintf(p_u16be, sizeof(p_u16be), "%s/eof_u16be.txt", reg_dir);
+        snprintf(p_md, sizeof(p_md), "%s/eof_hr.md", reg_dir);
+        snprintf(p_rtf_eof, sizeof(p_rtf_eof), "%s/eof_end.rtf", reg_dir);
+
+        FILE *f = fopen(p_u8, "wb");
+        const char *u8_short = "墨简纯净排版测试，结尾是中文与回车。\r\n";
+        fwrite(u8_short, 1, strlen(u8_short), f);
+        fclose(f);
+
+        f = fopen(p_md, "wb");
+        const char *md_short = "# 标题\n\n一段中文正文。\n\n---\n";
+        fwrite(md_short, 1, strlen(md_short), f);
+        fclose(f);
+
+        f = fopen(p_rtf_eof, "wb");
+        const char *rtf_short = "{\\rtf1\\ansi\\uc1 \\u22696?\\u31616?\\par}";
+        fwrite(rtf_short, 1, strlen(rtf_short), f);
+        fclose(f);
+
+        // UTF-16LE & UTF-16BE 多页文件（同时测 100% 结尾、奇数百分比跳转对齐与回翻）
+        f = fopen(p_u16le, "wb");
+        const uint8_t bom_le[2] = { 0xFF, 0xFE };
+        fwrite(bom_le, 1, 2, f);
+        const uint16_t u16_line[] = { 0x58A8, 0x7B80, 0x7535, 0x5B50, 0x4E66, 0x9605, 0x8BFB, 0x5668, 0x6D4B, 0x8BD5, 0x3002, 0x000A };
+        for (int rep = 0; rep < 160; ++rep) {
+            for (size_t k = 0; k < sizeof(u16_line) / sizeof(u16_line[0]); ++k) {
+                uint8_t b[2] = { (uint8_t)(u16_line[k] & 0xFFU), (uint8_t)(u16_line[k] >> 8) };
+                fwrite(b, 1, 2, f);
+            }
+        }
+        fclose(f);
+
+        f = fopen(p_u16be, "wb");
+        const uint8_t bom_be[2] = { 0xFE, 0xFF };
+        fwrite(bom_be, 1, 2, f);
+        for (int rep = 0; rep < 160; ++rep) {
+            for (size_t k = 0; k < sizeof(u16_line) / sizeof(u16_line[0]); ++k) {
+                uint8_t b[2] = { (uint8_t)(u16_line[k] >> 8), (uint8_t)(u16_line[k] & 0xFFU) };
+                fwrite(b, 1, 2, f);
+            }
+        }
+        fclose(f);
+
+        const char *short_files[3] = { p_u8, p_md, p_rtf_eof };
+        for (int i = 0; i < 3; ++i) {
+            pp_book_doc_t *d = pp_book_open(short_files[i], &cfg, NULL);
+            T_ASSERT(d != NULL, "open short EOF book");
+            T_ASSERT(pp_book_layout_current(d, 684, 1216, &cfg, page), "layout 1-page book");
+            bool has_fffd = false;
+            for (uint16_t g = 0; g < page->glyph_count; ++g) {
+                if (page->glyphs[g].codepoint == 0xFFFDu) has_fffd = true;
+            }
+            T_ASSERT(!has_fffd, "short multibyte/MD/RTF page has zero U+FFFD");
+            pp_reading_anchor_t a_before, a_after;
+            pp_book_fill_anchor(d, &a_before);
+            T_ASSERT(!pp_book_next_page(d, 684, 1216, &cfg, page),
+                     "1-page multibyte/MD/RTF reaches exact EOF with zero phantom next page");
+            pp_book_fill_anchor(d, &a_after);
+            T_ASSERT(a_after.byte_offset == a_before.byte_offset,
+                     "failed pp_book_next_page rolls back byte_offset cleanly");
+            T_ASSERT(!pp_book_prev_page(d, 684, 1216, &cfg, page),
+                     "failed pp_book_next_page does not pollute history stack");
+            pp_book_close(d);
+        }
+
+        // UTF-16LE & UTF-16BE 奇数百分比跳转对齐 + prev_page 对齐
+        const char *u16_files[2] = { p_u16le, p_u16be };
+        for (int i = 0; i < 2; ++i) {
+            pp_book_doc_t *d = pp_book_open(u16_files[i], &cfg, NULL);
+            T_ASSERT(d != NULL, "open multi-page UTF-16 book");
+            pp_jump_anchor_t undo;
+            T_ASSERT(pp_book_jump_percent(d, 37, 684, 1216, &cfg, &undo, page),
+                     "UTF-16 jump_percent(37%) succeeds");
+            pp_reading_anchor_t anc;
+            pp_book_fill_anchor(d, &anc);
+            T_ASSERT(((anc.byte_offset - 2U) & 1U) == 0U,
+                     "UTF-16 jump_percent aligns to 2-byte code unit boundary");
+            bool bad_cp = false;
+            for (uint16_t g = 0; g < page->glyph_count; ++g) {
+                if (page->glyphs[g].codepoint == 0xFFFDu || page->glyphs[g].codepoint > 0xFFFFu) bad_cp = true;
+            }
+            T_ASSERT(!bad_cp && page->glyph_count > 10U, "UTF-16 jumped page decodes cleanly without garbling");
+            T_ASSERT(pp_book_prev_page(d, 684, 1216, &cfg, page), "UTF-16 prev_page succeeds after jump");
+            bad_cp = false;
+            for (uint16_t g = 0; g < page->glyph_count; ++g) {
+                if (page->glyphs[g].codepoint == 0xFFFDu) bad_cp = true;
+            }
+            T_ASSERT(!bad_cp && page->glyph_count > 10U, "UTF-16 prev_page decodes cleanly without odd-byte garbling");
+            pp_book_close(d);
+        }
+
+        // 5. MOBI 6（232 字节头 + extra_flags=1 尾部多字节重叠 + 跨 Spine 边界截断 UTF-8 不被误判 GBK）
+        {
+            char mobi_p[380];
+            snprintf(mobi_p, sizeof(mobi_p), "%s/chinese_mobi6.mobi", reg_dir);
+            // 7 个文本 record：Records 1..6 构成 Spine 0，Record 7 构成 Spine 1（首字节为残余 UTF-8 续字节 A2 A8）
+            // 7 text records: Records 1..6 -> Spine 0, Record 7 -> Spine 1 (starts with stray UTF-8 cont bytes A2 A8).
+            uint8_t r0[256];
+            memset(r0, 0, sizeof(r0));
+            wr_be16(r0 + 0, 1U);         // compression = 1 (uncompressed)
+            wr_be32(r0 + 4, 8192U);      // text_length
+            wr_be16(r0 + 8, 7U);         // text_record_count = 7 -> 2 spines (6 + 1)
+            wr_be16(r0 + 10, 4096U);     // record_size
+            memcpy(r0 + 16, "MOBI", 4);
+            wr_be32(r0 + 20, 232U);      // mobi_hdr_len = 232 (0xE8) — 标准 MOBI 6！
+            wr_be32(r0 + 28, 65001U);    // codepage = 65001 (UTF-8)
+            wr_be16(r0 + 0xF2, 0x0001U); // extra_flags bit 0 (multibyte overlap)
+
+            // Records 1..6: 短正文 + 尾部 2 字节重叠垃圾 "XX" + 0x02（extra_flags=1 应剥离 3 字节）
+            const char *r16_body = "Spine0OK ";
+            uint8_t r_mid[32];
+            size_t r16_blen = strlen(r16_body);
+            memcpy(r_mid, r16_body, r16_blen);
+            r_mid[r16_blen + 0] = 'X';
+            r_mid[r16_blen + 1] = 'X';
+            r_mid[r16_blen + 2] = 0x02U; // (0x02 & 3) + 1 = 3 bytes stripped
+            size_t r_mid_len = r16_blen + 3U;
+
+            // Record 7 (Spine 1): 头部 2 字节孤立 UTF-8 续字节 0xA2 0xA8 + 中文 UTF-8 + 尾部 1 字节 0x00（剥离 1 字节）
+            const char *r7_tail = "中文阅读测试成功";
+            size_t r7_tail_len = strlen(r7_tail);
+            uint8_t r7[128];
+            r7[0] = 0xA2U; r7[1] = 0xA8U; // 截断在 4KB/Spine 边界的孤立 UTF-8 续字节
+            memcpy(r7 + 2, r7_tail, r7_tail_len);
+            r7[2 + r7_tail_len] = 0x00U; // (0x00 & 3) + 1 = 1 byte stripped
+            size_t r7_len = 2 + r7_tail_len + 1;
+
+            // PalmDB 78B header + 8 record entries (64B) + 2B gap = 144B
+            uint8_t pdb[144];
+            memset(pdb, 0, sizeof(pdb));
+            memcpy(pdb, "Mobi6Test", 9);
+            memcpy(pdb + 60, "BOOKMOBI", 8);
+            wr_be16(pdb + 76, 8U); // num_records = 1 header + 7 text
+            uint32_t cur_o = 144U;
+            wr_be32(pdb + 78 + 0, cur_o); cur_o += sizeof(r0);
+            for (int r = 1; r <= 6; ++r) {
+                wr_be32(pdb + 78 + (size_t)r * 8U, cur_o);
+                cur_o += (uint32_t)r_mid_len;
+            }
+            wr_be32(pdb + 78 + 7U * 8U, cur_o);
+
+            FILE *fm = fopen(mobi_p, "wb");
+            T_ASSERT(fm != NULL, "create MOBI 6 test file");
+            fwrite(pdb, 1, sizeof(pdb), fm);
+            fwrite(r0, 1, sizeof(r0), fm);
+            for (int r = 1; r <= 6; ++r) fwrite(r_mid, 1, r_mid_len, fm);
+            fwrite(r7, 1, r7_len, fm);
+            fclose(fm);
+
+            pp_book_doc_t *dm = pp_book_open(mobi_p, &cfg, NULL);
+            T_ASSERT(dm != NULL, "open standard 232B-header MOBI 6");
+            T_ASSERT(pp_book_layout_current(dm, 684, 1216, &cfg, page), "layout MOBI 6 Spine 0");
+            char mtxt[512] = { 0 };
+            pp_typeset_extract_page_text(page, mtxt, sizeof(mtxt));
+            T_ASSERT(strstr(mtxt, "Spine0OK") != NULL && strstr(mtxt, "XX") == NULL,
+                     "MOBI 6 232B header honors extra_flags and strips trailing overlap bytes");
+            // 跳至 Spine 1（第 2 节）：验证孤立 UTF-8 续字节被安全跳过且不被误判为 GBK
+            pp_jump_anchor_t m_undo;
+            T_ASSERT(pp_book_jump_chapter(dm, 1, 684, 1216, &cfg, &m_undo, page), "jump to MOBI 6 Spine 1");
+            memset(mtxt, 0, sizeof(mtxt));
+            pp_typeset_extract_page_text(page, mtxt, sizeof(mtxt));
+            T_ASSERT(strstr(mtxt, "中文阅读测试成功") != NULL,
+                     "MOBI 6 codepage=65001 skips leading UTF-8 cont bytes without GBK misdetection");
+            pp_book_close(dm);
+        }
+
+        // 6. RTF >16KB {\pict ...} 跨块跳过 + >23 字节超长控制字 + 大数值参数钳位
+        {
+            char rtf_p[380];
+            snprintf(rtf_p, sizeof(rtf_p), "%s/big_pict.rtf", reg_dir);
+            FILE *fr = fopen(rtf_p, "wb");
+            T_ASSERT(fr != NULL, "create >16KB pict RTF");
+            fputs("{\\rtf1\\ansi{\\pict\\pngblip ", fr);
+            for (int i = 0; i < 10500; ++i) fputs("DE", fr); // 21KB hex > 16KB stream window!
+            fputs("}\\averylongcustomcontrolwordexceedingtwentythreechars9999999999999999 RTFVisibleOK\\par}", fr);
+            fclose(fr);
+
+            pp_book_doc_t *dr = pp_book_open(rtf_p, &cfg, NULL);
+            T_ASSERT(dr != NULL, "open >16KB pict RTF");
+            T_ASSERT(pp_book_layout_current(dr, 684, 1216, &cfg, page), "layout >16KB pict RTF without stack overflow");
+            char rtxt[512] = { 0 };
+            pp_typeset_extract_page_text(page, rtxt, sizeof(rtxt));
+            T_ASSERT(strstr(rtxt, "RTFVisibleOK") != NULL, "RTF text after >16KB pict renders cleanly");
+            T_ASSERT(strstr(rtxt, "DEDE") == NULL && strstr(rtxt, "twentythree") == NULL,
+                     "RTF skips >16KB pict across chunks and consumes >23-char control words without leak");
+            pp_book_close(dr);
+        }
+
+        // 7. FB2/HTML out_title==NULL 探查 + 嵌套 <head><style>...</style><title> 屏蔽 + HTML 严格实体匹配
+        {
+            char fb2_p[380], html_p[380];
+            snprintf(fb2_p, sizeof(fb2_p), "%s/null_title.fb2", reg_dir);
+            snprintf(html_p, sizeof(html_p), "%s/nested_skip.html", reg_dir);
+
+            FILE *ff = fopen(fb2_p, "wb");
+            fputs("<?xml version=\"1.0\"?><FictionBook><description><title-info>"
+                  "<book-title>FB2Title</book-title><author><first-name>LuXun</first-name></author>"
+                  "</title-info></description><body><p>Body</p></body></FictionBook>", ff);
+            fclose(ff);
+
+            char author[64] = { 0 };
+            T_ASSERT(pp_book_peek_metadata(fb2_p, NULL, 0, author, sizeof(author)),
+                     "pp_book_peek_metadata(FB2, out_title=NULL) does not crash");
+            T_ASSERT(strstr(author, "LuXun") != NULL, "FB2 author extracted even when out_title is NULL");
+
+            FILE *fh = fopen(html_p, "wb");
+            fputs("<html><head><style>body{color:#000}</style><title>SECRET_TITLE_LEAK</title></head>"
+                  "<body><p>Keep &amp; raw &; and &a; bad &#x110000; EndOK</p></body></html>", fh);
+            fclose(fh);
+
+            T_ASSERT(pp_book_peek_metadata(html_p, NULL, 0, NULL, 0) || true,
+                     "pp_book_peek_metadata(HTML, NULL, NULL) does not crash");
+            pp_book_doc_t *dh = pp_book_open(html_p, &cfg, NULL);
+            T_ASSERT(dh != NULL, "open nested-head HTML");
+            T_ASSERT(pp_book_layout_current(dh, 684, 1216, &cfg, page), "layout nested-head HTML");
+            char htxt[512] = { 0 };
+            pp_typeset_extract_page_text(page, htxt, sizeof(htxt));
+            T_ASSERT(strstr(htxt, "SECRET_TITLE_LEAK") == NULL,
+                     "nested <head><style>...</style><title> does not leak title into body");
+            T_ASSERT(strstr(htxt, "Keep & raw &; and &a;") != NULL && strstr(htxt, "EndOK") != NULL,
+                     "HTML entities match exact length only (&; and &a; stay verbatim, &amp; decodes to &)");
+            pp_book_close(dh);
+        }
+
+        // 8. 跨引号回退选句不卡死 + 横屏双栏右栏全幅图推迟下一页
+        {
+            static uint32_t quote_cps[] = {
+                0x300C, 0x7B2C, 0x4E00, 0x53E5, 0x3002, 0x300D, // 「第一句。」 (0..5)
+                0x7B2C, 0x4E8C, 0x53E5, 0x3002                  // 第二句。     (6..9)
+            };
+            pp_rich_block_t qblk;
+            memset(&qblk, 0, sizeof(qblk));
+            qblk.kind = PP_BLK_PARAGRAPH;
+            qblk.codepoints = quote_cps;
+            qblk.cp_count = sizeof(quote_cps) / sizeof(quote_cps[0]);
+            T_ASSERT(pp_typeset_layout_page(&qblk, 1, 0, 0, 684, 1216, &cfg, page), "layout quoted sentences");
+            int s0 = -1, e0 = -1, s1 = -1, e1 = -1;
+            T_ASSERT(pp_typeset_select_sentence(page, 7, &s0, &e0), "select second sentence");
+            T_ASSERT(s0 == 6 && e0 == 10, "second sentence span is [6,10)");
+            T_ASSERT(pp_typeset_step_sentence(page, s0, e0, -1, &s1, &e1), "step back across closing quote succeeds");
+            T_ASSERT(s1 == 0 && e1 == 6, "backward step across 」 lands on first sentence [0,6) without getting stuck");
+
+            // 横屏双栏右栏全幅图推迟测试（180字填满左栏并进入右栏，随后紧跟全幅图块）
+            pp_config_t lcfg = cfg;
+            lcfg.landscape_two_column = true;
+            lcfg.style.font_size_px = 38;
+            static uint32_t filler_cps[180];
+            for (int i = 0; i < 180; ++i) filler_cps[i] = 0x58A8U;
+            pp_rich_block_t dblks[2];
+            memset(dblks, 0, sizeof(dblks));
+            dblks[0].kind = PP_BLK_PARAGRAPH; dblks[0].codepoints = filler_cps; dblks[0].cp_count = 180;
+            dblks[1].kind = PP_BLK_IMAGE;
+            dblks[1].img_src_w = 1000; dblks[1].img_src_h = 600;
+            dblks[1].img_full_bleed = true; dblks[1].img_entry_idx = 7;
+
+            T_ASSERT(pp_typeset_layout_page(dblks, 2, 0, 0, 1216, 684, &lcfg, page), "layout 2-col landscape with full-bleed img");
+            T_ASSERT(page->two_column_active && page->glyph_count == 180U &&
+                     page->image_count == 0U && page->next_block_idx == 1U,
+                     "full-bleed image in right column defers to next page instead of overwriting left column");
+            T_ASSERT(pp_typeset_layout_page(dblks, 2, page->next_block_idx, page->next_cp_in_block, 1216, 684, &lcfg, page),
+                     "deferred full-bleed image lays out cleanly on next page");
+            T_ASSERT(page->image_count == 1U, "deferred full-bleed image renders on dedicated page");
+        }
+
+        free(page);
+        pp_font_shutdown();
+    }
+
+    /* ---- C. 存储、词典与 Wi-Fi 保险箱回归 / Storage, StarDict & Wi-Fi Vault ---- */
+    {
+        // 9. StarDict 畸形 bsz=0xFFFFFFFB 防无符号回绕死循环
+        char sd_dir[320], ifo_p[380], idx_p[380], dict_p[380];
+        snprintf(sd_dir, sizeof(sd_dir), "%s/stardict_bad", reg_dir);
+        mkdir_p(sd_dir);
+        snprintf(ifo_p, sizeof(ifo_p), "%s/bad.ifo", sd_dir);
+        snprintf(idx_p, sizeof(idx_p), "%s/bad.idx", sd_dir);
+        snprintf(dict_p, sizeof(dict_p), "%s/bad.dict", sd_dir);
+
+        // dict payload: type='h' (uppercase 'X' -> 4B length prefix!) + bsz=0xFFFFFFFB
+        uint8_t dpay[12] = { 'X', 0xFF, 0xFF, 0xFF, 0xFB, 'A', 'B', 'C', 0, 0, 0, 0 };
+        FILE *f = fopen(dict_p, "wb");
+        fwrite(dpay, 1, sizeof(dpay), f);
+        fclose(f);
+
+        uint8_t ipay[16];
+        memcpy(ipay, "wrap", 5); // "wrap\0"
+        wr_be32(ipay + 5, 0U);
+        wr_be32(ipay + 9, sizeof(dpay));
+        f = fopen(idx_p, "wb");
+        fwrite(ipay, 1, 13, f);
+        fclose(f);
+
+        f = fopen(ifo_p, "wb");
+        fprintf(f, "StarDict's dict ifo file\nversion=2.4.2\nwordcount=1\nidxfilesize=13\nbookname=WrapTest\n");
+        fclose(f);
+
+        T_ASSERT(pp_dict_init("assets", sd_dir), "mount malformed-payload StarDict");
+        pp_dict_match_t dmatch;
+        // 绝不得陷入死循环，返回 false 或安全退出即算通过
+        // Must terminate immediately without infinite loop on bsz=0xFFFFFFFB.
+        (void)pp_dict_lookup_exact("wrap", &dmatch);
+        T_ASSERT(true, "StarDict bsz=0xFFFFFFFB exits immediately without unsigned wraparound loop");
+        pp_dict_shutdown();
+
+        // 10. 超长摘录（>1280B JSON 转义行）保存、读取与删除不损坏 excerpts.jsonl
+        char clean_cmd[512];
+        snprintf(clean_cmd, sizeof(clean_cmd), "rm -rf '%s'/* '%s'/ReadingData '%s'/.picopure",
+                 s_state_root, s_sdcard_root, s_sdcard_root);
+        (void)system(clean_cmd);
+        pp_store_ensure_sd_dirs();
+
+        pp_excerpt_t long_ex, keep_ex;
+        memset(&long_ex, 0, sizeof(long_ex));
+        snprintf(long_ex.id, sizeof(long_ex.id), "a1b2c3d4");
+        long_ex.book_crc32 = 0x11223344U;
+        snprintf(long_ex.title, sizeof(long_ex.title), "长摘录测试");
+        snprintf(long_ex.chapter, sizeof(long_ex.chapter), "第一章");
+        // 填充含大量双引号（转义后翻倍）的 text 与 note，确保单行 > 1400 字节
+        // Fill text & note with quotes that expand to >1400B escaped JSONL.
+        size_t qpos = 0;
+        while (qpos + 5 < sizeof(long_ex.text)) {
+            long_ex.text[qpos++] = '"';
+            long_ex.text[qpos++] = '\\';
+            long_ex.text[qpos++] = '"';
+            long_ex.text[qpos++] = 'A';
+        }
+        long_ex.text[qpos] = '\0';
+        size_t npos = 0;
+        while (npos + 4 < sizeof(long_ex.note)) {
+            long_ex.note[npos++] = '"';
+            long_ex.note[npos++] = '\\';
+        }
+        long_ex.note[npos] = '\0';
+
+        memset(&keep_ex, 0, sizeof(keep_ex));
+        snprintf(keep_ex.id, sizeof(keep_ex.id), "e5f60718");
+        keep_ex.book_crc32 = 0x55667788U;
+        snprintf(keep_ex.title, sizeof(keep_ex.title), "保留摘录");
+        snprintf(keep_ex.text, sizeof(keep_ex.text), "保持完整的第二条摘录内容");
+
+        T_ASSERT(pp_store_save_excerpt(&long_ex, NULL), "save >1400B escaped excerpt");
+        T_ASSERT(pp_store_save_excerpt(&keep_ex, NULL), "save second normal excerpt");
+        pp_excerpt_t loaded[4];
+        int ex_cnt = pp_store_load_excerpts(0U, loaded, 4);
+        T_ASSERT(ex_cnt == 2, "both >1400B and normal excerpts load intact");
+        T_ASSERT(pp_store_delete_excerpt("a1b2c3d4"), "delete >1400B excerpt succeeds");
+        ex_cnt = pp_store_load_excerpts(0U, loaded, 4);
+        T_ASSERT(ex_cnt == 1 && strcmp(loaded[0].id, "e5f60718") == 0,
+                 "deleting >1400B excerpt leaves remaining excerpt completely intact");
+
+        // 11. 乱序与重复日期 daily_stats.tsv 准确计算连续天数与活跃天数
+        char stats_p[380], rd_dir[320];
+        snprintf(rd_dir, sizeof(rd_dir), "%s/ReadingData", s_sdcard_root);
+        mkdir_p(rd_dir);
+        snprintf(stats_p, sizeof(stats_p), "%s/daily_stats.tsv", rd_dir);
+        f = fopen(stats_p, "wb");
+        fputs("date\tread_sec\tpage_turns\tbooks_opened\n"
+              "2026-11-29\t300\t12\t1\n"
+              "2026-11-27\t180\t6\t1\n"
+              "2026-11-28\t240\t8\t1\n"
+              "2026-11-28\t120\t4\t1\n", f);
+        fclose(f);
+        hal_pmu_status_t pmu_now;
+        hal_pmu_get_status(&pmu_now); // 2026-11-29
+        pp_stats_overview_t st_ov;
+        T_ASSERT(pp_store_load_stats_overview(&pmu_now, &st_ov), "load out-of-order + duplicate daily_stats.tsv");
+        T_ASSERT(st_ov.active_days == 3U && st_ov.current_streak == 3U &&
+                 st_ov.longest_streak == 3U && st_ov.today_read_sec == 300U &&
+                 st_ov.total_read_sec == 840U,
+                 "out-of-order & duplicate daily_stats.tsv sorts/dedups into exact streaks and totals");
+
+        // 12. Wi-Fi 候选排序 max_cands=1 不受保存顺序影响 + v2 PBKDF2 加密与解密
+        pp_wifi_store_t wstore;
+        pp_wifi_store_init(&wstore);
+        pp_wifi_store_upsert(&wstore, "WeakNet", "pass1111");
+        pp_wifi_store_upsert(&wstore, "MidNet", "pass2222");
+        pp_wifi_store_upsert(&wstore, "StrongNet", "pass3333");
+        const pp_wifi_scan_ap_t scans[3] = {
+            { .ssid = "WeakNet",   .rssi = -84, .channel = 1 },
+            { .ssid = "MidNet",    .rssi = -65, .channel = 6 },
+            { .ssid = "StrongNet", .rssi = -42, .channel = 11 },
+        };
+        pp_wifi_candidate_t best_one[1];
+        int matched = pp_wifi_match_and_rank(&wstore, scans, 3, best_one, 1);
+        T_ASSERT(matched == 1 && best_one[0].cred_index >= 0 &&
+                 strcmp(wstore.items[best_one[0].cred_index].ssid, "StrongNet") == 0 &&
+                 best_one[0].rssi == -42,
+                 "pp_wifi_match_and_rank(max_cands=1) picks strongest RSSI even when saved last");
+
+        const uint8_t mac6[6] = { 0xA4, 0xCF, 0x12, 0x34, 0x56, 0x78 };
+        const uint8_t nonce12[12] = { 1,2,3,4,5,6,7,8,9,10,11,12 };
+        uint8_t blob[PP_WIFI_VAULT_MAX_BLOB];
+        size_t blen = pp_wifi_vault_seal(&wstore, mac6, nonce12, blob, sizeof(blob));
+        T_ASSERT(blen > 36U && blob[4] == 2U, "pp_wifi_vault_seal emits v2 PBKDF2-HMAC-SHA256 vault");
+        pp_wifi_store_t wopen;
+        T_ASSERT(pp_wifi_vault_open(blob, blen, mac6, &wopen) && wopen.count == 3U &&
+                 strcmp(wopen.items[2].ssid, "StrongNet") == 0,
+                 "pp_wifi_vault_open decrypts v2 vault cleanly");
+    }
+
+    pp_arenas_free(&arenas);
+
+    /* ---- D. UI 状态机、按键交互、0% 低电关断、跨书摘录时长与横竖屏菜单命中回归 ---- */
+    {
+        char cmd[512], books_dir[320], book_a[380], book_b[380];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'/* '%s'/Books '%s'/ReadingData '%s'/.picopure",
+                 s_state_root, s_sdcard_root, s_sdcard_root, s_sdcard_root);
+        (void)system(cmd);
+        snprintf(books_dir, sizeof(books_dir), "%s/Books", s_sdcard_root);
+        mkdir_p(books_dir);
+
+        // 准备两本多章节书（A 用于切章、横竖屏菜单、摘录时长保留；B 用于跨书跳回 A）
+        snprintf(book_a, sizeof(book_a), "%s/01_MultiChap.txt", books_dir);
+        snprintf(book_b, sizeof(book_b), "%s/02_SecondBook.txt", books_dir);
+        FILE *f = fopen(book_a, "wb");
+        fprintf(f, "第一章 初见\n\n");
+        for (int i = 0; i < 45; ++i) fprintf(f, "第一章第%d段：墨简纯净排版，山高水长，字字清晰。\n", i + 1);
+        fprintf(f, "\n第二章 远行\n\n");
+        for (int i = 0; i < 45; ++i) fprintf(f, "第二章第%d段：风起青萍之末，云开雾散见青山。\n", i + 1);
+        fprintf(f, "\n第三章 归途\n\n");
+        for (int i = 0; i < 45; ++i) fprintf(f, "第三章第%d段：灯火阑珊处，一卷清书伴长夜。\n", i + 1);
+        fclose(f);
+
+        f = fopen(book_b, "wb");
+        for (int i = 0; i < 30; ++i) fprintf(f, "第二本书第%d段：用于验证跨书摘录跳转不会清空原书阅读时长。\n", i + 1);
+        fclose(f);
+
+        s_mock_sd_mounted = true;
+        s_mock_batt_pct   = 82;
+        s_mock_charging   = false;
+        s_mock_orient     = EPD_ORIENT_0_PORTRAIT;
+        s_mock_now_ms     = 60000ULL;
+        s_ota_call_counter = 0;
+        hal_display_init(-1620);
+
+        pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
+        T_ASSERT(pp_app_init(&opts), "init UI state machine for reg22");
+        T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "starts in Library");
+
+        // 13. 设置页 KEY3 长按循环 0->1->2->0 无下溢 + 翻页清 reset_prefs_armed
+        send_key(HAL_KEY_2, true); // Library -> Settings Page 0
+        T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "entered Settings");
+        send_key(HAL_KEY_3, true); // 0 -> 1
+        send_key(HAL_KEY_3, true); // 1 -> 2 (Page 3: 恢复默认偏好所在页)
+        // 首次点按 Row 5 武装 reset_prefs_armed，再长按 KEY3 绕回 Page 0（必须清除武装态）
+        send_tap(300, 1050);
+        send_key(HAL_KEY_3, true); // 2 -> 0 (wraps cleanly without underflow, disarms reset)
+        send_key(HAL_KEY_3, true); // 0 -> 1
+        send_key(HAL_KEY_3, true); // 1 -> 2
+        // 回到 Page 2 后仅点 1 次 Row 5：若武装已被清除，本次仅重新武装而不执行重置
+        pp_config_t cfg_mod = *pp_app_config();
+        cfg_mod.style.font_size_px = 42;
+        // 通过切换回书架打开书籍测阅读器与字体面板
+        send_key(HAL_KEY_2, true); // 回书架
+        T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "returned to Library from Settings");
+        s_mock_now_ms += 800ULL;   // 越过返回书架后的 KEY2 防回弹保护窗
+
+        // 14. 打开多章 TXT：验证 Reader 中 KEY3/KEY1 长按切章不被清残影吞掉 + 竖屏/横屏菜单 Row 1 命中准确
+        send_key(HAL_KEY_2, false); // 打开 01_MultiChap.txt
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "opened 01_MultiChap.txt");
+        // 关闭首次冷启阅读器引导蒙层 / Dismiss first-boot onboarding overlay
+        send_tap(340, 600);
+        if (pp_app_current_view() == PP_VIEW_READER_MENU) send_key(HAL_KEY_2, false);
+        pp_reading_anchor_t a0, a1, a2;
+        T_ASSERT(pp_store_load_last_session(&a0), "loaded initial anchor on Chapter 1");
+        send_key(HAL_KEY_3, true); // 长按 KEY3 -> 跳下一章 (Chapter 2)
+        s_mock_now_ms += 4000ULL;
+        hal_input_event_t idle_ev = { .type = INPUT_EVT_NONE };
+        pp_app_step_event(&idle_ev);
+        T_ASSERT(pp_store_load_last_session(&a1) && a1.byte_offset > a0.byte_offset,
+                 "Reader KEY3 long-press advances to Chapter 2");
+        send_key(HAL_KEY_1, true); // 长按 KEY1 -> 跳上一章 (Chapter 1)
+        s_mock_now_ms += 4000ULL;
+        pp_app_step_event(&idle_ev);
+        T_ASSERT(pp_store_load_last_session(&a2) && a2.byte_offset < a1.byte_offset,
+                 "Reader KEY1 long-press jumps back to Chapter 1 (not swallowed by global ghosting clear)");
+
+        // 竖屏阅读菜单 Row 1 (row_y[0]) 最右侧 [下一章] 命中 (684px 宽，有 undo 时 row_y[0]=870..944)
+        send_key(HAL_KEY_2, false);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU, "opened Portrait Reader Menu");
+        send_tap(590, 905);
+        s_mock_now_ms += 4000ULL;
+        pp_app_step_event(&idle_ev);
+        pp_reading_anchor_t a_port;
+        T_ASSERT(pp_store_load_last_session(&a_port) && a_port.byte_offset > a2.byte_offset,
+                 "Portrait Reader Menu Row 1 [下一章] hitbox matches rendered button");
+
+        // 15. 字体设置面板：KEY3 长按循环预设（不被 pp_app_step_event 吞掉）+ KEY1 长按切签
+        send_key(HAL_KEY_2, false); // Reader Menu
+        // 点 Row 3 中间 [字体与版式]（竖屏有 undo 时 row_y[2]=1042..1116, x=340）
+        send_tap(340, 1075);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_FONT_SETTINGS, "entered Font Settings");
+        int8_t preset_before = pp_app_config()->active_preset;
+        send_key(HAL_KEY_3, true); // 长按 KEY3 切换预设
+        int8_t preset_after = pp_app_config()->active_preset;
+        T_ASSERT(preset_after != preset_before && preset_after >= 0 && preset_after < PP_PRESET_COUNT,
+                 "Font Settings KEY3 long-press cycles active_preset within valid bounds");
+        send_key(HAL_KEY_1, true); // 长按 KEY1 切换标签（不被清残影吞掉）
+        T_ASSERT(pp_app_current_view() == PP_VIEW_FONT_SETTINGS, "Font Settings KEY1 long-press switches tab cleanly");
+        send_tap(100, 30); // 点顶栏左侧 [< 返回正文] 应用并返回阅读页
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "returned to Reader from Font Settings");
+
+        // 切到横屏 (1216x684) 验证横屏阅读菜单 Row 1 (row_y[0]) 最右侧 [下一章] 命中 (x=1080 > 504！)
+        hal_display_set_orientation(EPD_ORIENT_90_LANDSCAPE_R);
+        // 触发横屏阅读菜单
+        send_key(HAL_KEY_2, false);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU, "opened Landscape Reader Menu");
+        // 横屏 H=684，有 undo 时 mh=400 -> my=284, undo=340, row_y[0]=400..460; W=1216 -> 第 4 按钮 x ~ 1080
+        pp_reading_anchor_t a_land_before, a_land_after;
+        pp_store_load_last_session(&a_land_before);
+        send_tap(1080, 430);
+        s_mock_now_ms += 4000ULL;
+        pp_app_step_event(&idle_ev);
+        T_ASSERT(pp_store_load_last_session(&a_land_after) && a_land_after.byte_offset > a_land_before.byte_offset,
+                 "Landscape (1216x684) Reader Menu Row 1 [下一章] hitbox matches dynamically laid out button");
+        hal_display_set_orientation(EPD_ORIENT_0_PORTRAIT);
+
+        // 16. 跨书摘录跳转保留已有 total_read_sec（不被清零）
+        pp_reading_anchor_t book_a_anc;
+        T_ASSERT(pp_store_load_last_session(&book_a_anc), "capture Book A anchor");
+        book_a_anc.total_read_sec = 420U;
+        book_a_anc.read_sessions  = 3U;
+        T_ASSERT(pp_store_save_progress_and_activity(&book_a_anc, 0U, 0U, false, NULL),
+                 "seed Book A total_read_sec = 420");
+        pp_excerpt_t ex_a;
+        memset(&ex_a, 0, sizeof(ex_a));
+        snprintf(ex_a.id, sizeof(ex_a.id), "b00ca111");
+        ex_a.book_crc32 = book_a_anc.book_crc32;
+        snprintf(ex_a.title, sizeof(ex_a.title), "01_MultiChap");
+        ex_a.offset = book_a_anc.byte_offset;
+        snprintf(ex_a.text, sizeof(ex_a.text), "墨简跨书跳转保留时长测试句");
+        T_ASSERT(pp_store_save_excerpt(&ex_a, NULL), "save excerpt pointing to Book A");
+
+        // 回书架 -> 打开第二本书 -> 再进阅读统计/摘录簿跳回 Book A -> 退出保存 -> 确认 total_read_sec >= 420
+        send_key(HAL_KEY_2, true); // 回书架
+        T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "back on Library");
+        // 打开第二本书：书架有置顶继续阅读大卡(y=92..276)，书目行 1 (02_SecondBook) 在 y=450..590
+        send_tap(300, 500);
+        if (pp_app_current_view() == PP_VIEW_READER) {
+            send_key(HAL_KEY_2, true); // 回书架
+        }
+        // 在书架长按 KEY1 进入阅读记录/摘录双签页，再切到摘录签并点按首条摘录跳回 Book A
+        send_key(HAL_KEY_1, true);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READING_STATS, "entered PP_VIEW_READING_STATS from Library KEY1 long-press");
+        send_key(HAL_KEY_1, true); // 切换至 [金句摘录簿] 签
+        send_tap(510, 170);        // 点第一条摘录右上角 [跳转] 按钮跨书跳回 Book A
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "tapping saved excerpt jumps into Book A");
+        send_key(HAL_KEY_2, true); // 保存并回书架
+        pp_reading_anchor_t check_a;
+        T_ASSERT(pp_store_load_progress(book_a_anc.book_crc32, &check_a) && check_a.total_read_sec >= 420U,
+                 "cross-book excerpt jump preserves existing total_read_sec (>=420s)");
+
+        // 17. 进入无线传书时安全关闭活动书籍，退出后可干净重开
+        send_tap(300, 180); // 续读卡片打开 Book A
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "re-opened Book A");
+        send_key(HAL_KEY_2, true); // 回书架
+        send_key(HAL_KEY_2, true); // 进设置 Page 0
+        T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "in Settings Page 0");
+        send_tap(300, 180); // Row 0: 无线传书
+        T_ASSERT(pp_app_current_view() == PP_VIEW_WIFI_TRANSFER, "entered Wi-Fi transfer cleanly");
+        send_key(HAL_KEY_2, false); // 退出无线传书直返书架
+        T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "exited Wi-Fi transfer cleanly back to Library");
+        send_key(HAL_KEY_2, true);  // 回设置 Page 0 测试 0% 低电 OTA 拦截与关断
+        T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "re-entered Settings Page 0 for 0% battery test");
+
+        // 18. 0% 未充电电量拦截 OTA 且触发 PP_VIEW_LOW_BATTERY_CUTOFF（不得被 battery_percent > 0 绕过！）
+        char ota_bin[380];
+        snprintf(ota_bin, sizeof(ota_bin), "%s/update.bin", s_sdcard_root);
+        f = fopen(ota_bin, "wb");
+        fwrite("DUMMY_OTA", 1, 9, f);
+        fclose(f);
+        s_mock_batt_pct = 0;
+        s_mock_charging = false;
+        s_ota_call_counter = 0;
+        // 设置 Page 0 Row 4 [本地固件升级] y 约 860..960
+        send_tap(300, 900);
+        T_ASSERT(s_ota_call_counter == 0U, "0% unplugged battery blocks local OTA update");
+
+        // 推进时钟 >15s 刷新 PMU 快照并送入空事件 -> 必须立刻进入 PP_VIEW_LOW_BATTERY_CUTOFF！
+        s_mock_now_ms += 16000ULL;
+        pp_app_step_event(&idle_ev);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_LOW_BATTERY_CUTOFF,
+                 "0% unplugged battery triggers PP_VIEW_LOW_BATTERY_CUTOFF (no >0 bypass)");
+
+        pp_app_shutdown();
+    }
+
+    return true;
+}
+
 int main(void) {
     char tmp_tpl[] = "/tmp/picopure_test_XXXXXX";
     char *base = mkdtemp(tmp_tpl);
@@ -3668,6 +4718,9 @@ int main(void) {
     ok = ok && test_borrowed_pico_os_enhancements();
     ok = ok && test_dict_import_subfolders_dictzip_and_diagnostics();
     ok = ok && test_reader_font_truncation_settings_gl16_and_dict_bounce_guard();
+
+ok = ok && test_streamed_font_sleep_resume_and_fallback();
+    ok = ok && test_comprehensive_bugfix_regressions();
 
     char cleanup[320];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", base);

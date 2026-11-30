@@ -58,3 +58,9 @@ CONFIG_HTTPD_MAX_URI_LEN=1024
 # TinyUSB MSC 供 USB-C 免拔卡 U 盘传书使用
 # TinyUSB MSC for USB-C driverless mass storage mode
 CONFIG_TINYUSB_MSC_ENABLED=y
+
+# 激活预留的 coredump 分区用于崩溃落盘诊断
+# Enable ELF core dumps to the reserved coredump flash partition
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y

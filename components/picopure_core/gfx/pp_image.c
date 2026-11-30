@@ -196,21 +196,23 @@ static int tjpgd_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
     if (ry1 > (int)(ctx->crop_y + ctx->crop_h)) ry1 = (int)(ctx->crop_y + ctx->crop_h);
     if (rx0 >= rx1 || ry0 >= ry1) return 1;
 
-    int dy0 = (int)(((uint32_t)(ry0 - (int)ctx->crop_y) * ctx->dst_h) / ctx->crop_h);
-    int dy1 = (int)((((uint32_t)(ry1 - (int)ctx->crop_y) * ctx->dst_h) + ctx->crop_h - 1U) / ctx->crop_h);
-    int dx0 = (int)(((uint32_t)(rx0 - (int)ctx->crop_x) * ctx->dst_w) / ctx->crop_w);
-    int dx1 = (int)((((uint32_t)(rx1 - (int)ctx->crop_x) * ctx->dst_w) + ctx->crop_w - 1U) / ctx->crop_w);
+    if (ctx->dst_w == 0 || ctx->dst_h == 0 || ctx->crop_w == 0 || ctx->crop_h == 0) return 1;
+
+    int dy0 = (int)(((uint64_t)(ry0 - (int)ctx->crop_y) * (uint64_t)ctx->dst_h) / ctx->crop_h);
+    int dy1 = (int)((((uint64_t)(ry1 - (int)ctx->crop_y) * (uint64_t)ctx->dst_h) + ctx->crop_h - 1U) / ctx->crop_h);
+    int dx0 = (int)(((uint64_t)(rx0 - (int)ctx->crop_x) * (uint64_t)ctx->dst_w) / ctx->crop_w);
+    int dx1 = (int)((((uint64_t)(rx1 - (int)ctx->crop_x) * (uint64_t)ctx->dst_w) + ctx->crop_w - 1U) / ctx->crop_w);
     if (dy1 > ctx->dst_h) dy1 = ctx->dst_h;
     if (dx1 > ctx->dst_w) dx1 = ctx->dst_w;
     if (dy0 >= dy1 || dx0 >= dx1) return 1;
 
-    // 使用 16.16 定点步进替代每像素 32 位整数除法，同时支持 Aspect-Fit 与 Aspect-Fill 居中裁切。
-    // Use 16.16 fixed-point stepping for both Aspect-Fit and Aspect-Fill center-cropped JPEG scaling.
-    const uint32_t step_x = ((uint32_t)ctx->crop_w << 16) / ctx->dst_w;
-    const uint32_t x_init = ((uint32_t)dx0 * (uint32_t)ctx->crop_w << 16) / ctx->dst_w;
+    // 使用 64 位中间算术构造 16.16 定点步进，杜绝宽图 dx0 * crop_w << 16 溢出拉丝。
+    // Compute 16.16 fixed-point stepping via 64-bit arithmetic to prevent wide-image overflow streaking.
+    const uint32_t step_x = (uint32_t)(((uint64_t)ctx->crop_w << 16) / ctx->dst_w);
+    const uint32_t x_init = (uint32_t)((((uint64_t)dx0 * (uint64_t)ctx->crop_w) << 16) / ctx->dst_w);
 
     for (int dy = dy0; dy < dy1; ++dy) {
-        int sy = (int)ctx->crop_y + (int)(((uint32_t)dy * ctx->crop_h) / ctx->dst_h) - (int)rect->top;
+        int sy = (int)ctx->crop_y + (int)(((uint64_t)dy * (uint64_t)ctx->crop_h) / ctx->dst_h) - (int)rect->top;
         if (sy < 0) sy = 0;
         if (sy >= bh) sy = bh - 1;
         const uint8_t *srow = &rgb[(size_t)sy * (size_t)bw * 3U];

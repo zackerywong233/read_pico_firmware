@@ -67,6 +67,14 @@ void pp_font_shutdown(void);
 /// Force fallback to the built-in flash font (used on SD removal or Crash Guard recovery).
 void pp_font_reset_to_builtin(void);
 
+/// 浅睡/卸载 SD 卡前安全关闭外置流式字体文件句柄（保留常驻表与字形缓存，免重建）。
+/// Close streamed external font FILE handles before SD unmount/sleep while keeping resident tables & glyph cache.
+void pp_font_suspend_files(void);
+
+/// 浅睡唤醒/重新挂载 SD 卡后恢复外置流式字体文件句柄。
+/// Reopen suspended streamed external font FILE handles after SD remount/wake.
+void pp_font_resume_files(void);
+
 /// 扫描 /sdcard/Fonts 目录提取 .ttf/.otf/.ttc 中文名并更新可用字体列表。
 /// Scan /sdcard/Fonts, extract Chinese family names via fseek, and populate the face list.
 int pp_font_scan_directory(const char *fonts_dir);

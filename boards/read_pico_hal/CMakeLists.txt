@@ -20,6 +20,7 @@ idf_component_register(
         app_update
         esp_timer
         esp_hw_support
+        esp_pm
         esp_system
         heap
         esp_driver_gpio

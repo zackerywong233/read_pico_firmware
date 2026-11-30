@@ -236,6 +236,11 @@ uint32_t pp_encoding_next_cp(pp_encoding_t enc, const uint8_t *buf, size_t len, 
 }
 
 size_t pp_utf8_encode(uint32_t cp, char out[4]) {
+    // 非法或代理区码点统一回退 U+FFFD，避免输出畸形 UTF-8 字节序列。
+    // Fallback out-of-range or surrogate codepoints to U+FFFD to prevent malformed UTF-8.
+    if (cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+        cp = 0xFFFDU;
+    }
     if (cp < 0x80U) {
         out[0] = (char)cp;
         return 1;

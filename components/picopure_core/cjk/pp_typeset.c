@@ -293,6 +293,11 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
 
             // 2. 四级自适应插图块（绝不腰斩跨页，图注强制同页） / 4-Tier Adaptive Figure Block
             if (blk->kind == PP_BLK_IMAGE) {
+                // 横屏双栏右栏遇全幅插画推迟至下一页绘制，避免覆盖左栏已排文字。
+                // Defer full-bleed images encountered in the right column of a 2-col spread to next page.
+                if (use_two_col && col == 1 && blk->img_full_bleed) {
+                    break;
+                }
                 uint16_t src_w = blk->img_src_w ? blk->img_src_w : 400;
                 uint16_t src_h = blk->img_src_h ? blk->img_src_h : 240;
                 int cap_h = blk->figcaption[0] ? 30 : 0;
@@ -624,9 +629,13 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
             : nb->src_offset;
     } else if (block_count > 0) {
         const pp_rich_block_t *lb = &blocks[block_count - 1];
-        out_page->next_offset = (lb->cp_byte_offsets && lb->cp_count > 0)
-            ? (lb->cp_byte_offsets[lb->cp_count - 1] + 1U)
-            : lb->src_offset;
+        if (lb->src_end_offset > lb->src_offset) {
+            out_page->next_offset = lb->src_end_offset;
+        } else if (lb->cp_byte_offsets && lb->cp_count > 0) {
+            out_page->next_offset = lb->cp_byte_offsets[lb->cp_count - 1] + 1U;
+        } else {
+            out_page->next_offset = lb->src_offset;
+        }
     }
     return true;
 }
@@ -826,6 +835,19 @@ bool pp_typeset_select_sentence(const pp_typeset_page_t *page, int seed_glyph,
     int n = (int)page->glyph_count;
     if (seed_glyph < 0) seed_glyph = 0;
     if (seed_glyph >= n) seed_glyph = n - 1;
+
+    // 种子落在句末标点紧随的闭引号/右括号上时回退至句末标点，防跨引号回退选句卡死。
+    // Step back onto the sentence stop if seed lands on a trailing closing quote/bracket.
+    if (is_closing_quote_or_bracket(page->glyphs[seed_glyph].codepoint)) {
+        int back = seed_glyph;
+        while (back > 0 && !has_para_break_between(page, back - 1, back) &&
+               is_closing_quote_or_bracket(page->glyphs[back].codepoint)) {
+            back--;
+        }
+        if (is_sentence_stop_at(page, back)) {
+            seed_glyph = back;
+        }
+    }
 
     int s = seed_glyph;
     while (s > 0) {

@@ -103,6 +103,8 @@ typedef struct {
     esp_err_t (*en_fn)(bool on);
     esp_err_t (*vcom_en_fn)(bool on);
     int (*pgood_fn)(void);
+    void (*i2c_lock_fn)(void);
+    void (*i2c_unlock_fn)(void);
     uint16_t en_settle_ms;
     uint16_t pgood_timeout_ms;
     uint16_t poweroff_hold_ms;

@@ -293,6 +293,12 @@ static bool parse_gzip_header(FILE *fp, uint32_t *out_data_off,
                             for (uint16_t i = 0; i < chcnt; ++i) {
                                 tbl[i] = rd_le16(extra + pos + 6U + (size_t)i * 2U);
                             }
+                            if (*out_chunks) {
+                                // 释放先前重复 'RA' 子字段已分配的分块表，防内存泄漏。
+                                // Free any prior chunk table before overwriting on duplicate 'RA' subfields.
+                                hal_psram_free(*out_chunks);
+                                *out_chunks = NULL;
+                            }
                             if (out_is_dz) *out_is_dz = true;
                             if (out_chlen) *out_chlen = chlen;
                             if (out_chcnt) *out_chcnt = chcnt;
@@ -434,14 +440,14 @@ static bool decompress_idx_gz_to_file(const char *gz_path, const char *idx_path)
 #endif
 
     fclose(f_in);
-    fclose(f_out);
+    if (ferror(f_out) || fflush(f_out) != 0) ok = false;
+    if (fclose(f_out) != 0) ok = false;
     if (!ok) {
         remove(part_path);
         return false;
     }
     remove(idx_path);
     if (rename(part_path, idx_path) != 0) {
-        remove(part_path);
         return false;
     }
     return true;
@@ -575,7 +581,10 @@ static bool open_pdict_file(loaded_dict_t *slot, const char *path, bool is_built
                 if (fread(raw, 1, 8, f) != 8) {
                     hal_psram_free(slot->pdict_idx);
                     slot->pdict_idx = NULL;
-                    break;
+                    slot->active    = false;
+                    fclose(f);
+                    if (!is_builtin) record_issue(".pdict 索引表不完整");
+                    return false;
                 }
                 slot->pdict_idx[i].payload_offset = rd_le32(raw);
                 slot->pdict_idx[i].record_len     = rd_le16(raw + 4);
@@ -583,6 +592,11 @@ static bool open_pdict_file(loaded_dict_t *slot, const char *path, bool is_built
                 slot->pdict_idx[i].phon_len       = raw[7];
             }
         }
+    } else if (fseek(f, 0, SEEK_END) != 0 || ftell(f) < (long)slot->payload_file_off) {
+        slot->active = false;
+        fclose(f);
+        if (!is_builtin) record_issue(".pdict 索引表不完整");
+        return false;
     }
     fclose(f);
     return true;
@@ -947,7 +961,10 @@ static bool decode_stardict_record(loaded_dict_t *d, const char *head,
                 if (is_last) break;
                 if (pos + 4U > got) break;
                 uint32_t bsz = rd_be32(raw + pos);
-                pos += 4U + bsz;
+                // 防止 32 位 pos + 4 + bsz 回绕导致死循环。
+                // Prevent 32-bit wraparound infinite loop on malformed bsz values.
+                if ((size_t)bsz > got - pos - 4U) break;
+                pos += 4U + (size_t)bsz;
                 continue;
             }
             size_t flen = 0;
@@ -974,7 +991,10 @@ static bool decode_stardict_record(loaded_dict_t *d, const char *head,
             if (t >= 'A' && t <= 'Z') {
                 if (pos + 4U > got) break;
                 uint32_t bsz = rd_be32(raw + pos);
-                pos += 4U + bsz;
+                // 防止 32 位 pos + 4 + bsz 回绕导致死循环。
+                // Prevent 32-bit wraparound infinite loop on malformed bsz values.
+                if ((size_t)bsz > got - pos - 4U) break;
+                pos += 4U + (size_t)bsz;
                 continue;
             }
             const uint8_t *nul = (const uint8_t *)memchr(raw + pos, 0, got - pos);

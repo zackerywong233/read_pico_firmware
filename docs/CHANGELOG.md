@@ -1,5 +1,10 @@
 # 版本变更 / Changelog
 
+## v2.1.8 · 墨简 (PicoPure) · 2026-11-30
+
+- **固件稳定性与无线/存储安全修复**：修复 OTA 启动确认时机，硬件绑定或应用初始化失败时正确回滚；改善按键与触控异常时的电源键可用性、PMU 时钟刷新、刷屏欠载恢复及 SD 卡卸载同步；缩短 SY7636A I2C 锁占用，避免电源轨等待期间阻塞触控；加固无线管理台停止/请求清理、受保护目录写入与多字节文件名处理，并将低电量 OTA 拦截扩展至 0% 电量；启用预留 Flash coredump 诊断。同步补充格式解析、字库、存储与状态机回归覆盖，宿主测试通过 702 项断言。
+  **Firmware reliability and Wi-Fi/storage safety fixes**: confirm OTA images only after hardware binding and app initialization succeed, rolling back failures; improve physical Power-key availability during touch faults, PMU clock refresh, EPD underrun recovery, and SD unmount synchronization; shorten SY7636A I2C lock holds so rail delays do not block touch; harden portal shutdown/request cleanup, protected-directory writes, and UTF-8 filenames; extend the unplugged low-battery OTA gate to 0% SOC; and enable the reserved Flash coredump for diagnostics. Expand parser, font, storage, and state-machine regression coverage; host tests pass 702 assertions.
+
 ## v2.1.7 · 墨简 (PicoPure) · 2026-11-30
 
 - **阅读菜单长字体名排版、设置局部灰阶刷新、长按查词防误关与白底唤醒提示修复**：

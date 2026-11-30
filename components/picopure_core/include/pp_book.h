@@ -109,6 +109,14 @@ pp_book_doc_t *pp_book_open(const char *path, const pp_config_t *cfg,
 /// 关闭当前书籍并释放文件句柄。/ Close an open book and release file descriptors.
 void pp_book_close(pp_book_doc_t *doc);
 
+/// 浅睡/卸载 SD 卡前临时关闭书籍 FILE 句柄，保留内存目录、页缓存与阅读锚点。
+/// Close the book FILE handle before SD unmount/sleep while preserving in-memory state & anchor.
+void pp_book_suspend_file(pp_book_doc_t *doc);
+
+/// 浅睡唤醒/重新挂载 SD 卡后恢复书籍 FILE 句柄（幂等）。
+/// Reopen a suspended book FILE handle after SD remount/wake (idempotent).
+bool pp_book_resume_file(pp_book_doc_t *doc);
+
 /// 使用当前画布宽高与版式配置排版当前页（改字号/边距/横竖屏后调用即可原位重排）。
 /// Lay out the active page at the current anchor for (canvas_w, canvas_h).
 bool pp_book_layout_current(pp_book_doc_t *doc, uint16_t canvas_w, uint16_t canvas_h,

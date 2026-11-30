@@ -302,21 +302,80 @@ static void find_json_bool(const char *json, const char *key, bool *out_val) {
     else if (strncmp(p, "false", 5) == 0) *out_val = false;
 }
 
+static void json_escape_str(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    size_t o = 0;
+    if (src) {
+        for (size_t i = 0; src[i] && o + 2 < cap; ++i) {
+            unsigned char c = (unsigned char)src[i];
+            if (c == '"' || c == '\\') {
+                dst[o++] = '\\';
+                dst[o++] = (char)c;
+            } else if (c == '\n') {
+                dst[o++] = '\\';
+                dst[o++] = 'n';
+            } else if (c == '\r') {
+                dst[o++] = '\\';
+                dst[o++] = 'r';
+            } else if (c == '\t') {
+                dst[o++] = '\\';
+                dst[o++] = 't';
+            } else if (c < 0x20U) {
+                // 转义所有 < 0x20 控制字符，确保输出严格合法的 JSON 字符串。
+                // Escape all <0x20 control bytes to keep JSON output strictly RFC 8259 compliant.
+                if (o + 6 < cap) {
+                    static const char k_hex[] = "0123456789abcdef";
+                    dst[o++] = '\\';
+                    dst[o++] = 'u';
+                    dst[o++] = '0';
+                    dst[o++] = '0';
+                    dst[o++] = k_hex[(c >> 4) & 0x0FU];
+                    dst[o++] = k_hex[c & 0x0FU];
+                } else {
+                    break;
+                }
+            } else {
+                dst[o++] = (char)c;
+            }
+        }
+    }
+    dst[o] = '\0';
+}
+
+// 统一原子写收尾：校验写入/ferror/fflush/fclose 全部成功后再替换目标，失败仅删 .tmp 保旧文件。
+// Shared atomic commit: verify write/ferror/fflush/fclose before replacing dst; on failure unlink only .tmp.
+static bool finish_atomic_file(FILE *f, const char *tmp_path, const char *dst_path, bool ok) {
+    if (ferror(f)) ok = false;
+    if (fflush(f) != 0) ok = false;
+    if (fclose(f) != 0) ok = false;
+    if (!ok) {
+        (void)remove(tmp_path);
+        return false;
+    }
+    (void)remove(dst_path);
+    return rename(tmp_path, dst_path) == 0;
+}
+
 static void find_json_str(const char *json, const char *key, char *out, size_t cap) {
+    if (!json || !key || !out || cap == 0) return;
     char pat[64];
     snprintf(pat, sizeof(pat), "\"%s\"", key);
     const char *p = strstr(json, pat);
     if (!p) return;
     p = strchr(p + strlen(pat), ':');
     if (!p) return;
-    p = strchr(p + 1, '"');
-    if (!p) return;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    // 值区遇 null / , / } / 非引号字符立即停止，避免跨字段误抓下一个键名。
+    // Stop immediately if the value does not begin with '"' (e.g. null, comma, brace).
+    if (*p != '"') return;
     p++;
     size_t i = 0;
     while (*p && *p != '"' && i + 1 < cap) {
         if (*p == '\\' && p[1]) {
             p++;
             if (*p == 'n') { out[i++] = '\n'; p++; continue; }
+            if (*p == 'r') { out[i++] = '\r'; p++; continue; }
             if (*p == 't') { out[i++] = '\t'; p++; continue; }
         }
         out[i++] = *p++;
@@ -361,7 +420,9 @@ static bool read_config_file(const char *path, pp_config_t *cfg) {
     v = cfg->lib_sort_mode;      find_json_int(buf, "lib_sort_mode", &v);      cfg->lib_sort_mode = (uint8_t)((v >= 0 ? v : 0) % PP_LIB_SORT_COUNT);
     v = cfg->wallpaper_index;    find_json_int(buf, "wallpaper_index", &v);    cfg->wallpaper_index = (uint16_t)(v >= 0 ? v : 0);
     v = cfg->cjk_enhance_mode;   find_json_int(buf, "cjk_enhance_mode", &v);   cfg->cjk_enhance_mode = (uint8_t)((v >= 0 ? v : 0) % 3);
-    v = cfg->active_preset;      find_json_int(buf, "active_preset", &v);      cfg->active_preset = (int8_t)v;
+    v = cfg->active_preset;      find_json_int(buf, "active_preset", &v);
+    if (v < -1 || v >= PP_PRESET_COUNT) v = -1;
+    cfg->active_preset = (int8_t)v;
 
     find_json_str(buf, "font_file", cfg->style.font_file, sizeof(cfg->style.font_file));
     v = cfg->style.face_index;        find_json_int(buf, "face_index", &v);        cfg->style.face_index = (uint8_t)v;
@@ -393,7 +454,10 @@ static bool write_config_file(const char *path, const pp_config_t *cfg) {
                   : (cfg->orientation == EPD_ORIENT_180_PORTRAIT_L) ? 180
                   : (cfg->orientation == EPD_ORIENT_270_LANDSCAPE_L) ? 270 : 0;
 
-    fprintf(f,
+    char esc_font[PP_MAX_NAME * 2];
+    json_escape_str(cfg->style.font_file, esc_font, sizeof(esc_font));
+
+    bool ok = fprintf(f,
         "{\n"
         "  \"first_boot_done\": %s,\n"
         "  \"orientation_deg\": %d,\n"
@@ -458,7 +522,7 @@ static bool write_config_file(const char *path, const pp_config_t *cfg) {
         (unsigned)cfg->wallpaper_index,
         (unsigned)cfg->cjk_enhance_mode,
         (int)cfg->active_preset,
-        cfg->style.font_file,
+        esc_font,
         (unsigned)cfg->style.face_index,
         (unsigned)cfg->style.font_size_px,
         (unsigned)cfg->style.weight_level,
@@ -474,10 +538,8 @@ static bool write_config_file(const char *path, const pp_config_t *cfg) {
         (unsigned)cfg->style.margin_h_px,
         (unsigned)cfg->style.margin_v_px,
         cfg->style.show_footer ? "true" : "false"
-    );
-    fclose(f);
-    remove(path);
-    return rename(tmp_path, path) == 0;
+    ) >= 0;
+    return finish_atomic_file(f, tmp_path, path, ok);
 }
 
 void pp_store_load_config(pp_config_t *out_cfg) {
@@ -568,20 +630,20 @@ static bool save_ord_progress_table(const char *tsv_path, const ord_prog_row_t *
     FILE *f = fopen(tmp_path, "wb");
     if (!f) return false;
 
-    fprintf(f, "# ORD-1 progress.tsv\n");
-    fprintf(f, "# book_id\tformat\tfile_size\tprogress_pct\tstatus\ttotal_read_sec\t"
-               "read_sessions\tspine_idx\tblock_idx\tbyte_offset\tupdated_at\trel_path\ttitle\tchapter\n");
-    for (int i = 0; i < count; ++i) {
+    bool ok = (fprintf(f, "# ORD-1 progress.tsv\n") >= 0) &&
+              (fprintf(f, "# book_id\tformat\tfile_size\tprogress_pct\tstatus\ttotal_read_sec\t"
+                          "read_sessions\tspine_idx\tblock_idx\tbyte_offset\tupdated_at\trel_path\ttitle\tchapter\n") >= 0);
+    for (int i = 0; ok && i < count; ++i) {
         const ord_prog_row_t *r = &rows[i];
-        fprintf(f, "%s\t%s\t%u\t%u\t%s\t%u\t%u\t%u\t%u\t%u\t%s\t%s\t%s\t%s\n",
-                r->book_id, r->format, (unsigned)r->file_size, (unsigned)r->progress_pct,
-                r->status, (unsigned)r->total_read_sec, (unsigned)r->read_sessions,
-                (unsigned)r->spine_idx, (unsigned)r->block_idx, (unsigned)r->byte_offset,
-                r->updated_at, r->rel_path, r->title, r->chapter);
+        if (fprintf(f, "%s\t%s\t%u\t%u\t%s\t%u\t%u\t%u\t%u\t%u\t%s\t%s\t%s\t%s\n",
+                    r->book_id, r->format, (unsigned)r->file_size, (unsigned)r->progress_pct,
+                    r->status, (unsigned)r->total_read_sec, (unsigned)r->read_sessions,
+                    (unsigned)r->spine_idx, (unsigned)r->block_idx, (unsigned)r->byte_offset,
+                    r->updated_at, r->rel_path, r->title, r->chapter) < 0) {
+            ok = false;
+        }
     }
-    fclose(f);
-    remove(tsv_path);
-    return rename(tmp_path, tsv_path) == 0;
+    return finish_atomic_file(f, tmp_path, tsv_path, ok);
 }
 
 static bool upsert_ord_progress(const pp_reading_anchor_t *anc,
@@ -675,13 +737,7 @@ static bool write_anchor_atomic(const char *path, const pp_reading_anchor_t *anc
     pp_reading_anchor_t copy = *anc;
     copy.magic = PP_SESSION_MAGIC;
     bool ok = (fwrite(&copy, sizeof(copy), 1, f) == 1);
-    fclose(f);
-    if (!ok) {
-        remove(tmp);
-        return false;
-    }
-    remove(path);
-    return rename(tmp, path) == 0;
+    return finish_atomic_file(f, tmp, path, ok);
 }
 
 static bool read_anchor_file(const char *path, pp_reading_anchor_t *out) {
@@ -723,13 +779,18 @@ bool pp_store_save_progress_and_activity(const pp_reading_anchor_t *anchor,
     if (!anchor || anchor->book_crc32 == 0) return false;
     make_dir_if_missing(hal_state_root());
 
-    // 先合并已有累计时长与本次增量，避免覆盖 total_read_sec，同时单次写完 progress.tsv 杜绝双重落盘。
-    // Merge existing cumulative read time + delta so progress.tsv is rewritten only once per turn.
+    // 先合并磁盘已有累计时长与本次增量（取较大值再累加），避免丢弃新增时长或覆盖历史统计。
+    // Merge disk total_read_sec (taking max) before adding add_read_sec so deltas are never lost.
     pp_reading_anchor_t merged = *anchor;
     pp_reading_anchor_t prev;
-    if (merged.total_read_sec == 0 && pp_store_load_progress(anchor->book_crc32, &prev)) {
-        merged.total_read_sec = prev.total_read_sec;
-        merged.read_sessions  = prev.read_sessions;
+    if ((merged.total_read_sec == 0 || add_read_sec > 0) &&
+        pp_store_load_progress(anchor->book_crc32, &prev)) {
+        if (prev.total_read_sec > merged.total_read_sec) {
+            merged.total_read_sec = prev.total_read_sec;
+        }
+        if (prev.read_sessions > merged.read_sessions) {
+            merged.read_sessions = prev.read_sessions;
+        }
     }
     merged.total_read_sec += add_read_sec;
     if (new_session) {
@@ -921,19 +982,19 @@ static bool save_daily_rows(const char *path, const daily_row_t *rows, int count
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
     if (!f) return false;
-    fprintf(f, "# ORD-1 daily_stats.tsv\n");
-    fprintf(f, "# date\tread_sec\tpages_turned\texcerpts_added\tbooks_touched\n");
-    for (int i = 0; i < count; ++i) {
-        fprintf(f, "%s\t%u\t%u\t%u\t%u\n",
-                rows[i].date,
-                (unsigned)rows[i].read_sec,
-                (unsigned)rows[i].pages_turned,
-                (unsigned)rows[i].excerpts_added,
-                (unsigned)rows[i].books_touched);
+    bool ok = (fprintf(f, "# ORD-1 daily_stats.tsv\n") >= 0) &&
+              (fprintf(f, "# date\tread_sec\tpages_turned\texcerpts_added\tbooks_touched\n") >= 0);
+    for (int i = 0; ok && i < count; ++i) {
+        if (fprintf(f, "%s\t%u\t%u\t%u\t%u\n",
+                    rows[i].date,
+                    (unsigned)rows[i].read_sec,
+                    (unsigned)rows[i].pages_turned,
+                    (unsigned)rows[i].excerpts_added,
+                    (unsigned)rows[i].books_touched) < 0) {
+            ok = false;
+        }
     }
-    fclose(f);
-    remove(path);
-    return rename(tmp, path) == 0;
+    return finish_atomic_file(f, tmp, path, ok);
 }
 
 static bool bump_daily_stats(const char *ymd, uint32_t add_sec, uint32_t add_pages,
@@ -1012,6 +1073,16 @@ static uint8_t sec_to_heatmap_level(uint32_t sec) {
     return 4;                   // >= 60 min
 }
 
+#define PP_EXCERPT_LINE_BUF_CAP 2560U
+
+static void drain_rest_of_line(FILE *f, const char *buf) {
+    if (!f || !buf) return;
+    size_t len = strlen(buf);
+    if (len > 0 && buf[len - 1] == '\n') return;
+    int ch;
+    while ((ch = fgetc(f)) != EOF && ch != '\n') {}
+}
+
 bool pp_store_load_stats_overview(const hal_pmu_status_t *pmu_opt, pp_stats_overview_t *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
@@ -1026,10 +1097,36 @@ bool pp_store_load_stats_overview(const hal_pmu_status_t *pmu_opt, pp_stats_over
     snprintf(prog_p,  sizeof(prog_p),  "%s/progress.tsv",    rd_dir);
     snprintf(exc_p,   sizeof(exc_p),   "%s/excerpts.jsonl",  rd_dir);
 
-    // 1. 聚合 daily_stats.tsv 与 182 天热力图 + 连续打卡天数
+    // 1. 聚合 daily_stats.tsv 与 182 天热力图 + 连续打卡天数（先按日期升序排序并去重合并）
     daily_row_t *drows = (daily_row_t *)hal_psram_alloc(sizeof(daily_row_t) * MAX_DAILY_ROWS);
     if (drows) {
         int nd = load_daily_rows(daily_p, drows, MAX_DAILY_ROWS);
+        // 插入排序按公历日期升序排列，防止外部乱序行破坏连续阅读天数统计。
+        // Sort daily_stats rows ascending by civil date so out-of-order rows never break streaks.
+        for (int i = 1; i < nd; ++i) {
+            daily_row_t key = drows[i];
+            int32_t key_day = parse_ymd_to_days(key.date);
+            int j = i - 1;
+            while (j >= 0 && parse_ymd_to_days(drows[j].date) > key_day) {
+                drows[j + 1] = drows[j];
+                j--;
+            }
+            drows[j + 1] = key;
+        }
+        // 合并相同日期的重复行 / Deduplicate & merge rows sharing the same date
+        int uniq = 0;
+        for (int i = 0; i < nd; ++i) {
+            if (uniq > 0 && strcmp(drows[uniq - 1].date, drows[i].date) == 0) {
+                drows[uniq - 1].read_sec       += drows[i].read_sec;
+                drows[uniq - 1].pages_turned   += drows[i].pages_turned;
+                drows[uniq - 1].excerpts_added += drows[i].excerpts_added;
+                drows[uniq - 1].books_touched  += drows[i].books_touched;
+            } else {
+                drows[uniq++] = drows[i];
+            }
+        }
+        nd = uniq;
+
         // 若存在更新于 today_day 之后的真实日期（如 RTC 未对准时），以表中最大日期对齐热力图右端
         for (int i = 0; i < nd; ++i) {
             int32_t d = parse_ymd_to_days(drows[i].date);
@@ -1097,12 +1194,16 @@ bool pp_store_load_stats_overview(const hal_pmu_status_t *pmu_opt, pp_stats_over
         hal_psram_free(prows);
     }
 
-    // 3. 统计 excerpts.jsonl 总摘录条数
+    // 3. 统计 excerpts.jsonl 总摘录条数（大行安全排空，防折行重复计数）
     FILE *fe = fopen(exc_p, "rb");
     if (fe) {
-        char line[1280];
-        while (fgets(line, sizeof(line), fe)) {
-            if (line[0] == '{') out->total_excerpts++;
+        char *line = (char *)hal_psram_alloc(PP_EXCERPT_LINE_BUF_CAP);
+        if (line) {
+            while (fgets(line, (int)PP_EXCERPT_LINE_BUF_CAP, fe)) {
+                drain_rest_of_line(fe, line);
+                if (line[0] == '{') out->total_excerpts++;
+            }
+            hal_psram_free(line);
         }
         fclose(fe);
     }
@@ -1110,30 +1211,6 @@ bool pp_store_load_stats_overview(const hal_pmu_status_t *pmu_opt, pp_stats_over
 }
 
 /* ---- ORD-1 excerpts.jsonl 结构化句子摘录与 读书摘录.md 双写 ---- */
-
-static void json_escape_str(const char *src, char *dst, size_t cap) {
-    if (!dst || cap == 0) return;
-    size_t o = 0;
-    if (src) {
-        for (size_t i = 0; src[i] && o + 2 < cap; ++i) {
-            unsigned char c = (unsigned char)src[i];
-            if (c == '"' || c == '\\') {
-                dst[o++] = '\\';
-                dst[o++] = (char)c;
-            } else if (c == '\n') {
-                dst[o++] = '\\';
-                dst[o++] = 'n';
-            } else if (c == '\r') {
-                continue;
-            } else if (c == '\t') {
-                dst[o++] = ' ';
-            } else {
-                dst[o++] = (char)c;
-            }
-        }
-    }
-    dst[o] = '\0';
-}
 
 static bool parse_excerpt_jsonl_line(const char *line, pp_excerpt_t *out) {
     if (!line || line[0] != '{' || !out) return false;
@@ -1243,7 +1320,7 @@ bool pp_store_save_excerpt(const pp_excerpt_t *excerpt, const hal_pmu_status_t *
     snprintf(exc_path, sizeof(exc_path), "%s/excerpts.jsonl", rd_dir);
 
     typedef struct {
-        char line[1280];
+        char line[PP_EXCERPT_LINE_BUF_CAP];
         char e_title[200];
         char e_chap[200];
         char e_text[1024];
@@ -1253,13 +1330,15 @@ bool pp_store_save_excerpt(const pp_excerpt_t *excerpt, const hal_pmu_status_t *
     exc_save_scratch_t *sc = (exc_save_scratch_t *)hal_psram_alloc(sizeof(exc_save_scratch_t));
     if (!sc) return false;
 
-    // 幂等去重：若相同 ID 已存在则直接视为成功，避免重复点按刷入双份摘录。
+    // 幂等去重：支持 "id": "..." 可选空格并完整排空超长行，避免重复点按刷入双份摘录。
+    // Idempotent deduplication supporting optional whitespace after ':' and draining overlong lines.
     FILE *chk = fopen(exc_path, "rb");
     if (chk) {
-        char id_pat[28];
-        snprintf(id_pat, sizeof(id_pat), "\"id\":\"%s\"", item.id);
         while (fgets(sc->line, sizeof(sc->line), chk)) {
-            if (strstr(sc->line, id_pat) != NULL) {
+            drain_rest_of_line(chk, sc->line);
+            char rec_id[24] = { 0 };
+            find_json_str(sc->line, "id", rec_id, sizeof(rec_id));
+            if (rec_id[0] && strcmp(rec_id, item.id) == 0) {
                 fclose(chk);
                 hal_psram_free(sc);
                 return true;
@@ -1278,7 +1357,7 @@ bool pp_store_save_excerpt(const pp_excerpt_t *excerpt, const hal_pmu_status_t *
         hal_psram_free(sc);
         return false;
     }
-    fprintf(fa,
+    bool wr_ok = fprintf(fa,
         "{\"v\":1,\"id\":\"%s\",\"book_id\":\"%08x\",\"title\":\"%s\",\"chapter\":\"%s\","
         "\"pct\":%u,\"spine\":%u,\"block\":%u,\"offset\":%u,\"len\":%u,"
         "\"created_at\":\"%s\",\"text\":\"%s\",\"note\":\"%s\"}\n",
@@ -1286,9 +1365,11 @@ bool pp_store_save_excerpt(const pp_excerpt_t *excerpt, const hal_pmu_status_t *
         (unsigned)item.progress_pct, (unsigned)item.spine_index,
         (unsigned)item.block_index, (unsigned)item.offset, (unsigned)item.char_len,
         item.created_at, sc->e_text, sc->e_note
-    );
-    fclose(fa);
+    ) >= 0;
+    if (ferror(fa) || fflush(fa) != 0) wr_ok = false;
+    if (fclose(fa) != 0) wr_ok = false;
     hal_psram_free(sc);
+    if (!wr_ok) return false;
 
     append_markdown_mirror(item.title, item.chapter, item.progress_pct,
                            item.text, item.note, pmu_opt);
@@ -1306,11 +1387,17 @@ int pp_store_load_excerpts(uint32_t filter_book_crc32, pp_excerpt_t *out_list, i
     FILE *f = fopen(exc_path, "rb");
     if (!f) return 0;
 
-    // 环形读取并倒序翻转为最新摘录在前
+    char *line = (char *)hal_psram_alloc(PP_EXCERPT_LINE_BUF_CAP);
+    if (!line) {
+        fclose(f);
+        return 0;
+    }
+
+    // 环形读取并倒序翻转为最新摘录在前（>=2560B 缓冲完整容纳转义后长摘录）
     int count = 0;
-    char line[1280];
     pp_excerpt_t parsed;
-    while (fgets(line, sizeof(line), f)) {
+    while (fgets(line, (int)PP_EXCERPT_LINE_BUF_CAP, f)) {
+        drain_rest_of_line(f, line);
         if (!parse_excerpt_jsonl_line(line, &parsed)) continue;
         if (filter_book_crc32 != 0 && parsed.book_crc32 != filter_book_crc32) continue;
         if (count < max_count) {
@@ -1320,6 +1407,7 @@ int pp_store_load_excerpts(uint32_t filter_book_crc32, pp_excerpt_t *out_list, i
             out_list[max_count - 1] = parsed;
         }
     }
+    hal_psram_free(line);
     fclose(f);
 
     for (int i = 0; i < count / 2; ++i) {
@@ -1339,28 +1427,41 @@ bool pp_store_delete_excerpt(const char *excerpt_id) {
 
     FILE *fr = fopen(exc_path, "rb");
     if (!fr) return false;
+    char *line = (char *)hal_psram_alloc(PP_EXCERPT_LINE_BUF_CAP);
+    if (!line) { fclose(fr); return false; }
     FILE *fw = fopen(tmp_path, "wb");
-    if (!fw) { fclose(fr); return false; }
+    if (!fw) { hal_psram_free(line); fclose(fr); return false; }
 
-    char pat[32];
-    snprintf(pat, sizeof(pat), "\"id\":\"%s\"", excerpt_id);
     bool removed = false;
-    char line[1280];
-    while (fgets(line, sizeof(line), fr)) {
-        if (strstr(line, pat) != NULL) {
+    bool wr_ok   = true;
+    while (fgets(line, (int)PP_EXCERPT_LINE_BUF_CAP, fr)) {
+        size_t l = strlen(line);
+        bool has_nl = (l > 0 && line[l - 1] == '\n');
+        char rec_id[24] = { 0 };
+        find_json_str(line, "id", rec_id, sizeof(rec_id));
+        if (rec_id[0] && strcmp(rec_id, excerpt_id) == 0) {
             removed = true;
+            if (!has_nl) drain_rest_of_line(fr, line);
             continue;
         }
-        fputs(line, fw);
+        if (fputs(line, fw) == EOF) { wr_ok = false; break; }
+        // 超长非目标行完整逐块拷贝，绝不把半截残行写回文件。
+        // Copy any continuation chunks of an overlong non-target line intact.
+        while (!has_nl && fgets(line, (int)PP_EXCERPT_LINE_BUF_CAP, fr)) {
+            l = strlen(line);
+            has_nl = (l > 0 && line[l - 1] == '\n');
+            if (fputs(line, fw) == EOF) { wr_ok = false; break; }
+        }
+        if (!wr_ok) break;
     }
+    hal_psram_free(line);
     fclose(fr);
-    fclose(fw);
-    if (!removed) {
-        remove(tmp_path);
+    if (!removed || !wr_ok) {
+        (void)fclose(fw);
+        (void)remove(tmp_path);
         return false;
     }
-    remove(exc_path);
-    return rename(tmp_path, exc_path) == 0;
+    return finish_atomic_file(fw, tmp_path, exc_path, true);
 }
 
 bool pp_store_append_clipping(const char *book_title, const char *chapter_name,
@@ -1687,13 +1788,7 @@ bool pp_store_lock_cache_save(const uint8_t *src_fb, uint16_t width, uint16_t he
 
     bool ok = (fwrite(&hdr, 1, sizeof(hdr), f) == sizeof(hdr)) &&
               (fwrite(src_fb, 1, expected, f) == expected);
-    fclose(f);
-    if (!ok) {
-        remove(tmp);
-        return false;
-    }
-    remove(path);
-    return rename(tmp, path) == 0;
+    return finish_atomic_file(f, tmp, path, ok);
 }
 
 static int purge_dir_files(const char *dir_path) {
@@ -1747,13 +1842,13 @@ static bool write_favorites_file(const char *path, const uint32_t *crcs, int cou
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
     if (!f) return false;
-    fprintf(f, "# PicoPure Favorites (ORD-1 book_id hex list)\n");
-    for (int i = 0; i < count; ++i) {
-        if (crcs[i] != 0U) fprintf(f, "%08x\n", (unsigned)crcs[i]);
+    bool ok = (fprintf(f, "# PicoPure Favorites (ORD-1 book_id hex list)\n") >= 0);
+    for (int i = 0; ok && i < count; ++i) {
+        if (crcs[i] != 0U && fprintf(f, "%08x\n", (unsigned)crcs[i]) < 0) {
+            ok = false;
+        }
     }
-    fclose(f);
-    remove(path);
-    return rename(tmp, path) == 0;
+    return finish_atomic_file(f, tmp, path, ok);
 }
 
 int pp_store_load_favorites(uint32_t *out_crcs, int max_count) {

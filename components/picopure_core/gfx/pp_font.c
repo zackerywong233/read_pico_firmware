@@ -91,6 +91,7 @@ typedef struct {
     bool           ready;
     bool           streamed_glyf;      ///< true: 超大 TTF/TTC 按需流式读 glyf / streamed glyf mode
     FILE          *fp;                 ///< 大字体保持打开的文件流 / Open file for streamed mode
+    char           file_path[PP_MAX_PATH]; ///< 流式字体文件路径（供休眠恢复与断流自愈重开） / Path for sleep resume & self-heal reopen
     uint8_t       *buf;                ///< 内存缓冲（内置自管或指向 font_stream_pool） / Font data buffer
     size_t         buf_len;
     bool           owns_buf;
@@ -241,20 +242,28 @@ typedef struct {
     uint32_t length;
 } sfnt_tbl_t;
 
-static bool find_sfnt_tables(FILE *f, uint8_t face_index, uint32_t *out_sfnt_off,
+static inline uint64_t align4_u64(uint32_t v) {
+    return ((uint64_t)v + 3ULL) & ~3ULL;
+}
+
+static bool find_sfnt_tables(FILE *f, uint64_t fsize, uint8_t face_index, uint32_t *out_sfnt_off,
                              sfnt_tbl_t *head, sfnt_tbl_t *maxp, sfnt_tbl_t *hhea,
                              sfnt_tbl_t *cmap, sfnt_tbl_t *hmtx, sfnt_tbl_t *loca,
                              sfnt_tbl_t *glyf, sfnt_tbl_t *cff, sfnt_tbl_t *name_t) {
+    if (fsize < 12ULL) return false;
     uint8_t hdr[12];
     if (fseek(f, 0, SEEK_SET) != 0 || fread(hdr, 1, 12, f) != 12) return false;
     uint32_t sfnt_off = 0;
     if (memcmp(hdr, "ttcf", 4) == 0) {
         uint32_t num_faces = be32(hdr + 8);
         if (face_index >= num_faces) return false;
+        uint64_t off_pos = 12ULL + (uint64_t)face_index * 4ULL;
+        if (off_pos + 4ULL > fsize) return false;
         uint8_t off_buf[4];
-        if (fseek(f, 12L + (long)face_index * 4L, SEEK_SET) != 0 ||
+        if (fseek(f, (long)off_pos, SEEK_SET) != 0 ||
             fread(off_buf, 1, 4, f) != 4) return false;
         sfnt_off = be32(off_buf);
+        if ((uint64_t)sfnt_off > fsize || fsize - (uint64_t)sfnt_off < 12ULL) return false;
         if (fseek(f, (long)sfnt_off, SEEK_SET) != 0 || fread(hdr, 1, 12, f) != 12) return false;
     } else if (face_index != 0) {
         return false;
@@ -266,6 +275,7 @@ static bool find_sfnt_tables(FILE *f, uint8_t face_index, uint32_t *out_sfnt_off
     }
     uint16_t num_tables = be16(hdr + 4);
     if (num_tables == 0 || num_tables > 128) return false;
+    if ((uint64_t)sfnt_off + 12ULL + (uint64_t)num_tables * 16ULL > fsize) return false;
 
     if (out_sfnt_off) *out_sfnt_off = sfnt_off;
     sfnt_tbl_t zero = { 0, 0 };
@@ -283,6 +293,11 @@ static bool find_sfnt_tables(FILE *f, uint8_t face_index, uint32_t *out_sfnt_off
         uint8_t rec[16];
         if (fread(rec, 1, 16, f) != 16) return false;
         sfnt_tbl_t t = { be32(rec + 8), be32(rec + 12) };
+        // 严格校验表偏移与长度均在文件边界内，防 32 位整数回绕越界读。
+        // Validate every table offset and length against file size to prevent 32-bit wraparound OOB reads.
+        if ((uint64_t)t.offset > fsize || (uint64_t)t.length > fsize - (uint64_t)t.offset) {
+            return false;
+        }
         if (head && memcmp(rec, "head", 4) == 0) *head = t;
         else if (maxp && memcmp(rec, "maxp", 4) == 0) *maxp = t;
         else if (hhea && memcmp(rec, "hhea", 4) == 0) *hhea = t;
@@ -297,11 +312,15 @@ static bool find_sfnt_tables(FILE *f, uint8_t face_index, uint32_t *out_sfnt_off
 }
 
 static uint32_t orig_glyf_offset(const pp_font_slot_t *s, int glyph) {
-    if (!s || glyph < 0 || glyph > (int)s->num_glyphs) return 0;
+    if (!s || !s->orig_loca_copy || glyph < 0 || glyph > (int)s->num_glyphs) return 0;
     if (s->index_to_loc_fmt == 0) {
-        return (uint32_t)be16(s->orig_loca_copy + (size_t)glyph * 2U) * 2U;
+        size_t off = (size_t)glyph * 2U;
+        if (off + 2U > s->file_loca_len) return 0;
+        return (uint32_t)be16(s->orig_loca_copy + off) * 2U;
     }
-    return be32(s->orig_loca_copy + (size_t)glyph * 4U);
+    size_t off = (size_t)glyph * 4U;
+    if (off + 4U > s->file_loca_len) return 0;
+    return be32(s->orig_loca_copy + off);
 }
 
 static void patch_synth_loca_entry(pp_font_slot_t *s, int glyph, uint32_t off, uint32_t len) {
@@ -310,11 +329,27 @@ static void patch_synth_loca_entry(pp_font_slot_t *s, int glyph, uint32_t off, u
     put_be32(loca_p + (size_t)(glyph + 1) * 4U, off + len);
 }
 
+// 重新打开流式字体文件并在首次 I/O 前合法配置 8KB stdio 缓冲（严守 ISO C99 setvbuf 时序）。
+// Reopen a streamed font FILE handle and attach an 8KB stdio buffer before any I/O (strict ISO C99).
+static bool reopen_streamed_slot_fp(pp_font_slot_t *s) {
+    if (!s || !s->ready || !s->streamed_glyf || !s->file_path[0]) return false;
+    if (s->fp) {
+        fclose(s->fp);
+        s->fp = NULL;
+    }
+    FILE *f = fopen(s->file_path, "rb");
+    if (!f) return false;
+    (void)setvbuf(f, NULL, _IOFBF, 8192);
+    s->fp = f;
+    return true;
+}
+
 // 将目标字形（及其复合字形组件）装载至互不相邻的合成槽位 (0, 2, 4...)，彻底避免相邻 loca 覆盖。
 // Stage target glyph at synthetic slot 0 and any composite children at slots 2, 4, 6...
 static bool stage_streamed_glyph_into_slot(pp_font_slot_t *s, int orig_glyph, int synth_slot,
                                            int *io_next_child_slot, uint32_t *io_scratch_used, int depth) {
-    if (!s || !s->streamed_glyf || !s->fp || depth > 5) return false;
+    if (!s || !s->streamed_glyf || depth > 5) return false;
+    if (!s->fp && !reopen_streamed_slot_fp(s)) return false;
     if (orig_glyph < 0 || orig_glyph >= (int)s->num_glyphs) return false;
     if (synth_slot + 1 > (int)s->num_glyphs) return false;
 
@@ -325,39 +360,67 @@ static bool stage_streamed_glyph_into_slot(pp_font_slot_t *s, int orig_glyph, in
         return true;
     }
     uint32_t glen = g1 - g0;
-    uint32_t aligned = (glen + 3U) & ~3U;
-    if (*io_scratch_used + aligned > GLYF_SCRATCH_CAP || g0 + glen > s->file_glyf_len) {
+    // 禁止把不足 10 字节字形头的截断字形交给 stb_truetype 读脏 scratch。
+    // Reject truncated non-empty glyphs shorter than the 10-byte TrueType glyph header.
+    if (glen < 10U) {
         return false;
     }
+    uint64_t aligned64 = align4_u64(glen);
+    if ((uint64_t)*io_scratch_used + aligned64 > (uint64_t)GLYF_SCRATCH_CAP ||
+        (uint64_t)g0 + (uint64_t)glen > (uint64_t)s->file_glyf_len) {
+        return false;
+    }
+    uint32_t aligned = (uint32_t)aligned64;
 
     uint32_t dst_rel = *io_scratch_used;
     uint8_t *dst = s->buf + s->synth_glyf_off + dst_rel;
-    if (fseek(s->fp, (long)(s->file_glyf_off + g0), SEEK_SET) != 0 ||
-        fread(dst, 1, glen, s->fp) != glen) {
-        return false;
+    const long glyph_file_pos = (long)((uint64_t)s->file_glyf_off + (uint64_t)g0);
+    bool rd_ok = (fseek(s->fp, glyph_file_pos, SEEK_SET) == 0 &&
+                  fread(dst, 1, glen, s->fp) == glen);
+    if (!rd_ok) {
+        // 遇 SD 卡重挂载/旧句柄失效或瞬态读错时自动重开句柄重试一次，杜绝整屏缺字。
+        // Auto-reopen and retry once on stale post-sleep handles or transient SD read errors.
+        if (!reopen_streamed_slot_fp(s) ||
+            fseek(s->fp, glyph_file_pos, SEEK_SET) != 0 ||
+            fread(dst, 1, glen, s->fp) != glen) {
+            return false;
+        }
     }
     *io_scratch_used += aligned;
     patch_synth_loca_entry(s, synth_slot, dst_rel, glen);
 
     int16_t num_contours = (int16_t)be16(dst);
-    if (num_contours < 0 && glen >= 10) {
+    if (num_contours < 0) {
         size_t pos = 10;
         uint16_t flags = 0x20U;
-        while ((flags & 0x20U) != 0 && pos + 4 <= glen) {
+        while ((flags & 0x20U) != 0) {
+            if (pos + 4U > glen) {
+                // MORE_COMPONENTS 仍置位但数据已截断，直接失败防 stbtt__GetGlyphShapeTT 越界扫描。
+                // Reject truncated composite glyphs with MORE_COMPONENTS set to prevent OOB scans.
+                return false;
+            }
             flags = be16(dst + pos);
             uint16_t sub_g = be16(dst + pos + 2);
             int child_slot = *io_next_child_slot;
-            if (child_slot + 2 <= (int)s->num_glyphs) {
-                *io_next_child_slot += 2;
-                put_be16(dst + pos + 2, (uint16_t)child_slot);
-                (void)stage_streamed_glyph_into_slot(s, (int)sub_g, child_slot,
-                                                     io_next_child_slot, io_scratch_used, depth + 1);
+            if (child_slot + 2 > (int)s->num_glyphs) {
+                // 合成槽位不足时显式失败，绝不残留原始 sub_g 引发递归爆栈或读取脏槽位。
+                // Fail explicitly when synthetic slots are exhausted instead of leaving raw sub_g.
+                return false;
             }
-            pos += 4;
-            if (flags & 0x01U) pos += 4; else pos += 2;
-            if (flags & 0x08U) pos += 2;
-            else if (flags & 0x40U) pos += 4;
-            else if (flags & 0x80U) pos += 8;
+            *io_next_child_slot += 2;
+            put_be16(dst + pos + 2, (uint16_t)child_slot);
+            if (!stage_streamed_glyph_into_slot(s, (int)sub_g, child_slot,
+                                                io_next_child_slot, io_scratch_used, depth + 1)) {
+                patch_synth_loca_entry(s, child_slot, 0, 0);
+            }
+            pos += 4U;
+            if (flags & 0x01U) pos += 4U; else pos += 2U;
+            if (flags & 0x08U) pos += 2U;
+            else if (flags & 0x40U) pos += 4U;
+            else if (flags & 0x80U) pos += 8U;
+            if (pos > glen) {
+                return false;
+            }
         }
     }
     return true;
@@ -370,9 +433,22 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
 
     FILE *f = fopen(path, "rb");
     if (!f) return false;
+    // 严格在首次 fseek/fread 之前配置 8KB stdio 缓冲，遵循 ISO C99 规范并降低 FATFS 扇区读抖动。
+    // Attach an 8KB stdio buffer strictly before any fseek/fread (ISO C99) to reduce FATFS sector churn.
+    (void)setvbuf(f, NULL, _IOFBF, 8192);
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
     long fsize = ftell(f);
     if (fsize < 64) { fclose(f); return false; }
+
+    // 在进入路径 A 或路径 B 之前先做 SFNT 表目录与边界预检，杜绝畸形字体把越界偏移送入 stb_truetype。
+    // Pre-validate SFNT directory and table bounds before Path A or B so corrupt fonts never enter stb_truetype.
+    sfnt_tbl_t head, maxp, hhea, cmap, hmtx, loca, glyf, cff;
+    if (!find_sfnt_tables(f, (uint64_t)fsize, face_index, NULL,
+                          &head, &maxp, &hhea, &cmap, &hmtx, &loca, &glyf, &cff, NULL) ||
+        !head.length || !maxp.length || !hhea.length || !cmap.length || !hmtx.length) {
+        fclose(f);
+        return false;
+    }
 
     // 路径 A：中小型字库（如内置 1.1MB 子集字库）整包常驻内存，零文件 I/O。
     // Path A: Small/medium font fits completely in memory -> zero runtime file I/O.
@@ -380,9 +456,9 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
         uint8_t *mem = (uint8_t *)hal_psram_alloc((size_t)fsize);
         if (mem) {
             if (fseek(f, 0, SEEK_SET) == 0 && fread(mem, 1, (size_t)fsize, f) == (size_t)fsize) {
-                fclose(f);
                 int off = stbtt_GetFontOffsetForIndex(mem, face_index);
                 if (off >= 0 && stbtt_InitFont(&slot->info, mem, off)) {
+                    fclose(f);
                     cache_slot_vmetrics(slot);
                     slot->buf = mem;
                     slot->buf_len = (size_t)fsize;
@@ -417,24 +493,14 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
         return false;
     }
 
-    sfnt_tbl_t head, maxp, hhea, cmap, hmtx, loca, glyf, cff;
-    if (!find_sfnt_tables(f, face_index, NULL, &head, &maxp, &hhea, &cmap, &hmtx, &loca, &glyf, &cff, NULL)) {
-        fclose(f);
-        return false;
-    }
-    if (!head.length || !maxp.length || !hhea.length || !cmap.length || !hmtx.length) {
-        fclose(f);
-        return false;
-    }
-
     // 若为 OpenType CFF 且核心表+CFF 能放入池中，则直接组装内存 SFNT。
     // If OpenType CFF fits inside arena_slice, pack tables + CFF into RAM directly.
     if (cff.length > 0 && glyf.length == 0) {
-        const size_t total_need = 12U + 6U * 16U +
-            ((head.length + 3U) & ~3U) + ((maxp.length + 3U) & ~3U) +
-            ((hhea.length + 3U) & ~3U) + ((cmap.length + 3U) & ~3U) +
-            ((hmtx.length + 3U) & ~3U) + ((cff.length + 3U) & ~3U);
-        if (total_need <= arena_cap) {
+        const uint64_t total_need = 12ULL + 6ULL * 16ULL +
+            align4_u64(head.length) + align4_u64(maxp.length) +
+            align4_u64(hhea.length) + align4_u64(cmap.length) +
+            align4_u64(hmtx.length) + align4_u64(cff.length);
+        if (total_need <= (uint64_t)arena_cap && total_need <= (uint64_t)UINT32_MAX) {
             const char *tags[6] = { "CFF ", "cmap", "head", "hhea", "hmtx", "maxp" };
             sfnt_tbl_t srcs[6]  = { cff, cmap, head, hhea, hmtx, maxp };
             memcpy(arena_slice, "OTTO", 4);
@@ -454,7 +520,7 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
                     fclose(f);
                     return false;
                 }
-                cur += (srcs[i].length + 3U) & ~3U;
+                cur += (uint32_t)align4_u64(srcs[i].length);
             }
             fclose(f);
             if (stbtt_InitFont(&slot->info, arena_slice, 0)) {
@@ -485,19 +551,26 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
     }
     uint16_t num_glyphs = be16(maxp_raw + 4);
     uint16_t loc_fmt    = be16(head_raw + 50);
-    uint32_t synth_loca_bytes = ((uint32_t)num_glyphs + 2U) * 4U;
-
-    const size_t synth_sfnt_bytes = 12U + 7U * 16U +
-        ((head.length + 3U) & ~3U) + ((maxp.length + 3U) & ~3U) +
-        ((hhea.length + 3U) & ~3U) + ((cmap.length + 3U) & ~3U) +
-        ((hmtx.length + 3U) & ~3U) + ((synth_loca_bytes + 3U) & ~3U) +
-        GLYF_SCRATCH_CAP;
-    const size_t orig_loca_aligned = (loca.length + 3U) & ~3U;
-
-    if (synth_sfnt_bytes + orig_loca_aligned > arena_cap) {
+    if (num_glyphs == 0 || loc_fmt > 1) {
         fclose(f);
         return false;
     }
+    uint64_t synth_loca_bytes64 = ((uint64_t)num_glyphs + 2ULL) * 4ULL;
+    uint32_t synth_loca_bytes   = (uint32_t)synth_loca_bytes64;
+
+    const uint64_t synth_sfnt_bytes64 = 12ULL + 7ULL * 16ULL +
+        align4_u64(head.length) + align4_u64(maxp.length) +
+        align4_u64(hhea.length) + align4_u64(cmap.length) +
+        align4_u64(hmtx.length) + align4_u64(synth_loca_bytes) +
+        (uint64_t)GLYF_SCRATCH_CAP;
+    const uint64_t orig_loca_aligned64 = align4_u64(loca.length);
+
+    if (synth_sfnt_bytes64 + orig_loca_aligned64 > (uint64_t)arena_cap ||
+        synth_sfnt_bytes64 + orig_loca_aligned64 > (uint64_t)UINT32_MAX) {
+        fclose(f);
+        return false;
+    }
+    const size_t orig_loca_aligned = (size_t)orig_loca_aligned64;
 
     // 在合成 SFNT 中统一采用 32-bit long loca (indexToLocFormat = 1) 指向 32KB 临时槽。
     // Normalize the synthetic SFNT to 32-bit long loca pointing into the 32KB glyf scratch window.
@@ -524,7 +597,7 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
             return false;
         }
         if (i == 1) head_pos_in_buf = cur;
-        cur += (srcs[i].length + 3U) & ~3U;
+        cur += (uint32_t)align4_u64(srcs[i].length);
     }
     put_be16(arena_slice + head_pos_in_buf + 50, 1); // Force long 32-bit loca format
 
@@ -561,13 +634,11 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
         return false;
     }
     cache_slot_vmetrics(slot);
-    // 为外置流式大字体配置 8KB stdio 读缓冲，降低 FATFS 512B 扇区随机读抖动。
-    // Attach an 8KB stdio buffer to streamed external fonts to reduce FATFS 512B sector churn.
-    (void)setvbuf(f, NULL, _IOFBF, 8192);
 
     slot->ready          = true;
     slot->streamed_glyf  = true;
     slot->fp             = f;
+    copy_cstr(slot->file_path, sizeof(slot->file_path), path);
     slot->buf            = arena_slice;
     slot->buf_len        = cur + orig_loca_aligned;
     slot->owns_buf       = false;
@@ -621,8 +692,12 @@ static void extract_face_names(FILE *f, uint8_t face_index, const char *fallback
     if (out_is_bold) *out_is_bold = false;
     copy_cstr(out_display, cap, fallback_stem);
 
+    if (fseek(f, 0, SEEK_END) != 0) return;
+    long fsize = ftell(f);
+    if (fsize < 12) return;
+
     sfnt_tbl_t name_t;
-    if (!find_sfnt_tables(f, face_index, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &name_t) ||
+    if (!find_sfnt_tables(f, (uint64_t)fsize, face_index, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &name_t) ||
         name_t.length < 6) {
         return;
     }
@@ -714,6 +789,13 @@ bool pp_font_init(pp_psram_arenas_t *arenas) {
         s_pixel_pool = arenas->glyph_lru_pool + hash_bytes;
         s_pixel_cap  = arenas->glyph_lru_cap - hash_bytes;
         s_bank_cap   = (s_pixel_cap / 2U) & ~3U;
+    } else {
+        // 缓存池不足时显式清空旧指针，防止残留悬挂指针。
+        // Explicitly clear cache pointers when glyph_lru_pool is unavailable to avoid dangling pointers.
+        s_hash_nodes = NULL;
+        s_pixel_pool = NULL;
+        s_pixel_cap  = 0;
+        s_bank_cap   = 0;
     }
     memset(s_adv_cache, 0, sizeof(s_adv_cache));
     s_adv_gen      = 1;
@@ -752,6 +834,17 @@ void pp_font_shutdown(void) {
         hal_psram_free(s_raster_scratch);
         s_raster_scratch = NULL;
     }
+    // 清理池指针与容量，避免 Arena 释放后残留悬挂引用。
+    // Clear pool pointers and capacities to avoid dangling references after arena release.
+    s_stream_pool  = NULL;
+    s_stream_cap   = 0;
+    s_hash_nodes   = NULL;
+    s_pixel_pool   = NULL;
+    s_pixel_cap    = 0;
+    s_bank_cap     = 0;
+    s_bank_used[0] = 0;
+    s_bank_used[1] = 0;
+    s_entry_count  = 0;
 }
 
 void pp_font_reset_to_builtin(void) {
@@ -759,6 +852,23 @@ void pp_font_reset_to_builtin(void) {
     close_slot(&s_slots[SLOT_BOLD]);
     close_slot(&s_slots[SLOT_FALLBACK]);
     pp_font_clear_glyph_cache();
+}
+
+void pp_font_suspend_files(void) {
+    for (int i = 0; i < SLOT_COUNT; ++i) {
+        if (s_slots[i].streamed_glyf && s_slots[i].fp) {
+            fclose(s_slots[i].fp);
+            s_slots[i].fp = NULL;
+        }
+    }
+}
+
+void pp_font_resume_files(void) {
+    for (int i = 0; i < SLOT_COUNT; ++i) {
+        if (s_slots[i].ready && s_slots[i].streamed_glyf && !s_slots[i].fp) {
+            (void)reopen_streamed_slot_fp(&s_slots[i]);
+        }
+    }
 }
 
 static bool has_font_ext(const char *name) {
@@ -882,16 +992,25 @@ void pp_font_set_ui_follow(bool follow) {
 
 static slot_id_t resolve_slot_for_cp(pp_font_role_t role, uint32_t cp, int *out_glyph_idx) {
     if (role == PP_FONT_ROLE_UI_FIXED && !s_ui_follow) {
-        if (s_slots[SLOT_BUILTIN].ready) {
-            int g = stbtt_FindGlyphIndex(&s_slots[SLOT_BUILTIN].info, (int)cp);
+        const slot_id_t ui_chain[3] = { SLOT_BUILTIN, SLOT_FALLBACK, SLOT_PRIMARY };
+        for (int i = 0; i < 3; ++i) {
+            slot_id_t sid = ui_chain[i];
+            if (!s_slots[sid].ready) continue;
+            int g = stbtt_FindGlyphIndex(&s_slots[sid].info, (int)cp);
             if (g != 0) {
                 if (out_glyph_idx) *out_glyph_idx = g;
-                return SLOT_BUILTIN;
+                return sid;
             }
         }
+        if (out_glyph_idx) *out_glyph_idx = 0;
+        return SLOT_BUILTIN;
     }
 
-    const slot_id_t chain[3] = { SLOT_PRIMARY, SLOT_FALLBACK, SLOT_BUILTIN };
+    // 启用外置主字体时按 PRIMARY -> FALLBACK -> BUILTIN；否则优先 BUILTIN，防止 fallback.ttf 劫持内置字体与基线错配。
+    // Resolve PRIMARY -> FALLBACK -> BUILTIN when external primary font is active, else BUILTIN -> FALLBACK.
+    const slot_id_t chain_ext[3]     = { SLOT_PRIMARY, SLOT_FALLBACK, SLOT_BUILTIN };
+    const slot_id_t chain_builtin[3] = { SLOT_BUILTIN, SLOT_FALLBACK, SLOT_PRIMARY };
+    const slot_id_t *chain = s_slots[SLOT_PRIMARY].ready ? chain_ext : chain_builtin;
     for (int i = 0; i < 3; ++i) {
         slot_id_t sid = chain[i];
         if (!s_slots[sid].ready) continue;
@@ -1059,15 +1178,45 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
     }
 
     int rast_glyph = g_idx;
+    bool used_io_fallback = false;
     if (slot->streamed_glyf) {
         uint32_t scratch_used = 0;
         int next_child_slot = 2;
         if (!stage_streamed_glyph_into_slot(slot, g_idx, 0, &next_child_slot, &scratch_used, 0)) {
-            memset(out_glyph, 0, sizeof(*out_glyph));
-            out_glyph->advance_x = (uint8_t)adv_px;
-            return true;
+            // 流式外置字体读盘失败时自动降级到二级/内置常驻字体，绝不吐出空白洞导致页面缺字！
+            // On streamed font read failure, fall back to resident SLOT_FALLBACK / SLOT_BUILTIN instead of blanks!
+            bool recovered = false;
+            const slot_id_t fb_chain[2] = { SLOT_FALLBACK, SLOT_BUILTIN };
+            for (int fi = 0; fi < 2 && !recovered; ++fi) {
+                slot_id_t fsid = fb_chain[fi];
+                if (fsid == sid || !s_slots[fsid].ready) continue;
+                int fg = stbtt_FindGlyphIndex(&s_slots[fsid].info, (int)codepoint);
+                if (fg == 0) continue;
+                if (s_slots[fsid].streamed_glyf) {
+                    uint32_t fb_scratch = 0;
+                    int fb_child = 2;
+                    if (!stage_streamed_glyph_into_slot(&s_slots[fsid], fg, 0, &fb_child, &fb_scratch, 0)) {
+                        continue;
+                    }
+                    rast_glyph = 0;
+                } else {
+                    rast_glyph = fg;
+                }
+                sid   = fsid;
+                slot  = &s_slots[fsid];
+                g_idx = fg;
+                scale = slot->scale_per_px * (float)font_size_px;
+                used_io_fallback = true;
+                recovered = true;
+            }
+            if (!recovered) {
+                memset(out_glyph, 0, sizeof(*out_glyph));
+                out_glyph->advance_x = (uint8_t)adv_px;
+                return true;
+            }
+        } else {
+            rast_glyph = 0;
         }
-        rast_glyph = 0;
     }
 
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -1095,8 +1244,19 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
     // Use persistent PSRAM planes instead of 32KB stack arrays to prevent main-stack overflow.
     uint8_t *src_alpha  = s_raster_scratch;
     uint8_t *bold_alpha = s_raster_scratch + RASTER_PLANE_BYTES;
-    memset(src_alpha, 0, (size_t)dst_w * dst_h);
+    const size_t alpha_bytes = (size_t)dst_w * (size_t)dst_h;
+    memset(src_alpha, 0, alpha_bytes);
     stbtt_MakeGlyphBitmap(&slot->info, src_alpha, raw_w, raw_h, dst_w, scale, scale, rast_glyph);
+
+    // 若光栅化因瞬态堆分配不足吐出全零像素，则禁止污染字形缓存。
+    // Avoid poisoning the glyph cache if stbtt_MakeGlyphBitmap produced an all-blank plane on transient OOM.
+    bool has_ink = false;
+    for (size_t pi = 0; pi < alpha_bytes; ++pi) {
+        if (src_alpha[pi] != 0) {
+            has_ink = true;
+            break;
+        }
+    }
 
     const uint8_t *quant_src = src_alpha;
     if (weight_level > 0) {
@@ -1136,7 +1296,8 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
     uint8_t *dst_4bpp = s_fallback_glyph_4bpp;
     uint32_t stored_off = 0;
     uint8_t  stored_bank = 0;
-    bool can_cache = (way0 && s_pixel_pool && packed_bytes <= s_bank_cap);
+    bool can_cache = (way0 && s_pixel_pool && packed_bytes <= s_bank_cap &&
+                      has_ink && !used_io_fallback);
 
     if (can_cache) {
         // 双区乒乓淘汰：活跃半区满时仅回收另一半区，保留刚热起来的 600+ 常用汉字，杜绝满池雪崩全 Miss！

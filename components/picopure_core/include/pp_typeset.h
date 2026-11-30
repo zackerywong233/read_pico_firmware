@@ -56,6 +56,7 @@ typedef struct {
 typedef struct {
     pp_block_kind_t kind;
     uint32_t        src_offset;        ///< 块起始原文件偏移（或 EPUB 块内偏移） / Source byte/item offset
+    uint32_t        src_end_offset;    ///< 块结束原文件偏移（排他，字节流格式有效） / Exclusive end byte offset (stream formats)
     const uint32_t *codepoints;        ///< 解码后的 Unicode 码点流 / Unicode codepoints
     const uint32_t *cp_byte_offsets;   ///< 每个码点对应的精确原文件偏移（可选） / Per-cp byte offsets
     uint32_t        cp_count;

@@ -22,6 +22,7 @@
 #include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_pm.h"
 #include "esp_system.h"
 #include "nvs_flash.h"
 #include "pp_app.h"
@@ -29,6 +30,7 @@
 #include "read_pico_board.h"
 #include "read_pico_init.h"
 #include "read_pico_pmu.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "picopure";
 
@@ -90,8 +92,27 @@ static void confirm_or_rollback_ota(bool boot_healthy) {
     }
 }
 
+#if CONFIG_PM_ENABLE
+static void init_power_management(void) {
+    // 启用 240MHz <-> 80MHz 动态调频（保持 80MHz APB 稳定），关闭自动轻睡以免干扰 LCD DMA / USB-JTAG。
+    // Enable 240MHz <-> 80MHz DFS (steady 80MHz APB) while keeping auto light-sleep off for LCD DMA/USB safety.
+    const esp_pm_config_t pm_cfg = {
+        .max_freq_mhz       = 240,
+        .min_freq_mhz       = 80,
+        .light_sleep_enable = false,
+    };
+    esp_err_t err = esp_pm_configure(&pm_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_pm_configure warning: %s", esp_err_to_name(err));
+    }
+}
+#endif
+
 void app_main(void) {
     const bool safe_mode = check_and_arm_crash_guard();
+#if CONFIG_PM_ENABLE
+    init_power_management();
+#endif
     init_nvs_storage();
 
     static read_pico_handle_t s_hw;
@@ -119,20 +140,26 @@ void app_main(void) {
     }
 
     if (!pp_board_bind_hardware(&s_hw, factory_vcom_mv)) {
+        hal_pmu_set_wake_led(false);
         confirm_or_rollback_ota(false);
         return;
     }
-
-    confirm_or_rollback_ota(true);
 
     const pp_startup_opts_t opts = {
         .safe_mode_recovery = safe_mode,
         .factory_vcom_mv    = factory_vcom_mv,
     };
     if (!pp_app_init(&opts)) {
-        ESP_LOGE(TAG, "pp_app_init failed");
+        ESP_LOGE(TAG, "pp_app_init failed; rolling back pending OTA if applicable");
+        hal_pmu_set_wake_led(false);
+        confirm_or_rollback_ota(false);
+        esp_restart();
         return;
     }
+
+    // 仅在硬件绑定与 pp_app_init() 完整成功后再确认新 OTA 镜像有效，避免启动崩溃被错误确认。
+    // Confirm a pending OTA image only after both hardware binding and pp_app_init() succeed.
+    confirm_or_rollback_ota(true);
 
     ESP_LOGI(TAG, "PicoPure UI ready (RF=OFF, VCOM=%dmV)", (int)factory_vcom_mv);
     pp_app_run_loop();

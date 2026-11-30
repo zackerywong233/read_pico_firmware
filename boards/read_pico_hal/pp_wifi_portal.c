@@ -67,6 +67,7 @@ static esp_netif_t        *s_ap_netif         = NULL;
 static EventGroupHandle_t  s_wifi_evg         = NULL;
 static httpd_handle_t      s_httpd            = NULL;
 static bool                s_portal_up        = false;
+static volatile bool       s_stopping         = false;
 static bool                s_portal_is_sta    = false;
 static bool                s_scan_busy        = false;
 static bool                s_mdns_started     = false;
@@ -144,18 +145,48 @@ static bool sanitize_sd_subpath(const char *rel, char *out_full, size_t cap) {
     return true;
 }
 
+// 规范化相对路径（剥离首尾 '/'）并检测是否包含隐藏段或位于受保护系统目录内。
+// Normalize relative path (strip leading/trailing '/') and check protected write targets.
+static bool is_protected_write_dir(const char *rel) {
+    if (!rel) return true;
+    while (*rel == '/') rel++;
+    char norm[256];
+    size_t n = strlen(rel);
+    while (n > 0 && rel[n - 1] == '/') n--;
+    if (n == 0) return false; // 空相对路径将映射至 /sdcard/Books / Empty maps to /sdcard/Books
+    if (n >= sizeof(norm)) return true;
+    memcpy(norm, rel, n);
+    norm[n] = '\0';
+
+    // 拦截任意以 '.' 开头的路径段（含 .picopure/*）以及 ReadingData（含子路径）。
+    // Reject any dot-prefixed segment (incl. .picopure/*) and ReadingData (exact or nested).
+    if (norm[0] == '.') return true;
+    for (size_t i = 0; i < n; ++i) {
+        if (norm[i] == '/' && norm[i + 1] == '.') return true;
+    }
+    if (strncasecmp(norm, "ReadingData", 11) == 0 && (norm[11] == '\0' || norm[11] == '/')) {
+        return true;
+    }
+    return false;
+}
+
 // 禁止通过 HTTP 文件管理接口删除/改名系统根目录、Wi-Fi 密文库与 ORD-1 阅读数据目录。
 // Protect top-level system directories, encrypted Wi-Fi vault (.picopure), and ORD-1 data from HTTP mutation.
 static bool is_protected_sd_subpath(const char *rel) {
     if (!rel) return true;
     while (*rel == '/') rel++;
-    if (!rel[0]) return true;
-    if (rel[0] == '.') return true; // .picopure/* 等隐藏系统目录
-    if (strncasecmp(rel, "ReadingData", 11) == 0 && (rel[11] == '\0' || rel[11] == '/')) return true;
-    // 禁止直接删除或重命名顶级系统目录本身（允许操作其子项）
-    // Forbid deleting/renaming top-level root directories themselves (children remain manageable).
-    if (strcasecmp(rel, "Books") == 0 || strcasecmp(rel, "Fonts") == 0 ||
-        strcasecmp(rel, "Dicts") == 0 || strcasecmp(rel, "Lockscreen") == 0) {
+    char norm[256];
+    size_t n = strlen(rel);
+    while (n > 0 && rel[n - 1] == '/') n--;
+    if (n == 0 || n >= sizeof(norm)) return true;
+    memcpy(norm, rel, n);
+    norm[n] = '\0';
+
+    if (is_protected_write_dir(norm)) return true;
+    // 禁止直接删除或重命名顶级系统目录本身（允许操作其子项，已剥离首尾 '/' 防绕过）。
+    // Forbid deleting/renaming top-level root directories themselves (stripped of leading/trailing '/').
+    if (strcasecmp(norm, "Books") == 0 || strcasecmp(norm, "Fonts") == 0 ||
+        strcasecmp(norm, "Dicts") == 0 || strcasecmp(norm, "Lockscreen") == 0) {
         return true;
     }
     return false;
@@ -166,12 +197,15 @@ static int recv_small_body(httpd_req_t *req, char *buf, size_t cap) {
     size_t want = req->content_len;
     if (want == 0U || want >= cap) return -1;
     size_t got = 0;
+    int timeouts = 0;
     while (got < want) {
+        if (s_stopping) return -1;
         int r = httpd_req_recv(req, buf + got, want - got);
         if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            if (r == HTTPD_SOCK_ERR_TIMEOUT && !s_stopping && ++timeouts < 3) continue;
             return -1;
         }
+        timeouts = 0;
         got += (size_t)r;
     }
     buf[got] = '\0';
@@ -245,14 +279,22 @@ static bool send_json_status(httpd_req_t *req, const char *status, const char *j
     return true;
 }
 
+// POST 提前报错路径统一关闭长连接（Connection: close + 返回 ESP_FAIL），防止未读载荷引发 Keep-Alive 粘包。
+// Close TCP connection on early POST error responses so unread request bodies cannot desync Keep-Alive.
+static esp_err_t send_json_error_close(httpd_req_t *req, const char *status, const char *json_body) {
+    httpd_resp_set_hdr(req, "Connection", "close");
+    send_json_status(req, status, json_body);
+    return ESP_FAIL;
+}
+
 // 校验可选 6 位会话配对码（支持 X-Pico-Pin 请求头或 ?pin= 查询参数，连续错 3 次冷却 3 秒防爆破）。
 // Enforce optional 6-digit session PIN (header X-Pico-Pin or ?pin= query) with 3-attempt / 3s cooldown.
 static bool check_portal_pin(httpd_req_t *req) {
     if (!s_pin_required || !s_session_pin[0]) return true;
     uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
     if (s_pin_lockout_ms > now_ms) {
-        send_json_status(req, "429 Too Many Requests",
-                         "{\"error\":\"配对码尝试过于频繁，请 3 秒后重试\",\"pin_required\":true}");
+        (void)send_json_error_close(req, "429 Too Many Requests",
+                                    "{\"error\":\"配对码尝试过于频繁，请 3 秒后重试\",\"pin_required\":true}");
         return false;
     }
 
@@ -272,8 +314,8 @@ static bool check_portal_pin(httpd_req_t *req) {
         s_pin_lockout_ms = now_ms + 3000ULL;
         s_pin_fail_cnt   = 0;
     }
-    send_json_status(req, "401 Unauthorized",
-                     "{\"error\":\"需要 6 位配对码校验\",\"pin_required\":true}");
+    (void)send_json_error_close(req, "401 Unauthorized",
+                                "{\"error\":\"需要 6 位配对码校验\",\"pin_required\":true}");
     return false;
 }
 
@@ -537,7 +579,7 @@ static esp_err_t handle_api_list(httpd_req_t *req) {
 }
 
 static esp_err_t handle_api_upload(httpd_req_t *req) {
-    if (!check_portal_pin(req)) return ESP_OK;
+    if (!check_portal_pin(req)) return ESP_FAIL;
 
     char qbuf[768] = { 0 }, raw_dir[384] = "/Books", raw_name[384] = { 0 }, ov_str[8] = { 0 };
     char dec_dir[240] = "/Books", dec_name[240] = { 0 };
@@ -550,9 +592,12 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
     }
     const bool allow_overwrite = (ov_str[0] == '1');
 
+    // 禁止上传隐藏文件或写入 /.picopure 与根受保护目录；未读完请求体即报错时关闭连接。
+    // Reject hidden filenames and writes into /.picopure or protected paths; close socket on unread-body error.
     char base_dir[280];
-    if (!dec_name[0] || strchr(dec_name, '/') || strstr(dec_name, "..") ||
-        !sanitize_sd_subpath(dec_dir, base_dir, sizeof(base_dir))) {
+    if (!dec_name[0] || dec_name[0] == '.' || strchr(dec_name, '/') || strstr(dec_name, "..") ||
+        is_protected_write_dir(dec_dir) || !sanitize_sd_subpath(dec_dir, base_dir, sizeof(base_dir))) {
+        httpd_resp_set_hdr(req, "Connection", "close");
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad upload target");
         return ESP_FAIL;
     }
@@ -562,18 +607,18 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
     snprintf(final_path, sizeof(final_path), "%s/%s", base_dir, dec_name);
     snprintf(part_path, sizeof(part_path), "%s.part", final_path);
 
-    // 同名文件冲突保护：未显式传入 overwrite=1 时拒绝静默覆盖并返回 409 conflict。
-    // Overwrite conflict guard: return 409 conflict unless ?overwrite=1 is explicitly specified.
+    // 同名文件冲突保护：未显式传入 overwrite=1 时拒绝静默覆盖并返回 409 并关闭连接以防残留请求体走私。
+    // Overwrite conflict guard: return 409 and close connection (unread upload body) unless ?overwrite=1.
     struct stat exist_st;
     if (!allow_overwrite && stat(final_path, &exist_st) == 0) {
-        send_json_status(req, "409 Conflict",
-                         "{\"error\":\"同名文件已存在，请确认是否覆盖\",\"conflict\":true}");
-        return ESP_OK;
+        return send_json_error_close(req, "409 Conflict",
+                                     "{\"error\":\"同名文件已存在，请确认是否覆盖\",\"conflict\":true}");
     }
 
     const size_t buf_sz = 65536U;
     char *rx_buf = (char *)hal_psram_alloc(buf_sz);
     if (!rx_buf) {
+        httpd_resp_set_hdr(req, "Connection", "close");
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No PSRAM");
         return ESP_FAIL;
     }
@@ -581,6 +626,7 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
     FILE *fw = fopen(part_path, "wb");
     if (!fw) {
         hal_psram_free(rx_buf);
+        httpd_resp_set_hdr(req, "Connection", "close");
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD write failed");
         return ESP_FAIL;
     }
@@ -589,16 +635,24 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
     size_t  first_got = 0U;
     size_t remaining = req->content_len;
     size_t received_total = 0;
+    int timeouts = 0;
     while (remaining > 0) {
-        size_t to_recv = remaining > buf_sz ? buf_sz : remaining;
-        int ret = httpd_req_recv(req, rx_buf, to_recv);
-        if (ret <= 0) {
-            if (ret == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (s_stopping) {
             fclose(fw);
             unlink(part_path);
             hal_psram_free(rx_buf);
             return ESP_FAIL;
         }
+        size_t to_recv = remaining > buf_sz ? buf_sz : remaining;
+        int ret = httpd_req_recv(req, rx_buf, to_recv);
+        if (ret <= 0) {
+            if (ret == HTTPD_SOCK_ERR_TIMEOUT && !s_stopping && ++timeouts <= 3) continue;
+            fclose(fw);
+            unlink(part_path);
+            hal_psram_free(rx_buf);
+            return ESP_FAIL;
+        }
+        timeouts = 0;
         if (first_got < sizeof(first_bytes)) {
             size_t need = sizeof(first_bytes) - first_got;
             size_t take = ((size_t)ret < need) ? (size_t)ret : need;
@@ -609,6 +663,7 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
             fclose(fw);
             unlink(part_path);
             hal_psram_free(rx_buf);
+            httpd_resp_set_hdr(req, "Connection", "close");
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Disk full");
             return ESP_FAIL;
         }
@@ -621,8 +676,14 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
         touch_activity(msg);
     }
 
-    fclose(fw);
+    const bool write_ok = (fflush(fw) == 0 && !ferror(fw));
+    const bool close_ok = (fclose(fw) == 0);
     hal_psram_free(rx_buf);
+    if (!write_ok || !close_ok) {
+        unlink(part_path);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SD flush failed");
+        return ESP_FAIL;
+    }
 
     // 字体上传提交前魔数预检：拦截 WOFF/WOFF2/损坏文件，避免落盘进阅读器后崩溃或失效。
     // Pre-commit font magic check: reject WOFF/WOFF2/corrupt uploads into /Fonts before renaming.
@@ -649,9 +710,10 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
 }
 
 static esp_err_t handle_api_mkdir(httpd_req_t *req) {
-    if (!check_portal_pin(req)) return ESP_OK;
+    if (!check_portal_pin(req)) return ESP_FAIL;
     char body[384] = { 0 };
     if (recv_small_body(req, body, sizeof(body)) <= 0) {
+        httpd_resp_set_hdr(req, "Connection", "close");
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
         return ESP_FAIL;
     }
@@ -660,7 +722,7 @@ static esp_err_t handle_api_mkdir(httpd_req_t *req) {
     extract_json_field(body, "dir", dir, sizeof(dir));
     extract_json_field(body, "name", name, sizeof(name));
     if (!name[0] || name[0] == '.' || strchr(name, '/') || strstr(name, "..") ||
-        !sanitize_sd_subpath(dir, base, sizeof(base))) {
+        is_protected_write_dir(dir) || !sanitize_sd_subpath(dir, base, sizeof(base))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid folder");
         return ESP_FAIL;
     }
@@ -676,7 +738,7 @@ static esp_err_t handle_api_mkdir(httpd_req_t *req) {
 }
 
 static esp_err_t handle_api_rename(httpd_req_t *req) {
-    if (!check_portal_pin(req)) return ESP_OK;
+    if (!check_portal_pin(req)) return ESP_FAIL;
     char body[512] = { 0 };
     if (recv_small_body(req, body, sizeof(body)) <= 0) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
@@ -708,7 +770,7 @@ static esp_err_t handle_api_rename(httpd_req_t *req) {
 }
 
 static esp_err_t handle_api_delete(httpd_req_t *req) {
-    if (!check_portal_pin(req)) return ESP_OK;
+    if (!check_portal_pin(req)) return ESP_FAIL;
     char body[384] = { 0 };
     if (recv_small_body(req, body, sizeof(body)) <= 0) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
@@ -824,7 +886,7 @@ static esp_err_t handle_api_wifi_scan(httpd_req_t *req) {
 }
 
 static esp_err_t handle_api_wifi_config(httpd_req_t *req) {
-    if (!check_portal_pin(req)) return ESP_OK;
+    if (!check_portal_pin(req)) return ESP_FAIL;
     char body[512] = { 0 };
     if (recv_small_body(req, body, sizeof(body)) <= 0) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
@@ -861,7 +923,7 @@ static esp_err_t handle_api_wifi_config(httpd_req_t *req) {
 }
 
 static esp_err_t handle_api_wifi_delete(httpd_req_t *req) {
-    if (!check_portal_pin(req)) return ESP_OK;
+    if (!check_portal_pin(req)) return ESP_FAIL;
     char body[256] = { 0 };
     if (recv_small_body(req, body, sizeof(body)) <= 0) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad body");
@@ -928,8 +990,14 @@ static bool try_connect_candidate(const pp_wifi_cred_t *cred, const pp_wifi_cand
         if (now >= deadline) break;
 
         wifi_config_t sta_cfg = { 0 };
-        strncpy((char *)sta_cfg.sta.ssid, cred->ssid, sizeof(sta_cfg.sta.ssid) - 1);
-        strncpy((char *)sta_cfg.sta.password, cred->password, sizeof(sta_cfg.sta.password) - 1);
+        // 按精确字节长 memcpy 填充 SSID（上限 32B）与密码（上限 64B），不截断最后 1 字节。
+        // Copy exact lengths up to 32B SSID / 64B password without losing the last byte to NUL truncation.
+        size_t slen = strlen(cred->ssid);
+        if (slen > sizeof(sta_cfg.sta.ssid)) slen = sizeof(sta_cfg.sta.ssid);
+        memcpy(sta_cfg.sta.ssid, cred->ssid, slen);
+        size_t plen = strlen(cred->password);
+        if (plen > sizeof(sta_cfg.sta.password)) plen = sizeof(sta_cfg.sta.password);
+        memcpy(sta_cfg.sta.password, cred->password, plen);
         sta_cfg.sta.scan_method        = WIFI_ALL_CHANNEL_SCAN;
         sta_cfg.sta.sort_method        = WIFI_CONNECT_AP_BY_SIGNAL;
         sta_cfg.sta.threshold.authmode = cred->password[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
@@ -1010,7 +1078,7 @@ static esp_err_t handle_api_reading_data(httpd_req_t *req) {
 
 static esp_err_t handle_api_auth(httpd_req_t *req) {
     touch_activity(NULL);
-    if (!check_portal_pin(req)) return ESP_OK;
+    if (!check_portal_pin(req)) return ESP_FAIL;
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     char resp[64];
     snprintf(resp, sizeof(resp), "{\"ok\":true,\"pin_required\":%s}",
@@ -1024,8 +1092,7 @@ static esp_err_t handle_api_auth(httpd_req_t *req) {
 static esp_err_t handle_api_time(httpd_req_t *req) {
     char body[256] = { 0 };
     if (recv_small_body(req, body, sizeof(body)) <= 0) {
-        send_json_status(req, "400 Bad Request", "{\"error\":\"时间参数无效\"}");
-        return ESP_OK;
+        return send_json_error_close(req, "400 Bad Request", "{\"error\":\"时间参数无效\"}");
     }
     int64_t unix_sec = 0;
     int64_t tz_min   = 480;
@@ -1052,23 +1119,19 @@ static esp_err_t handle_api_time(httpd_req_t *req) {
 // 局域网流式固件 OTA 升级（含 <30% 低电门禁、0xE9 魔数预检、可选 X-Pico-SHA256 端到端校验与回滚保护）。
 // Streaming LAN OTA update with <30% battery gate, 0xE9 magic check, optional X-Pico-SHA256 & rollback protection.
 static esp_err_t handle_api_ota(httpd_req_t *req) {
-    if (!check_portal_pin(req)) return ESP_OK;
+    if (!check_portal_pin(req)) return ESP_FAIL;
 
     hal_pmu_status_t pmu;
-    if (hal_pmu_get_status(&pmu) && !pmu.is_charging &&
-        pmu.battery_percent > 0 && pmu.battery_percent < 30U) {
-        send_json_status(req, "400 Bad Request", "{\"error\":\"电量低于 30%，请连接充电器后升级\"}");
-        return ESP_OK;
+    if (hal_pmu_get_status(&pmu) && !pmu.is_charging && pmu.battery_percent < 30U) {
+        return send_json_error_close(req, "400 Bad Request", "{\"error\":\"电量低于 30%，请连接充电器后升级\"}");
     }
 
     const esp_partition_t *update_part = esp_ota_get_next_update_partition(NULL);
     if (!update_part) {
-        send_json_status(req, "500 Internal Server Error", "{\"error\":\"无可用 OTA 备用分区\"}");
-        return ESP_OK;
+        return send_json_error_close(req, "500 Internal Server Error", "{\"error\":\"无可用 OTA 备用分区\"}");
     }
     if (req->content_len <= 32U || (uint64_t)req->content_len > (uint64_t)update_part->size) {
-        send_json_status(req, "400 Bad Request", "{\"error\":\"固件大小非法或超出备用分区上限（需单槽 app .bin）\"}");
-        return ESP_OK;
+        return send_json_error_close(req, "400 Bad Request", "{\"error\":\"固件大小非法或超出备用分区上限（需单槽 app .bin）\"}");
     }
 
     bool    has_sha = false;
@@ -1076,8 +1139,7 @@ static esp_err_t handle_api_ota(httpd_req_t *req) {
     char    sha_hdr[80] = { 0 };
     if (httpd_req_get_hdr_value_str(req, "X-Pico-SHA256", sha_hdr, sizeof(sha_hdr)) == ESP_OK && sha_hdr[0]) {
         if (!parse_hex_sha256(sha_hdr, expect_sha)) {
-            send_json_status(req, "400 Bad Request", "{\"error\":\"X-Pico-SHA256 格式无效（须为 64 位十六进制）\"}");
-            return ESP_OK;
+            return send_json_error_close(req, "400 Bad Request", "{\"error\":\"X-Pico-SHA256 格式无效（须为 64 位十六进制）\"}");
         }
         has_sha = true;
     }
@@ -1085,8 +1147,7 @@ static esp_err_t handle_api_ota(httpd_req_t *req) {
     const size_t chunk_sz = 32768U;
     uint8_t *buf = (uint8_t *)hal_psram_alloc(chunk_sz);
     if (!buf) {
-        send_json_status(req, "500 Internal Server Error", "{\"error\":\"PSRAM 内存不足\"}");
-        return ESP_OK;
+        return send_json_error_close(req, "500 Internal Server Error", "{\"error\":\"PSRAM 内存不足\"}");
     }
 
     esp_ota_handle_t ota_hdl = 0;
@@ -1096,25 +1157,30 @@ static esp_err_t handle_api_ota(httpd_req_t *req) {
 
     size_t remaining = req->content_len;
     size_t received  = 0;
+    int timeouts = 0;
     while (remaining > 0U) {
-        size_t want = remaining > chunk_sz ? chunk_sz : remaining;
-        int ret = httpd_req_recv(req, (char *)buf, want);
-        if (ret <= 0) {
-            if (ret == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (s_stopping) {
             if (ota_begun) (void)esp_ota_abort(ota_hdl);
             hal_psram_free(buf);
             return ESP_FAIL;
         }
+        size_t want = remaining > chunk_sz ? chunk_sz : remaining;
+        int ret = httpd_req_recv(req, (char *)buf, want);
+        if (ret <= 0) {
+            if (ret == HTTPD_SOCK_ERR_TIMEOUT && !s_stopping && ++timeouts < 3) continue;
+            if (ota_begun) (void)esp_ota_abort(ota_hdl);
+            hal_psram_free(buf);
+            return ESP_FAIL;
+        }
+        timeouts = 0;
         if (!ota_begun) {
             if (buf[0] != 0xE9U) {
                 hal_psram_free(buf);
-                send_json_status(req, "400 Bad Request", "{\"error\":\"镜像魔数无效（请上传单槽 app 固件 .bin）\"}");
-                return ESP_OK;
+                return send_json_error_close(req, "400 Bad Request", "{\"error\":\"镜像魔数无效（请上传单槽 app 固件 .bin）\"}");
             }
             if (esp_ota_begin(update_part, OTA_WITH_SEQUENTIAL_WRITES, &ota_hdl) != ESP_OK) {
                 hal_psram_free(buf);
-                send_json_status(req, "500 Internal Server Error", "{\"error\":\"初始化 OTA 槽位失败\"}");
-                return ESP_OK;
+                return send_json_error_close(req, "500 Internal Server Error", "{\"error\":\"初始化 OTA 槽位失败\"}");
             }
             ota_begun = true;
         }
@@ -1122,8 +1188,7 @@ static esp_err_t handle_api_ota(httpd_req_t *req) {
         if (esp_ota_write(ota_hdl, buf, (size_t)ret) != ESP_OK) {
             (void)esp_ota_abort(ota_hdl);
             hal_psram_free(buf);
-            send_json_status(req, "500 Internal Server Error", "{\"error\":\"写入备用 OTA 分区失败\"}");
-            return ESP_OK;
+            return send_json_error_close(req, "500 Internal Server Error", "{\"error\":\"写入备用 OTA 分区失败\"}");
         }
         remaining -= (size_t)ret;
         received  += (size_t)ret;
@@ -1171,14 +1236,40 @@ static void sanitize_clip_filename(const char *title, char *out_name, size_t cap
         o = plen;
     }
     size_t added = 0;
-    for (size_t i = 0; title && title[i] && o + 6U < cap && added < 48U; ++i) {
+    // 按完整 UTF-8 码点复制，截断 48 字节上限时严守字符边界，防止半个汉字令 FATFS 返回 EINVAL。
+    // Copy complete UTF-8 sequences only so the 48-byte limit never splits a multibyte CJK glyph.
+    for (size_t i = 0; title && title[i]; ) {
         unsigned char c = (unsigned char)title[i];
-        if (c < 0x20U || c == '/' || c == '\\' || c == ':' || c == '*' ||
-            c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+        size_t seq_len = 1U;
+        if (c < 0x80U) {
+            seq_len = 1U;
+            if (c < 0x20U || c == '/' || c == '\\' || c == ':' || c == '*' ||
+                c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+                i++;
+                continue;
+            }
+        } else if ((c & 0xE0U) == 0xC0U && ((unsigned char)title[i + 1] & 0xC0U) == 0x80U) {
+            seq_len = 2U;
+        } else if ((c & 0xF0U) == 0xE0U &&
+                   ((unsigned char)title[i + 1] & 0xC0U) == 0x80U &&
+                   ((unsigned char)title[i + 2] & 0xC0U) == 0x80U) {
+            seq_len = 3U;
+        } else if ((c & 0xF8U) == 0xF0U &&
+                   ((unsigned char)title[i + 1] & 0xC0U) == 0x80U &&
+                   ((unsigned char)title[i + 2] & 0xC0U) == 0x80U &&
+                   ((unsigned char)title[i + 3] & 0xC0U) == 0x80U) {
+            seq_len = 4U;
+        } else {
+            i++;
             continue;
         }
-        out_name[o++] = (char)c;
-        added++;
+        if (added + seq_len > 48U || o + seq_len + 6U >= cap) {
+            break;
+        }
+        memcpy(out_name + o, title + i, seq_len);
+        o += seq_len;
+        added += seq_len;
+        i += seq_len;
     }
     if (added == 0U) {
         uint32_t ts = (uint32_t)(esp_timer_get_time() / 1000000LL);
@@ -1225,30 +1316,33 @@ static esp_err_t handle_api_webclip_options(httpd_req_t *req) {
 // Lightweight web-clipper: accept JSON or form-encoded article text (up to 256 KB) into /sdcard/Books/.
 static esp_err_t handle_api_webclip(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    if (!check_portal_pin(req)) return ESP_OK;
+    if (!check_portal_pin(req)) return ESP_FAIL;
     if (!hal_storage_is_mounted()) {
-        send_json_status(req, "500 Internal Server Error", "{\"error\":\"TF 卡未挂载，无法保存剪藏\"}");
-        return ESP_OK;
+        return send_json_error_close(req, "500 Internal Server Error", "{\"error\":\"TF 卡未挂载，无法保存剪藏\"}");
     }
     const size_t max_body = 262144U;
     if (req->content_len == 0U || req->content_len > max_body) {
-        send_json_status(req, "400 Bad Request", "{\"error\":\"剪藏正文为空或超过 256 KB 上限\"}");
-        return ESP_OK;
+        return send_json_error_close(req, "400 Bad Request", "{\"error\":\"剪藏正文为空或超过 256 KB 上限\"}");
     }
 
     char *body = (char *)hal_psram_alloc(req->content_len + 1U);
     if (!body) {
-        send_json_status(req, "500 Internal Server Error", "{\"error\":\"PSRAM 内存不足\"}");
-        return ESP_OK;
+        return send_json_error_close(req, "500 Internal Server Error", "{\"error\":\"PSRAM 内存不足\"}");
     }
     size_t got = 0;
+    int timeouts = 0;
     while (got < req->content_len) {
-        int r = httpd_req_recv(req, body + got, req->content_len - got);
-        if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (s_stopping) {
             hal_psram_free(body);
             return ESP_FAIL;
         }
+        int r = httpd_req_recv(req, body + got, req->content_len - got);
+        if (r <= 0) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT && !s_stopping && ++timeouts < 3) continue;
+            hal_psram_free(body);
+            return ESP_FAIL;
+        }
+        timeouts = 0;
         got += (size_t)r;
     }
     body[got] = '\0';
@@ -1420,15 +1514,15 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
     if (!s_sta_netif) s_sta_netif = esp_netif_create_default_wifi_sta();
     if (!s_ap_netif)  s_ap_netif  = esp_netif_create_default_wifi_ap();
 
+    s_stopping        = false;
     s_cached_scan_cnt = 0;
     s_active_ssid[0]  = '\0';
     s_sta_ip[0]       = '\0';
     s_portal_is_sta   = false;
     s_pin_fail_cnt    = 0;
     s_pin_lockout_ms  = 0;
-    uint32_t rnd_pin  = esp_random() % 1000000U;
-    snprintf(s_session_pin, sizeof(s_session_pin), "%06lu", (unsigned long)rnd_pin);
-    load_wifi_credentials(&s_wifi_store);
+    s_session_pin[0]  = '\0';
+    pp_wifi_store_init(&s_wifi_store);
 
     wifi_init_config_t wcfg = WIFI_INIT_CONFIG_DEFAULT();
     if (esp_wifi_init(&wcfg) != ESP_OK) return false;
@@ -1436,9 +1530,12 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
     (void)esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_cb, NULL);
     (void)esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_cb, NULL);
 
-    // 1. 先按规范等待 WIFI_EVENT_STA_START，再执行一次 2.4GHz 主动扫描（缓存给网页点选，并按信号择优直连）！
-    // 1. Wait for WIFI_EVENT_STA_START, run one 2.4GHz active scan (cached for portal UI), then join best match.
+    // 1. 先按规范启动 Wi-Fi 射频（激活 ESP32-S3 硬件 TRNG 熵源）再生成会话 PIN 与迁移/回填 wifi.enc，
+    //    随后执行一次 2.4GHz 主动扫描并按信号择优直连！
+    // 1. Start Wi-Fi RF first (enabling hardware TRNG entropy) before generating PIN / sealing wifi.enc,
+    //    then run one 2.4GHz active scan and join the strongest matching saved network.
     bool connected_sta = false;
+    bool creds_loaded  = false;
     int  cand_count    = 0;
     xEventGroupClearBits(s_wifi_evg, WIFI_STA_STARTED_BIT | WIFI_STA_CONNECTED_BIT |
                                      WIFI_STA_DISCONN_BIT | WIFI_SCAN_DONE_BIT);
@@ -1446,6 +1543,12 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
     if (esp_wifi_start() == ESP_OK) {
         EventBits_t st = xEventGroupWaitBits(s_wifi_evg, WIFI_STA_STARTED_BIT,
                                              pdTRUE, pdFALSE, pdMS_TO_TICKS(2000));
+        // RF 硬件熵源已就绪：生成真随机 6 位配对码并加载/迁移加密凭证库。
+        // Hardware RF entropy is now active: generate session PIN and load/migrate encrypted vault.
+        uint32_t rnd_pin = esp_random() % 1000000U;
+        snprintf(s_session_pin, sizeof(s_session_pin), "%06lu", (unsigned long)rnd_pin);
+        load_wifi_credentials(&s_wifi_store);
+        creds_loaded = true;
         if (st & WIFI_STA_STARTED_BIT) {
             bool scan_ok = run_24g_scan_and_cache();
             if (s_wifi_store.count > 0U && s_cached_scan_cnt > 0) {
@@ -1519,6 +1622,12 @@ bool pp_portal_impl_start(char *out_ssid, size_t ssid_cap,
             (void)esp_wifi_deinit();
             return false;
         }
+        if (!creds_loaded) {
+            uint32_t rnd_pin = esp_random() % 1000000U;
+            snprintf(s_session_pin, sizeof(s_session_pin), "%06lu", (unsigned long)rnd_pin);
+            load_wifi_credentials(&s_wifi_store);
+            creds_loaded = true;
+        }
         s_portal_is_sta = false;
         snprintf(s_active_ssid, sizeof(s_active_ssid), "%s", ap_ssid);
         if (out_ssid) snprintf(out_ssid, ssid_cap, "%s", ap_ssid);
@@ -1581,6 +1690,9 @@ bool pp_portal_impl_poll(uint32_t *out_idle_remain_sec, char *out_status, size_t
 
 void pp_portal_impl_stop(void) {
     if (!s_portal_up) return;
+    // 先置位全局停止标志，令阻塞中的 httpd_req_recv 循环快速退出，防止 httpd_stop() 死锁。
+    // Signal stopping before httpd_stop() so any active httpd_req_recv loop aborts promptly without deadlock.
+    s_stopping = true;
     stop_mdns_service();
     if (s_httpd) {
         (void)httpd_stop(s_httpd);

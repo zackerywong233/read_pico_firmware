@@ -42,6 +42,8 @@ struct sy7636a_dev_t {
     esp_err_t (*en_fn)(bool on);
     esp_err_t (*vcom_en_fn)(bool on);
     int (*pgood_fn)(void);
+    void (*i2c_lock_fn)(void);
+    void (*i2c_unlock_fn)(void);
     uint16_t en_settle_ms;
     uint16_t pgood_timeout_ms;
     uint16_t poweroff_hold_ms;
@@ -112,15 +114,24 @@ static sy7636a_vldo_t unpack_vldo(uint8_t reg) {
 
 static esp_err_t write_reg(sy7636a_handle_t h, uint8_t reg, uint8_t value) {
     uint8_t data[2] = { reg, value };
-    return i2c_master_transmit(h->dev, data, sizeof(data), I2C_TIMEOUT_MS);
+    // 仅在单次 I2C 传输期间持锁，绝不在 poweroff_hold_ms 延时期间占锁阻塞触控/按键。
+    // Lock I2C strictly around individual register transfers, never across poweroff_hold_ms delays.
+    if (h->i2c_lock_fn) h->i2c_lock_fn();
+    esp_err_t err = i2c_master_transmit(h->dev, data, sizeof(data), I2C_TIMEOUT_MS);
+    if (h->i2c_unlock_fn) h->i2c_unlock_fn();
+    return err;
 }
 
 static esp_err_t read_reg(sy7636a_handle_t h, uint8_t reg, uint8_t* value) {
     // 手册要求先 STOP 再读，不能 Repeated START。
     // / Datasheet requires STOP then read; Repeated START is not allowed.
+    if (h->i2c_lock_fn) h->i2c_lock_fn();
     esp_err_t err = i2c_master_transmit(h->dev, &reg, 1, I2C_TIMEOUT_MS);
-    if (err != ESP_OK) return err;
-    return i2c_master_receive(h->dev, value, 1, I2C_TIMEOUT_MS);
+    if (err == ESP_OK) {
+        err = i2c_master_receive(h->dev, value, 1, I2C_TIMEOUT_MS);
+    }
+    if (h->i2c_unlock_fn) h->i2c_unlock_fn();
+    return err;
 }
 
 static esp_err_t read_reg_retry(sy7636a_handle_t h, uint8_t reg, uint8_t* value) {
@@ -235,6 +246,8 @@ esp_err_t sy7636a_init(i2c_master_bus_handle_t bus_handle, const sy7636a_config_
     h->en_fn = config->en_fn;
     h->vcom_en_fn = config->vcom_en_fn;
     h->pgood_fn = config->pgood_fn;
+    h->i2c_lock_fn = config->i2c_lock_fn;
+    h->i2c_unlock_fn = config->i2c_unlock_fn;
     h->en_settle_ms = config->en_settle_ms ? config->en_settle_ms : 20;
     h->pgood_timeout_ms = config->pgood_timeout_ms ? config->pgood_timeout_ms : 300;
     h->poweroff_hold_ms = config->poweroff_hold_ms ? config->poweroff_hold_ms : 500;

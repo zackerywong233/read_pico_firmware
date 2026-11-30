@@ -499,6 +499,8 @@ static void board_init(uint32_t epd_row_width) {
     sy.en_fn = board_sy_en;
     sy.vcom_en_fn = board_sy_vcom_en;
     sy.pgood_fn = board_sy_pgood;
+    sy.i2c_lock_fn = read_pico_i2c_lock;
+    sy.i2c_unlock_fn = read_pico_i2c_unlock;
     ESP_ERROR_CHECK(sy7636a_init(s_i2c_bus, &sy, &s_sy));
 
     const EpdDisplay_t* display = epd_get_display();

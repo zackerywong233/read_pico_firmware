@@ -33,9 +33,11 @@
 #include "esp_heap_caps.h"
 #include "esp_littlefs.h"
 #include "esp_log.h"
+#include "esp_pm.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -70,6 +72,12 @@ static int                        s_pclk_mhz    = 18;
 static bool                       s_fast_scan_disabled = false;
 static int                        s_cached_temp_c      = 25;
 static uint64_t                   s_cached_temp_ms     = 0;
+static uint64_t                   s_last_pmu_time_ms   = 0;
+#if CONFIG_PM_ENABLE
+static esp_pm_lock_handle_t       s_pm_cpu_lock        = NULL;
+static bool                       s_pm_wifi_held       = false;
+static bool                       s_pm_msc_held        = false;
+#endif
 static bool                       s_sd_mounted  = false;
 static bool                       s_panel_cleared_since_boot = false;
 static volatile bool              s_dark_mode   = false;
@@ -93,6 +101,18 @@ static inline void board_i2c_lock(void) {
 
 static inline void board_i2c_unlock(void) {
     read_pico_i2c_unlock();
+}
+
+static inline void pm_cpu_lock_acquire(void) {
+#if CONFIG_PM_ENABLE
+    if (s_pm_cpu_lock) (void)esp_pm_lock_acquire(s_pm_cpu_lock);
+#endif
+}
+
+static inline void pm_cpu_lock_release(void) {
+#if CONFIG_PM_ENABLE
+    if (s_pm_cpu_lock) (void)esp_pm_lock_release(s_pm_cpu_lock);
+#endif
 }
 
 static void pause_input_subsystem(void) {
@@ -193,6 +213,12 @@ static void show_partition_mount_fault(int fault_code) {
 bool pp_board_bind_hardware(read_pico_handle_t *hw, int16_t calibrated_vcom_mv) {
     s_hw      = hw;
     s_vcom_mv = calibrated_vcom_mv;
+
+#if CONFIG_PM_ENABLE
+    if (!s_pm_cpu_lock) {
+        (void)esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "pp_busy", &s_pm_cpu_lock);
+    }
+#endif
 
     if (!hal_display_init(calibrated_vcom_mv)) {
         return false;
@@ -505,10 +531,11 @@ void hal_display_commit_frame(epd_refresh_mode_t mode) {
     read_pico_epd_use_scan(use_fast_scan ? READ_PICO_EPD_SCAN_FAST : READ_PICO_EPD_SCAN_FULL);
     epd_lcd_set_prefill_lines(use_fast_scan ? 64 : 32);
 
-    // 仅在 SY7636A I2C 上电与读温瞬间持锁，随后放锁让触控任务在 DMA 刷屏期间继续响应快点！
-    // Lock I2C only during SY7636A power-on & temp read so touch capture stays live during EPD DMA scan!
-    board_i2c_lock();
+    // SY7636A 底层单次 I2C 传输已内置短锁，此处无需外层长锁以免阻塞触控/电源键轮询。
+    // SY7636A protects each I2C transfer internally; avoid outer locking across delays so touch stays live.
+    pm_cpu_lock_acquire();
     epd_poweron_safe_locked();
+    board_i2c_lock();
     int temp_c = read_ambient_temp_cached_locked();
     board_i2c_unlock();
 
@@ -547,11 +574,10 @@ void hal_display_commit_frame(epd_refresh_mode_t mode) {
         }
     }
 
-    // 红线 2：每次刷屏完成后立即拉低 SY7636A 高压供电，杜绝电泳极化损伤与静态漏电！
-    // Hardware Red Line 2: Immediately shut down SY7636A HV rails right after scan!
-    board_i2c_lock();
+    pm_cpu_lock_release();
+    // 红线 2：每次刷屏完成后立即拉低 SY7636A 高压供电（且 500ms 放电等待期不持全局 I2C 锁）！
+    // Hardware Red Line 2: Power off SY7636A HV rails right after scan without holding I2C lock during 500ms hold!
     epd_poweroff();
-    board_i2c_unlock();
     s_dirty.has_dirty = false;
 }
 
@@ -567,8 +593,9 @@ void hal_display_commit_wake_hint(void) {
     const bool use_fast_scan = (!cold_wake && !s_fast_scan_disabled);
     read_pico_epd_use_scan(use_fast_scan ? READ_PICO_EPD_SCAN_FAST : READ_PICO_EPD_SCAN_FULL);
     epd_lcd_set_prefill_lines(use_fast_scan ? 64 : 32);
-    board_i2c_lock();
+    pm_cpu_lock_acquire();
     epd_poweron_safe_locked();
+    board_i2c_lock();
     int temp_c = read_ambient_temp_cached_locked();
     board_i2c_unlock();
 
@@ -585,9 +612,8 @@ void hal_display_commit_wake_hint(void) {
         epd_lcd_set_prefill_lines(32);
         (void)epd_hl_update_area_full(&s_hw->hl, MODE_GC16, temp_c, phys_area);
     }
-    board_i2c_lock();
+    pm_cpu_lock_release();
     epd_poweroff();
-    board_i2c_unlock();
     s_dirty.has_dirty = false;
 }
 
@@ -606,8 +632,9 @@ void hal_display_commit_boot_anim_frame(void) {
     read_pico_epd_use_scan(use_fast_scan ? READ_PICO_EPD_SCAN_FAST : READ_PICO_EPD_SCAN_FULL);
     epd_lcd_set_prefill_lines(use_fast_scan ? 64 : 32);
 
-    board_i2c_lock();
+    pm_cpu_lock_acquire();
     epd_poweron_safe_locked();
+    board_i2c_lock();
     int temp_c = read_ambient_temp_cached_locked();
     board_i2c_unlock();
 
@@ -619,9 +646,8 @@ void hal_display_commit_boot_anim_frame(void) {
     }
     epd_hl_waveform(&s_hw->hl, s_gray8_mode ? &E0470_GRAY8_WAVEFORM : &E0470_WAVEFORM);
 
-    board_i2c_lock();
+    pm_cpu_lock_release();
     epd_poweroff();
-    board_i2c_unlock();
     s_dirty.has_dirty = false;
 }
 
@@ -919,27 +945,33 @@ static void start_input_subsystem(void) {
     if (!s_input_queue) {
         s_input_queue = xQueueCreate(1, sizeof(hal_input_event_t));
     }
-    if (!s_hw || !s_hw->touch_ready || !s_hw->touch) return;
+    // 即使触控芯片异常，只要 PMU 就绪仍需拉起输入监控任务，保障实体电源键休眠/关机不失效。
+    // Start input_monitor_task whenever either touch or PMU is ready so the physical Power key always works.
+    if (!s_hw || (!s_hw->touch_ready && !s_hw->pmu_ready)) return;
 
-    // 冷启动显式启用动态报点模式（0xFE00），防止模组自动进低频扫描导致首次轻触漏点。
-    // Explicitly enable dynamic report mode (0xFE00) at cold boot to prevent missed first taps.
-    board_i2c_lock();
-    (void)cst836u_set_mode(s_hw->touch, CST836U_MODE_NORMAL);
-    board_i2c_unlock();
+    if (s_hw->touch_ready && s_hw->touch) {
+        // 冷启动显式启用动态报点模式（0xFE00），防止模组自动进低频扫描导致首次轻触漏点。
+        // Explicitly enable dynamic report mode (0xFE00) at cold boot to prevent missed first taps.
+        board_i2c_lock();
+        (void)cst836u_set_mode(s_hw->touch, CST836U_MODE_NORMAL);
+        board_i2c_unlock();
+    }
 
     if (!s_input_task) {
         (void)xTaskCreate(input_monitor_task, "pp_input", 3072, NULL, 6, &s_input_task);
     }
 
-    s_touch_irq_gpio = cst836u_int_gpio(s_hw->touch);
-    if (s_touch_irq_gpio != GPIO_NUM_NC && !s_touch_irq_ready) {
-        (void)gpio_set_intr_type(s_touch_irq_gpio, GPIO_INTR_NEGEDGE);
-        esp_err_t isr_err = gpio_install_isr_service(0);
-        if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
-            if (gpio_isr_handler_add(s_touch_irq_gpio, touch_int_isr_handler, NULL) == ESP_OK) {
-                (void)gpio_intr_enable(s_touch_irq_gpio);
-                s_touch_irq_ready = true;
-                ESP_LOGI(TAG, "CST836U INT IRQ enabled on GPIO%d", (int)s_touch_irq_gpio);
+    if (s_hw->touch_ready && s_hw->touch) {
+        s_touch_irq_gpio = cst836u_int_gpio(s_hw->touch);
+        if (s_touch_irq_gpio != GPIO_NUM_NC && !s_touch_irq_ready) {
+            (void)gpio_set_intr_type(s_touch_irq_gpio, GPIO_INTR_NEGEDGE);
+            esp_err_t isr_err = gpio_install_isr_service(0);
+            if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
+                if (gpio_isr_handler_add(s_touch_irq_gpio, touch_int_isr_handler, NULL) == ESP_OK) {
+                    (void)gpio_intr_enable(s_touch_irq_gpio);
+                    s_touch_irq_ready = true;
+                    ESP_LOGI(TAG, "CST836U INT IRQ enabled on GPIO%d", (int)s_touch_irq_gpio);
+                }
             }
         }
     }
@@ -1022,9 +1054,15 @@ bool hal_storage_mount(const char *mount_point) {
 }
 
 void hal_storage_unmount(void) {
-    board_i2c_lock();
-    (void)read_pico_sd_sync();
-    board_i2c_unlock();
+    // 若后台 SD 探测尚未结束，循环退避等待脱离 ESP_ERR_NOT_FINISHED 再卸载，防止休眠/断电磁盘竞态。
+    // Retry read_pico_sd_sync() while async probe reports ESP_ERR_NOT_FINISHED to prevent sleep/cutoff races.
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        board_i2c_lock();
+        esp_err_t err = read_pico_sd_sync();
+        board_i2c_unlock();
+        if (err != ESP_ERR_NOT_FINISHED) break;
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
     s_sd_mounted = false;
 }
 
@@ -1068,6 +1106,12 @@ uint32_t hal_storage_free_mb(void) {
 
 bool hal_usb_msc_start(void) {
     if (pp_msc_impl_start()) {
+#if CONFIG_PM_ENABLE
+        if (!s_pm_msc_held) {
+            pm_cpu_lock_acquire();
+            s_pm_msc_held = true;
+        }
+#endif
         s_sd_mounted = false;
         return true;
     }
@@ -1077,13 +1121,31 @@ bool hal_usb_msc_start(void) {
     (void)hal_storage_mount("/sdcard");
     return false;
 }
-void hal_usb_msc_stop(void)   { pp_msc_impl_stop(); (void)hal_storage_mount("/sdcard"); }
+void hal_usb_msc_stop(void) {
+    pp_msc_impl_stop();
+#if CONFIG_PM_ENABLE
+    if (s_pm_msc_held) {
+        pm_cpu_lock_release();
+        s_pm_msc_held = false;
+    }
+#endif
+    (void)hal_storage_mount("/sdcard");
+}
 
 bool hal_wifi_portal_start(char *out_ssid, size_t ssid_cap,
                            char *out_pwd, size_t pwd_cap,
                            char *out_url, size_t url_cap,
                            bool *out_is_sta) {
-    return pp_portal_impl_start(out_ssid, ssid_cap, out_pwd, pwd_cap, out_url, url_cap, out_is_sta);
+    if (pp_portal_impl_start(out_ssid, ssid_cap, out_pwd, pwd_cap, out_url, url_cap, out_is_sta)) {
+#if CONFIG_PM_ENABLE
+        if (!s_pm_wifi_held) {
+            pm_cpu_lock_acquire();
+            s_pm_wifi_held = true;
+        }
+#endif
+        return true;
+    }
+    return false;
 }
 
 bool hal_wifi_portal_poll(uint32_t *out_idle_remain_sec, char *out_status, size_t status_cap) {
@@ -1092,6 +1154,12 @@ bool hal_wifi_portal_poll(uint32_t *out_idle_remain_sec, char *out_status, size_
 
 void hal_wifi_portal_stop(void) {
     pp_portal_impl_stop();
+#if CONFIG_PM_ENABLE
+    if (s_pm_wifi_held) {
+        pm_cpu_lock_release();
+        s_pm_wifi_held = false;
+    }
+#endif
 }
 
 void hal_wifi_portal_set_pin_required(bool required) {
@@ -1113,7 +1181,7 @@ bool hal_pmu_get_status(hal_pmu_status_t *out_status) {
     if (!out_status) return false;
     memset(out_status, 0, sizeof(*out_status));
     out_status->vcom_mv        = s_vcom_mv;
-    out_status->ambient_temp_c = 25;
+    out_status->ambient_temp_c = (int8_t)s_cached_temp_c;
 
     if (!s_hw || !s_hw->pmu_ready) {
         out_status->battery_percent = 100;
@@ -1121,8 +1189,16 @@ bool hal_pmu_get_status(hal_pmu_status_t *out_status) {
         return false;
     }
 
+    uint64_t now = hal_uptime_ms();
     board_i2c_lock();
     (void)read_pico_pmu_poll();
+    // 定期（每 5 秒或唤醒后首次）主动拉取 CW32L010 RTC 时间，防止时钟与 ORD-1 日期冻结。
+    // Periodically fetch fresh CW32L010 RTC time (>=5s or post-wake) so clock & ORD-1 dates advance live.
+    if (s_last_pmu_time_ms == 0 || now < s_last_pmu_time_ms || (now - s_last_pmu_time_ms) >= 5000ULL) {
+        if (read_pico_pmu_cmd(PMU_CMD_TIME_GET, NULL, 0) == ESP_OK) {
+            s_last_pmu_time_ms = now ? now : 1ULL;
+        }
+    }
     const pmu_snapshot_t *snap = read_pico_pmu_get();
     pmu_snapshot_t snap_copy = { 0 };
     bool have_snap = (snap != NULL);
@@ -1247,8 +1323,8 @@ void hal_pmu_enter_sleep_ex(hal_sleep_mode_t mode, uint32_t hybrid_timeout_sec) 
     pause_input_subsystem();
 
     // 1. 彻底关闭高压轨、卸载 SD 卡并停掉加速度计。
-    board_i2c_lock();
     epd_poweroff();
+    board_i2c_lock();
     if (s_hw->sensor) read_pico_sensor_sleep(s_hw->sensor);
 
     // 2. 将 CST836U 电容触控芯片置入 DEEPSLEEP (Hibernate)，彻底杜绝放入口袋/背包误触唤醒！
@@ -1350,7 +1426,8 @@ void hal_pmu_enter_sleep_ex(hal_sleep_mode_t mode, uint32_t hybrid_timeout_sec) 
     (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
     gpio_wakeup_disable((gpio_num_t)READ_PICO_IOE_INT_GPIO);
     (void)read_pico_ioe_wake();
-    s_epd_just_woke = true;
+    s_epd_just_woke    = true;
+    s_last_pmu_time_ms = 0; // 浅睡唤醒后首次查询立即刷新 CW32L010 RTC / Force immediate RTC sync post-wake
     hal_pmu_set_wake_led(true);
     // 等待唤醒电源键松开并排空抬手事件，避免松手产生的 KEY_SHORT 在唤醒后立刻再次触发锁屏。
     // Wait for wake key release and drain events so release KEY_SHORT cannot bounce right back into sleep.
@@ -1401,8 +1478,8 @@ void hal_pmu_enter_deep_sleep(void) {
 
 void hal_pmu_power_off(void) {
     pause_input_subsystem();
-    board_i2c_lock();
     epd_poweroff();
+    board_i2c_lock();
     if (s_hw && s_hw->touch) {
         (void)cst836u_set_mode(s_hw->touch, CST836U_MODE_DEEPSLEEP);
     }

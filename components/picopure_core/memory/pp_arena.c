@@ -31,6 +31,12 @@ static uint8_t *s_backing_block = NULL;
 
 bool pp_arenas_init(pp_psram_arenas_t *out) {
     if (!out) return false;
+    // 若重复初始化，先释放旧的后备内存块防止泄漏。
+    // Release any prior backing block on re-initialization to prevent memory leaks.
+    if (s_backing_block) {
+        hal_psram_free(s_backing_block);
+        s_backing_block = NULL;
+    }
     memset(out, 0, sizeof(*out));
 
     const size_t total = PP_FONT_STREAM_BYTES + PP_GLYPH_LRU_BYTES +

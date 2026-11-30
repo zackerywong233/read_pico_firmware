@@ -547,7 +547,10 @@ int pp_wifi_match_and_rank(const pp_wifi_store_t *store,
     }
 
     int n_saved = store->count > PP_WIFI_MAX_SAVED ? (int)PP_WIFI_MAX_SAVED : (int)store->count;
-    int cand_n = 0;
+    // 先收集全部命中的已保存网络并按信号与活跃度完整排序，再截断前 max_cands 条，避免丢弃高信号候选。
+    // Collect all matched saved networks, rank them completely by RSSI & recency, then truncate to max_cands.
+    pp_wifi_candidate_t all_cands[PP_WIFI_MAX_SAVED];
+    int all_n = 0;
     for (int ci = 0; ci < n_saved; ++ci) {
         if (!store->items[ci].ssid[0]) continue;
         int best_si = -1;
@@ -559,36 +562,41 @@ int pp_wifi_match_and_rank(const pp_wifi_store_t *store,
                 }
             }
         }
-        if (best_si >= 0 && cand_n < max_cands) {
-            out_cands[cand_n].cred_index = ci;
-            out_cands[cand_n].scan_index = best_si;
-            out_cands[cand_n].rssi       = scans[best_si].rssi;
-            out_cands[cand_n].channel    = scans[best_si].channel;
-            memcpy(out_cands[cand_n].bssid, scans[best_si].bssid, 6U);
-            cand_n++;
+        if (best_si >= 0) {
+            all_cands[all_n].cred_index = ci;
+            all_cands[all_n].scan_index = best_si;
+            all_cands[all_n].rssi       = scans[best_si].rssi;
+            all_cands[all_n].channel    = scans[best_si].channel;
+            memcpy(all_cands[all_n].bssid, scans[best_si].bssid, 6U);
+            all_n++;
         }
     }
 
     // 主键：RSSI 降序（信号最强优先）；次键：last_ok_seq 降序（最近成功/保存优先）。
     // Primary sort: strongest RSSI first; tie-breaker: most recently used/saved first.
-    for (int i = 0; i < cand_n; ++i) {
-        for (int j = i + 1; j < cand_n; ++j) {
+    for (int i = 0; i < all_n; ++i) {
+        for (int j = i + 1; j < all_n; ++j) {
             bool better = false;
-            if (out_cands[j].rssi > out_cands[i].rssi) {
+            if (all_cands[j].rssi > all_cands[i].rssi) {
                 better = true;
-            } else if (out_cands[j].rssi == out_cands[i].rssi) {
-                uint32_t seq_i = store->items[out_cands[i].cred_index].last_ok_seq;
-                uint32_t seq_j = store->items[out_cands[j].cred_index].last_ok_seq;
+            } else if (all_cands[j].rssi == all_cands[i].rssi) {
+                uint32_t seq_i = store->items[all_cands[i].cred_index].last_ok_seq;
+                uint32_t seq_j = store->items[all_cands[j].cred_index].last_ok_seq;
                 if (seq_j > seq_i) better = true;
             }
             if (better) {
-                pp_wifi_candidate_t tmp = out_cands[i];
-                out_cands[i] = out_cands[j];
-                out_cands[j] = tmp;
+                pp_wifi_candidate_t tmp = all_cands[i];
+                all_cands[i] = all_cands[j];
+                all_cands[j] = tmp;
             }
         }
     }
-    return cand_n;
+
+    int out_n = (all_n < max_cands) ? all_n : max_cands;
+    for (int i = 0; i < out_n; ++i) {
+        out_cands[i] = all_cands[i];
+    }
+    return out_n;
 }
 
 /* ---- 凭证序列化与硬件绑定 PPW1 密文保险库 / Serialization & PPW1 Vault ---- */
@@ -661,7 +669,65 @@ bool pp_wifi_store_deserialize(const uint8_t *buf, size_t len, pp_wifi_store_t *
     return true;
 }
 
-void pp_wifi_derive_device_key(const uint8_t hw_uid[6], uint8_t out_key[32]) {
+static void hmac_sha256(const uint8_t *key, size_t key_len,
+                        const uint8_t *msg, size_t msg_len,
+                        uint8_t out_mac[32]) {
+    uint8_t k_pad[64];
+    memset(k_pad, 0, sizeof(k_pad));
+    if (key_len > 64U) {
+        pp_sha256(key, key_len, k_pad);
+    } else if (key_len > 0U) {
+        memcpy(k_pad, key, key_len);
+    }
+
+    uint8_t i_key[64], o_key[64];
+    for (size_t i = 0; i < 64U; ++i) {
+        i_key[i] = (uint8_t)(k_pad[i] ^ 0x36U);
+        o_key[i] = (uint8_t)(k_pad[i] ^ 0x5CU);
+    }
+
+    uint8_t inner[32];
+    pp_sha256_ctx_t ctx;
+    pp_sha256_init(&ctx);
+    pp_sha256_update(&ctx, i_key, 64U);
+    if (msg && msg_len > 0U) pp_sha256_update(&ctx, msg, msg_len);
+    pp_sha256_final(&ctx, inner);
+
+    pp_sha256_init(&ctx);
+    pp_sha256_update(&ctx, o_key, 64U);
+    pp_sha256_update(&ctx, inner, 32U);
+    pp_sha256_final(&ctx, out_mac);
+
+    secure_zero(k_pad, sizeof(k_pad));
+    secure_zero(i_key, sizeof(i_key));
+    secure_zero(o_key, sizeof(o_key));
+    secure_zero(inner, sizeof(inner));
+}
+
+// RFC 2898 PBKDF2-HMAC-SHA256 单块 32 字节密钥拉伸。
+// RFC 2898 PBKDF2-HMAC-SHA256 single-block (32-byte) key stretching.
+static void pbkdf2_hmac_sha256_32(const uint8_t *pass, size_t pass_len,
+                                  const uint8_t *salt, size_t salt_len,
+                                  uint32_t iterations, uint8_t out_dk[32]) {
+    uint8_t u[32], t[32];
+    uint8_t salt_blk[80];
+    if (salt_len + 4U > sizeof(salt_blk)) salt_len = sizeof(salt_blk) - 4U;
+    memcpy(salt_blk, salt, salt_len);
+    store_be32(salt_blk + salt_len, 1U);
+
+    hmac_sha256(pass, pass_len, salt_blk, salt_len + 4U, u);
+    memcpy(t, u, 32U);
+    for (uint32_t it = 1U; it < iterations; ++it) {
+        hmac_sha256(pass, pass_len, u, 32U, u);
+        for (size_t i = 0; i < 32U; ++i) t[i] ^= u[i];
+    }
+    memcpy(out_dk, t, 32U);
+    secure_zero(u, sizeof(u));
+    secure_zero(t, sizeof(t));
+    secure_zero(salt_blk, sizeof(salt_blk));
+}
+
+static void derive_device_key_v1_legacy(const uint8_t hw_uid[6], uint8_t out_key[32]) {
     static const char k_prefix[] = "PicoPure-WiFiVault-v1";
     static const char k_suffix[] = "ReadPico-eFuse-Bind";
     uint8_t material[sizeof(k_prefix) + 6U + sizeof(k_suffix)];
@@ -674,6 +740,22 @@ void pp_wifi_derive_device_key(const uint8_t hw_uid[6], uint8_t out_key[32]) {
     pos += sizeof(k_suffix);
     pp_sha256(material, pos, out_key);
     secure_zero(material, sizeof(material));
+}
+
+static void derive_device_key_v2(const uint8_t hw_uid[6], const uint8_t nonce[12], uint8_t out_key[32]) {
+    static const uint8_t k_dom[] = "PicoPure-WiFiVault-v2-ReadPico-eFuse";
+    uint8_t salt[sizeof(k_dom) - 1U + PP_WIFI_VAULT_NONCE_LEN];
+    memcpy(salt, k_dom, sizeof(k_dom) - 1U);
+    memcpy(salt + sizeof(k_dom) - 1U, nonce, PP_WIFI_VAULT_NONCE_LEN);
+    // 2048 轮 PBKDF2-HMAC-SHA256 拉伸并绑定每次随机 Nonce，大幅提高离线暴力破解门槛。
+    // 2048-round PBKDF2-HMAC-SHA256 bound to per-vault nonce raises offline brute-force cost.
+    pbkdf2_hmac_sha256_32(hw_uid, 6U, salt, sizeof(salt), 2048U, out_key);
+    secure_zero(salt, sizeof(salt));
+}
+
+void pp_wifi_derive_device_key(const uint8_t hw_uid[6], uint8_t out_key[32]) {
+    static const uint8_t k_salt[] = "PicoPure-WiFiVault-v2-ReadPico-eFuse-Bind";
+    pbkdf2_hmac_sha256_32(hw_uid, 6U, k_salt, sizeof(k_salt) - 1U, 2048U, out_key);
 }
 
 size_t pp_wifi_vault_seal(const pp_wifi_store_t *store,
@@ -695,18 +777,18 @@ size_t pp_wifi_vault_seal(const pp_wifi_store_t *store,
         return 0U;
     }
 
-    // 头部：Magic "PPW1" (4B) + Version (1B) + Flags (1B) + Nonce (12B)
-    // Header: Magic "PPW1" (4B) + Version (1B) + Flags (1B) + Nonce (12B)
+    // 头部：Magic "PPW1" (4B) + Version=2 (1B, PBKDF2-HMAC-SHA256) + Flags (1B) + Nonce (12B)
+    // Header: Magic "PPW1" (4B) + Version=2 (1B, PBKDF2-HMAC-SHA256) + Flags (1B) + Nonce (12B)
     out_blob[0] = 'P';
     out_blob[1] = 'P';
     out_blob[2] = 'W';
     out_blob[3] = '1';
-    out_blob[4] = 1U;
+    out_blob[4] = 2U;
     out_blob[5] = 0U;
     memcpy(out_blob + 6U, nonce, PP_WIFI_VAULT_NONCE_LEN);
 
     uint8_t key[32];
-    pp_wifi_derive_device_key(hw_uid, key);
+    derive_device_key_v2(hw_uid, nonce, key);
 
     bool ok = pp_aes256_gcm_crypt(true, key, nonce,
                                   out_blob, PP_WIFI_VAULT_HDR_LEN,
@@ -729,7 +811,7 @@ bool pp_wifi_vault_open(const uint8_t *blob, size_t blob_len,
         return false;
     }
     if (blob[0] != 'P' || blob[1] != 'P' || blob[2] != 'W' || blob[3] != '1' ||
-        blob[4] != 1U) {
+        (blob[4] != 1U && blob[4] != 2U)) {
         return false;
     }
 
@@ -738,7 +820,13 @@ bool pp_wifi_vault_open(const uint8_t *blob, size_t blob_len,
     if (pt_len > sizeof(plain)) return false;
 
     uint8_t key[32];
-    pp_wifi_derive_device_key(hw_uid, key);
+    if (blob[4] == 2U) {
+        derive_device_key_v2(hw_uid, blob + 6U, key);
+    } else {
+        // 兼容旧版 v1 加密文件，确保平滑升级无损读取。
+        // Backward-compatible fallback for legacy v1 vaults during migration.
+        derive_device_key_v1_legacy(hw_uid, key);
+    }
 
     uint8_t tag[PP_WIFI_VAULT_TAG_LEN];
     memcpy(tag, blob + PP_WIFI_VAULT_HDR_LEN + pt_len, PP_WIFI_VAULT_TAG_LEN);
@@ -778,15 +866,17 @@ bool pp_wifi_vault_save_file(const char *path,
     FILE *f = fopen(tmp_path, "wb");
     if (!f) return false;
     size_t written = fwrite(blob, 1U, blen, f);
+    bool wr_err = ferror(f) != 0;
     int ferr = fflush(f);
     int cerr = fclose(f);
-    if (written != blen || ferr != 0 || cerr != 0) {
+    if (written != blen || wr_err || ferr != 0 || cerr != 0) {
         (void)remove(tmp_path);
         return false;
     }
     (void)remove(path);
     if (rename(tmp_path, path) != 0) {
-        (void)remove(tmp_path);
+        // rename 失败时不删掉唯一幸存的 .tmp 文件，避免凭证彻底丢失。
+        // Do not unlink the only surviving .tmp copy if rename fails.
         return false;
     }
     return true;
