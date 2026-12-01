@@ -181,8 +181,23 @@ void hal_display_commit_wake_hint(void) {
     s_mock_dirty = false;
 }
 
+static uint16_t s_boot_anim_x0[4], s_boot_anim_y0[4], s_boot_anim_x1[4], s_boot_anim_y1[4];
+static uint8_t  s_boot_anim_corner_g = 0U;
+
 void hal_display_commit_boot_anim_frame(void) {
     if (!s_mock_dirty) return;
+    if (s_boot_anim_counter < 4U) {
+        s_boot_anim_x0[s_boot_anim_counter] = s_dirty_x0;
+        s_boot_anim_y0[s_boot_anim_counter] = s_dirty_y0;
+        s_boot_anim_x1[s_boot_anim_counter] = s_dirty_x1;
+        s_boot_anim_y1[s_boot_anim_counter] = s_dirty_y1;
+    }
+    if (s_boot_anim_counter == 0U) {
+        uint16_t w = hal_display_width();
+        uint16_t stride = (uint16_t)((w + 1U) / 2U);
+        uint8_t b = s_mock_fb[(size_t)s_dirty_y0 * stride + (size_t)(s_dirty_x0 >> 1)];
+        s_boot_anim_corner_g = (s_dirty_x0 & 1) == 0 ? (uint8_t)(b >> 4) : (uint8_t)(b & 0x0FU);
+    }
     s_boot_anim_counter++;
     s_mock_dirty = false;
 }
@@ -2822,7 +2837,18 @@ static bool test_sleep_wake_and_phase2_upgrades(void) {
     s_mock_gray8_mode   = false;
     pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
     T_ASSERT(pp_app_init(&opts), "pp_app_init succeeds for phase 1 & 2 test");
-    T_ASSERT(s_boot_anim_counter == 3U, "cold boot emits 3-frame follow-DU ink transition when boot_anim_enabled=true");
+    T_ASSERT(s_boot_anim_counter == 3U, "cold boot emits 3-frame boot ink transition when boot_anim_enabled=true");
+    // 验证帧 1 洗白卡片完整覆盖帧 2/3 区域、外框四周留白且与面板 32px 物理列边界对齐，避免叠影与深色模式白边
+    T_ASSERT(s_boot_anim_corner_g == PP_GRAY_WHITE,
+             "boot anim Frame 1 washes full outer card margin to pure white");
+    T_ASSERT((s_boot_anim_y0[0] % 32U) == 0U && (s_boot_anim_y1[0] % 32U) == 0U,
+             "boot anim Frame 1 portrait Y bounds align to 32px physical EPD column granularity");
+    T_ASSERT(s_boot_anim_x0[1] >= s_boot_anim_x0[0] && s_boot_anim_y0[1] >= s_boot_anim_y0[0] &&
+             s_boot_anim_x1[1] <= s_boot_anim_x1[0] && s_boot_anim_y1[1] <= s_boot_anim_y1[0],
+             "boot anim Frame 2 stays strictly inside Frame 1 GC16-washed card bounds");
+    T_ASSERT(s_boot_anim_x0[2] >= s_boot_anim_x0[0] + 16U && s_boot_anim_y0[2] >= s_boot_anim_y0[0] + 16U &&
+             s_boot_anim_x1[2] + 16U <= s_boot_anim_x1[0] && s_boot_anim_y1[2] + 16U <= s_boot_anim_y1[0],
+             "boot anim Frame 3 outer border retains 16px washed white margin on all four sides");
     T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "boots to PP_VIEW_LIBRARY");
 
     // 2. 验证书架多维排序 & 收藏长按/筛选

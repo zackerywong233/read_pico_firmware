@@ -3520,8 +3520,10 @@ static void paint_wake_hint_badge(void) {
     hal_display_commit_wake_hint();
 }
 
-// 开屏三步极简水墨过渡（利用 8 帧短跟随 DU，总耗时约 170ms，与冷启动加载衔接消除干等感）。
-// Three-step minimal ink boot transition using 8-frame follow DU (~170ms total), toggleable in Settings.
+// 开屏三步极简水墨过渡：帧 1 先对整张居中卡片（384×256，与面板 32px 物理列对齐）做冷启局部 GC16 洗白并浮现方印，
+// 彻底隔绝关机前残留画面；帧 2/3 再用 8 帧短跟随 DU 叠出横线、副标与外框，与冷启动加载衔接消除干等感。
+// Three-step minimal ink boot transition: Frame 1 fills the full 32px-aligned card bounds (384x256) white for a cold
+// local GC16 wash alongside the centered seal so prior screen content cannot bleed through; Frames 2 & 3 use follow DU.
 static void play_boot_ink_transition(void) {
     if (!s_app.cfg.boot_anim_enabled || s_app.safe_mode_active) return;
 
@@ -3529,13 +3531,22 @@ static void play_boot_ink_transition(void) {
     const int ch = (int)hal_display_height();
     const int cx = cw / 2;
     const int cy = ch / 2;
+    const int fw = 352, fh = 224;
+    const int card_pad = 16;
+    const int border_x = cx - fw / 2;
+    const int border_y = cy - 80;
+    const int card_x   = border_x - card_pad;
+    const int card_y   = border_y - card_pad;
+    const int card_w   = fw + card_pad * 2;
+    const int card_h   = fh + card_pad * 2;
 
-    // 帧 1：居中反黑方印「墨简」初显
+    // 帧 1：整张卡片白底洗净（冷启局部全像素 GC16）+ 居中反黑方印「墨简」初显
+    // Frame 1: Wash entire boot card white (cold local full-pixel GC16) + centered inverted "墨简" seal.
     {
         pp_canvas_t c;
         if (!pp_canvas_begin(&c)) return;
+        pp_canvas_fill_rect(&c, card_x, card_y, card_w, card_h, PP_GRAY_WHITE);
         int bw = 112, bh = 112;
-        pp_canvas_fill_rect(&c, cx - bw / 2 - 16, cy - bh / 2 - 16, bw + 32, bh + 32, PP_GRAY_WHITE);
         pp_canvas_fill_rect(&c, cx - bw / 2, cy - bh / 2, bw, bh, PP_GRAY_BLACK);
         pp_canvas_stroke_rect(&c, cx - bw / 2 + 6, cy - bh / 2 + 6, bw - 12, bh - 12, 2, PP_GRAY_WHITE);
         const char *seal = "墨简";
@@ -3545,7 +3556,8 @@ static void play_boot_ink_transition(void) {
         hal_display_commit_boot_anim_frame();
     }
 
-    // 帧 2：墨线向两侧舒展 + 英文副标
+    // 帧 2：墨线向两侧舒展 + 英文副标（完全落在帧 1 已洗白的卡片区域内）
+    // Frame 2: Horizontal ink rule + subtitle strictly inside Frame 1's washed card area.
     {
         pp_canvas_t c;
         if (!pp_canvas_begin(&c)) return;
@@ -3559,12 +3571,12 @@ static void play_boot_ink_transition(void) {
         hal_display_commit_boot_anim_frame();
     }
 
-    // 帧 3：细线外框收束定格
+    // 帧 3：细线外框收束定格（四周保留 16px 已洗白留白边）
+    // Frame 3: Crisp outer border with a clean 16px washed white margin on all four sides.
     {
         pp_canvas_t c;
         if (!pp_canvas_begin(&c)) return;
-        int fw = 360, fh = 220;
-        pp_canvas_stroke_rect(&c, cx - fw / 2, cy - 86, fw, fh, 2, PP_GRAY_BLACK);
+        pp_canvas_stroke_rect(&c, border_x, border_y, fw, fh, 2, PP_GRAY_BLACK);
         hal_display_commit_boot_anim_frame();
     }
 }

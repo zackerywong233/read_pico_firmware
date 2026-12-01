@@ -80,6 +80,7 @@ static bool                       s_pm_msc_held        = false;
 #endif
 static bool                       s_sd_mounted  = false;
 static bool                       s_panel_cleared_since_boot = false;
+static bool                       s_boot_anim_washed         = false;
 static volatile bool              s_dark_mode   = false;
 static volatile bool              s_gray8_mode  = false;
 static bool                       s_epd_just_woke = false;
@@ -266,6 +267,7 @@ bool pp_board_bind_hardware(read_pico_handle_t *hw, int16_t calibrated_vcom_mv) 
 bool hal_display_init(int16_t factory_vcom_mv) {
     s_vcom_mv = factory_vcom_mv;
     s_panel_cleared_since_boot = false;
+    s_boot_anim_washed         = false;
     // sync_dirty_to_epdiy_fb 已输出物理 1216×684 坐标，固定 epdiy 为 LANDSCAPE 防止二次旋转越界。
     // sync_dirty_to_epdiy_fb outputs physical 1216x684 coords; lock epdiy to LANDSCAPE to prevent double rotation.
     epd_set_rotation(EPD_ROT_LANDSCAPE);
@@ -622,14 +624,21 @@ void hal_display_commit_boot_anim_frame(void) {
     if (!s_hw || !s_canvas_fb || !s_dirty.has_dirty) return;
 
     epd_set_rotation(EPD_ROT_LANDSCAPE);
+    const bool cold_wash = (!s_panel_cleared_since_boot && !s_boot_anim_washed);
     uint8_t *epd_fb = epd_hl_get_framebuffer(&s_hw->hl);
     EpdRect phys_area = sync_dirty_to_epdiy_fb(epd_fb);
 
-    // 使用 E0470_FOLLOW_WAVEFORM（8 帧短 DU，FAST 扫描 ~56ms/帧）渲染极速开屏墨韵过渡，
-    // 结束后恢复默认/8灰阶波形并立即断高压，不消耗 s_panel_cleared_since_boot。
-    // Render crisp ~56ms boot ink transition frame with E0470_FOLLOW_WAVEFORM, then restore & power off HV rails.
-    const bool use_fast_scan = !s_fast_scan_disabled;
-    epd_hl_waveform(&s_hw->hl, &E0470_FOLLOW_WAVEFORM);
+    // 冷启首帧卡片先走局部全像素 GC16（不消耗 s_panel_cleared_since_boot），彻底洗净关机前残留画面；
+    // 后续帧再使用 E0470_FOLLOW_WAVEFORM（8 帧短 DU，FAST 扫描 ~56ms/帧）在干净卡片底上叠出墨韵过渡，
+    // 结束后恢复默认/8灰阶波形并立即断高压。
+    // On cold boot, run a full-pixel local GC16 wash on Frame 1 to cleanly erase any prior screen content
+    // without consuming s_panel_cleared_since_boot; subsequent frames use 8-frame follow DU (~56ms/frame),
+    // then restore active waveform and power off HV rails.
+    const bool use_fast_scan = (!cold_wash && !s_fast_scan_disabled);
+    epd_hl_waveform(&s_hw->hl,
+                    cold_wash
+                        ? (s_gray8_mode ? &E0470_GRAY8_WAVEFORM : &E0470_WAVEFORM)
+                        : &E0470_FOLLOW_WAVEFORM);
     read_pico_epd_use_scan(use_fast_scan ? READ_PICO_EPD_SCAN_FAST : READ_PICO_EPD_SCAN_FULL);
     epd_lcd_set_prefill_lines(use_fast_scan ? 64 : 32);
 
@@ -639,11 +648,18 @@ void hal_display_commit_boot_anim_frame(void) {
     int temp_c = read_ambient_temp_cached_locked();
     board_i2c_unlock();
 
-    enum EpdDrawError err = epd_hl_update_area(&s_hw->hl, MODE_DU, temp_c, phys_area);
-    if ((err & EPD_DRAW_EMPTY_LINE_QUEUE) && use_fast_scan) {
-        s_fast_scan_disabled = true;
-        read_pico_epd_use_scan(READ_PICO_EPD_SCAN_FULL);
-        epd_lcd_set_prefill_lines(32);
+    if (cold_wash) {
+        s_boot_anim_washed = true;
+        (void)epd_hl_update_area_full(&s_hw->hl, MODE_GC16, temp_c, phys_area);
+    } else {
+        enum EpdDrawError err = epd_hl_update_area(&s_hw->hl, MODE_DU, temp_c, phys_area);
+        if ((err & EPD_DRAW_EMPTY_LINE_QUEUE) && use_fast_scan) {
+            s_fast_scan_disabled = true;
+            read_pico_epd_use_scan(READ_PICO_EPD_SCAN_FULL);
+            epd_lcd_set_prefill_lines(32);
+            epd_hl_waveform(&s_hw->hl, s_gray8_mode ? &E0470_GRAY8_WAVEFORM : &E0470_WAVEFORM);
+            (void)epd_hl_update_area_full(&s_hw->hl, MODE_GC16, temp_c, phys_area);
+        }
     }
     epd_hl_waveform(&s_hw->hl, s_gray8_mode ? &E0470_GRAY8_WAVEFORM : &E0470_WAVEFORM);
 

@@ -126,8 +126,10 @@ void hal_display_commit_frame(epd_refresh_mode_t mode);
 /// Commit a single fast DU wake-in-progress hint without consuming the cold-boot clear baseline.
 void hal_display_commit_wake_hint(void);
 
-/// 提交开屏/唤醒短过渡动画单帧（使用 8 帧短跟随 DU 波形，不消耗冷启清屏基准，结束后立即断高压）。
-/// Commit one short ink-transition frame using the 8-frame follow DU waveform, then power off HV rails.
+/// 提交开屏/唤醒短过渡动画单帧（冷启首帧走局部全像素 GC16 洗白卡片底消除关机残留，后续帧走 8 帧短跟随 DU，
+/// 均不消耗冷启清屏基准，结束后立即断高压）。
+/// Commit one short ink-transition frame (full-pixel local GC16 card wash on cold first frame to erase prior
+/// screen content, then 8-frame follow DU for subsequent frames; preserves cold clear baseline and drops HV rails).
 void hal_display_commit_boot_anim_frame(void);
 
 /// 启用或关闭硬件输出级深色反色模式（4bpp 像素反相输出，不改核心画布语义）。

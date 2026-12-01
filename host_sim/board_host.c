@@ -37,6 +37,7 @@ static uint8_t           s_fb[EPD_FB_SIZE_BYTES];
 static epd_orientation_t s_orient       = EPD_ORIENT_0_PORTRAIT;
 static int16_t           s_vcom_mv      = -1620;
 static bool              s_has_dirty    = false;
+static bool              s_boot_washed  = false;
 static bool              s_dark_mode    = false;
 static bool              s_gray8_mode   = false;
 static uint16_t          s_dx0, s_dy0, s_dx1, s_dy1;
@@ -181,7 +182,8 @@ static void sdl_present_eink(epd_refresh_mode_t mode) {
 bool hal_display_init(int16_t factory_vcom_mv) {
     s_vcom_mv = factory_vcom_mv;
     memset(s_fb, 0xFF, sizeof(s_fb));
-    s_has_dirty = false;
+    s_has_dirty   = false;
+    s_boot_washed = false;
     return true;
 }
 
@@ -266,10 +268,12 @@ void hal_display_commit_wake_hint(void) {
 
 void hal_display_commit_boot_anim_frame(void) {
     if (!s_has_dirty) return;
+    bool cold_wash = (s_commit_count == 0U && !s_boot_washed);
+    if (cold_wash) s_boot_washed = true;
     s_has_dirty = false;
 #ifdef PP_USE_SDL2
     if (!s_headless) {
-        sdl_present_eink(EPD_REFRESH_FAST_DU);
+        sdl_present_eink(cold_wash ? EPD_REFRESH_PARTIAL_GC16 : EPD_REFRESH_FAST_DU);
         SDL_Delay(55);
     }
 #endif

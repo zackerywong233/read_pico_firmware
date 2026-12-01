@@ -36,7 +36,7 @@ export const SPARSE_FF_SKIP_MIN_BYTES = 16 * 1024;
 const state = {
   manifest: null,
   firmwareUrl: "./pico-os-merged.bin",
-  firmwareVersion: "v2.1.10",
+  firmwareVersion: "v2.1.11",
   installMode: "clean_erase", // "clean_erase" | "keep_settings"
   port: null,
   transport: null,

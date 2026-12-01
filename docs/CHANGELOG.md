@@ -1,5 +1,10 @@
 # 版本变更 / Changelog
 
+## v2.1.11 · 墨简 (PicoPure) · 2026-12-01
+
+- **修复**：修复彻底关机或深睡断电后冷开机时，开屏「墨简」Logo 动画因首帧仅走差分 `MODE_DU` 跳过白底而与屏幕残留内容重叠不清的问题；首帧改为对整张居中卡片（`384×256`，与面板 32px 物理列对齐、四周 16px 白边）执行局部全像素 `MODE_GC16` 洗白并同步浮现方印，后续两帧继续走 8 帧短跟随 `DU` 叠出横线、副标与外框，且不消耗后续正文/书架首屏的完整清屏基准，宿主回归测试扩充至 858 项断言。
+  **Fixed**: fix cold-boot "墨简" splash logo overlapping prior screen content after full power-off or deep-sleep cutoff caused by differential `MODE_DU` skipping white background pixels; Frame 1 now runs a full-pixel local `MODE_GC16` wash over the 32px-aligned centered card (`384×256`, 16px white margin) alongside the seal while Frames 2 and 3 draw strictly inside the washed card via 8-frame follow `DU` without consuming the cold-boot full-clear baseline, backed by 858 host test assertions.
+
 ## v2.1.10 · 墨简 (PicoPure) · 2026-12-01
 
 - **新增**：新增流式低内存锁屏壁纸解码器，直接从磁盘流式解码 JPG / PNG / BMP（支持 >1.5 MB 大图、渐进式 JPEG 浏览器端自动转码、1 级子目录及损坏图自动跳过）；本章搜索新增多页触控翻页，壁纸/真实书封锁屏右上角电量改用白底黑框胶囊防深色图遮挡。

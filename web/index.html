@@ -13,7 +13,7 @@
       <header class="topline">
         <a class="brand" href="./">
           小纸 Pico <span>墨简 (PicoPure)</span>
-          <em class="ver-pill" data-fw-version>v2.1.10</em>
+          <em class="ver-pill" data-fw-version>v2.1.11</em>
         </a>
         <nav class="top-links">
           <a class="source" href="https://github.com/zackerywong233/read_pico_firmware" target="_blank" rel="noreferrer">GitHub ↗</a>
@@ -43,13 +43,12 @@
         <details class="release-notes">
           <summary>
             <span class="release-mark" aria-hidden="true">↗</span>
-            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.1.10</small><strong>每一次更新，都有迹可循</strong></span>
+            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.1.11</small><strong>每一次更新，都有迹可循</strong></span>
             <span class="release-action">展开日志 <i aria-hidden="true">＋</i></span>
           </summary>
           <div class="release-note-body">
-            <section class="note-added"><div class="note-heading"><span>01</span><div><h2>新增</h2><small>新功能与新内容</small></div></div><ul><li>新增流式低内存锁屏壁纸解码器，支持 >1.5 MB JPG/PNG/BMP、1 级子目录壁纸与坏图自动跳过，浏览器上传渐进式 JPEG 自动转码。</li><li>本章搜索结果超过一页时新增触控翻页条；摄影壁纸与真实书封锁屏右上角电量改用白底黑框胶囊，深色图下依然清晰可读。</li></ul></section>
-            <section class="note-fixed"><div class="note-heading"><span>02</span><div><h2>修复</h2><small>解决已知问题</small></div></div><ul><li>修复严重低电 (&lt;3300 mV) 电量误报 100%、浅睡按住电源键唤醒后二次锁屏、关机未停无线/U 盘及高压耦合幽灵点击等硬件隐患。</li><li>修复无线传书前端内联脚本注入风险、RTF 中文翻页滑窗乱码、HTML 脚本含 &lt; 整章空白、横屏双栏全幅插图文字叠画与标点挤压右溢问题。</li><li>修复断电窗口 .tmp 未恢复、超 400 天阅读统计截断、JSON 键名串台及内置上手手札摘录无法跳回原文的问题。</li></ul></section>
-            <section class="note-improved"><div class="note-heading"><span>03</span><div><h2>优化</h2><small>体验与稳定性打磨</small></div></div><ul><li>网页传书对时修改的时区自动持久化，重启不再退回东八区；USB U 盘模式拔线自动退出并释放高频锁。</li><li>支持含省略号的合法中文书名管理、壁纸子目录预览与大文件上传前覆盖/配对码预检。</li><li>优化设置页防误触电量退出、重置超时自动撤防、阅读菜单首末章提示、阅读时长防回退与词典浮层方向键边界体验。</li></ul></section>
+            <section class="note-fixed"><div class="note-heading"><span>01</span><div><h2>修复</h2><small>解决已知问题</small></div></div><ul><li>修复彻底关机或深睡断电后冷开机时，开屏「墨简」Logo 动画与关机前残留画面重叠看不清的问题：首帧先对居中卡片区域做局部全像素 GC16 洗白并同步浮现方印，后续两帧在干净纯白卡片上叠出横线、副标与外框。</li><li>卡片区域按面板 32px 物理列边界对齐，四向旋转与深色模式下均无溢出白边，且不影响正文/书架首屏的完整清屏流程。</li></ul></section>
+            <section class="note-added"><div class="note-heading"><span>02</span><div><h2>上版延续（v2.1.10）</h2><small>核心能力与稳定性</small></div></div><ul><li>流式低内存锁屏壁纸解码（支持 >1.5 MB JPG/PNG/BMP、1 级子目录、坏图自动跳过与白底黑框电量胶囊）及本章搜索多页触控翻页。</li><li>涵盖低电保护、浅睡唤醒、RTF/HTML/Markdown 排版解析、网页对时时区持久化与 USB U 盘拔线自动退出等全栈修复。</li></ul></section>
           </div>
         </details>
 
@@ -144,7 +143,7 @@
 
           <div class="flash-trigger-bar">
             <button id="btn-start-flash" type="button" class="flash-cta-btn" disabled>开始全新安装</button>
-            <span class="flash-hint">目标版本：<code data-fw-version>v2.1.10</code></span>
+            <span class="flash-hint">目标版本：<code data-fw-version>v2.1.11</code></span>
           </div>
 
           <div id="progress-panel" class="progress-panel" hidden>
