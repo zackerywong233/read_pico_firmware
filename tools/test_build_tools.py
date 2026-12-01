@@ -99,7 +99,7 @@ def verify_assets_budget() -> None:
     assert total < 1600 * 1024, f"assets total {total} exceeds 1.6MB budget"
 
     html = gzip.decompress((assets / "portal_ui.html.gz").read_bytes()).decode("utf-8")
-    for ep in ("/api/upload", "/api/wifi_list", "/api/wifi_scan", "/api/wifi_config", "/api/wifi_delete"):
+    for ep in ("/api/upload", "/api/wallpaper", "/wallpapers", "/api/wifi_list", "/api/wifi_scan", "/api/wifi_config", "/api/wifi_delete"):
         assert ep in html, f"portal_ui.html.gz missing endpoint {ep}"
     assert "墨简 (PicoPure)" in html, "portal_ui.html.gz missing unified product name"
 

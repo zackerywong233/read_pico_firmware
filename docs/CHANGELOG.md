@@ -1,5 +1,14 @@
 # 版本变更 / Changelog
 
+## v2.1.9 · 墨简 (PicoPure) · 2026-12-01
+
+- **新增**：无线传书管理台新增锁屏壁纸页签，支持手机相册上传、预览，并在浏览器端压缩超大图片及转换 WebP/HEIC 为 JPG；设备端校验图片格式和 1.5 MB 上限，壁纸增删后更新锁屏轮播计数。
+  **Added**: add a lockscreen wallpaper tab to the Wi-Fi portal with mobile photo upload and preview, client-side resizing and WebP/HEIC conversion to JPEG, device-side format and 1.5 MB checks, and refreshed carousel counts after edits.
+- **修复**：完善 OTA 启动确认与失败回滚，修复局部刷新可能缺字/空白、长按查词后浮层误关闭、FAST 扫描欠载恢复、SD 卡卸载同步及无线请求清理等问题。
+  **Fixed**: confirm OTA only after successful startup and roll back failures; fix missing text during partial refresh, dictionary popover dismissal after long-press, FAST scan underrun recovery, SD unmount synchronization, and portal request cleanup.
+- **优化**：改善触控异常时电源键可用性、PMU 时钟刷新与触控响应；加强受保护目录、多字节文件名和低电量 OTA 防护，并启用 Flash coredump 诊断。
+  **Improved**: preserve Power-key availability during touch faults, improve PMU clock refresh and touch response, strengthen protected-directory, UTF-8 filename and low-battery OTA safeguards, and enable Flash coredump diagnostics.
+
 ## v2.1.8 · 墨简 (PicoPure) · 2026-11-30
 
 - **固件稳定性与无线/存储安全修复**：修复 OTA 启动确认时机，硬件绑定或应用初始化失败时正确回滚；改善按键与触控异常时的电源键可用性、PMU 时钟刷新、刷屏欠载恢复及 SD 卡卸载同步；缩短 SY7636A I2C 锁占用，避免电源轨等待期间阻塞触控；加固无线管理台停止/请求清理、受保护目录写入与多字节文件名处理，并将低电量 OTA 拦截扩展至 0% 电量；启用预留 Flash coredump 诊断。同步补充格式解析、字库、存储与状态机回归覆盖，宿主测试通过 702 项断言。

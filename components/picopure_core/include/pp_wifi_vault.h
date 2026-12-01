@@ -30,6 +30,7 @@ extern "C" {
 #define PP_WIFI_VAULT_TAG_LEN     16U
 #define PP_WIFI_VAULT_HDR_LEN     18U
 #define PP_WIFI_VAULT_MAX_BLOB    1536U
+#define PP_WALLPAPER_MAX_BYTES    (1536U * 1024U)
 
 /// 单条已保存 Wi-Fi 凭证 / Single saved Wi-Fi credential
 typedef struct {
@@ -122,6 +123,14 @@ void pp_sha256(const uint8_t *data, size_t len, uint8_t out_digest[32]);
 /// 校验外置字体文件头魔数（接受 TTF/OTF/TTC，拒绝 WOFF/WOFF2/过小或损坏文件）。
 /// Validate external font file magic bytes (accept TTF/OTF/TTC, reject WOFF/WOFF2/corrupt files).
 bool pp_validate_font_magic(const uint8_t *hdr, size_t hdr_len, size_t file_size);
+
+/// 判断文件名是否为受支持的锁屏壁纸图片后缀（.jpg/.jpeg/.png/.bmp，忽略大小写）。
+/// Check whether filename has a supported lockscreen wallpaper extension (.jpg/.jpeg/.png/.bmp).
+bool pp_is_wallpaper_filename(const char *filename);
+
+/// 校验锁屏壁纸文件名后缀、文件大小上限（<= 1.5 MB）及 JPG/PNG/BMP 魔数。
+/// Validate lockscreen wallpaper filename extension, <= 1.5 MB size cap, and JPG/PNG/BMP magic bytes.
+bool pp_validate_wallpaper_file(const char *filename, const uint8_t *hdr, size_t hdr_len, size_t file_size);
 
 /// 标准 NIST SP 800-38D AES-256-GCM 认证加解密（encrypt=true 加密生成 tag；false 验签解密）。
 /// Standard NIST SP 800-38D AES-256-GCM authenticated encryption / decryption.

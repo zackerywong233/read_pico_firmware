@@ -24,7 +24,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;backg
 header{border-bottom:2px solid var(--ink);padding-bottom:10px;margin-bottom:14px;display:flex;justify-content:space-between;align-items:baseline;gap:8px}
 h1{font-size:18px}
 .sub{font-size:12px;color:var(--sub)}
-.tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:12px}
+.tabs{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-bottom:12px}
+@media(max-width:460px){.tabs{gap:4px}.tabs button{padding:7px 2px;font-size:12px}}
+.wp-prev{display:none;text-align:center;margin-bottom:12px}
+.wp-prev img{max-width:100%;max-height:360px;border:1.5px solid var(--ink);border-radius:5px;background:#fff;margin-top:8px}
 button,.btn{border:1.5px solid var(--ink);background:var(--card);color:var(--ink);padding:8px 10px;border-radius:5px;font-size:13px;font-weight:600;cursor:pointer;text-align:center;text-decoration:none}
 button.on{background:var(--ink);color:#fff}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:7px;padding:12px;margin-bottom:12px}
@@ -64,21 +67,29 @@ pre{background:#f2f1ec;padding:10px;border-radius:5px;font-size:12.5px;white-spa
   <button class="on" onclick="switchRoot('/Books',this)">📚 书籍</button>
   <button onclick="switchRoot('/Fonts',this)">🔤 字体</button>
   <button onclick="switchRoot('/Dicts',this)">📖 词典</button>
-  <button onclick="showPanel('more',this)">🛠 工具/配网</button>
+  <button onclick="switchRoot('/wallpapers',this)">🖼 壁纸</button>
+  <button onclick="showPanel('more',this)">🛠 工具</button>
 </div>
 
 <div id="filesPanel">
   <div class="card">
     <div class="toolbar">
       <span class="path" id="curDir">/Books</span>
-      <button onclick="goUp()">⬆ 上级</button>
-      <button onclick="mkDir()">+ 新建文件夹</button>
+      <button id="btnUp" onclick="goUp()">⬆ 上级</button>
+      <button id="btnMkdir" onclick="mkDir()">+ 新建文件夹</button>
       <label class="btn" style="background:#181818;color:#fff">
-        📤 上传文件<input type="file" id="fileIn" multiple hidden onchange="uploadFiles(this.files)">
+        <span id="upBtnText">📤 上传文件</span><input type="file" id="fileIn" multiple hidden onchange="uploadFiles(this.files)">
       </label>
     </div>
-    <div class="sub" id="upStatus">支持 TXT/EPUB/MD/MOBI/AZW/FB2/CBZ/HTML/RTF 书籍、TTF/OTF/TTC 字体（自动校验）、.pdict 与 StarDict (.ifo/.idx[.gz]/.dict[.dz]，支持子目录) 词典</div>
+    <div class="sub" id="upStatus">支持 TXT/EPUB/MD/MOBI/AZW/FB2/CBZ/HTML/RTF 电子书，可建子文件夹分类管理（顶部可切换字体、词典与锁屏壁纸）</div>
     <div class="prog" id="progBox"><div id="progBar"></div></div>
+  </div>
+  <div class="card wp-prev" id="wpPrev">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+      <strong id="wpPrevName" style="font-size:13px;word-break:break-all">壁纸预览</strong>
+      <button onclick="closePreview()" style="padding:4px 8px;font-size:12px">关闭</button>
+    </div>
+    <img id="wpPrevImg" alt="壁纸预览">
   </div>
   <div class="card" id="listBox">加载目录中...</div>
 </div>
@@ -179,9 +190,34 @@ async function syncTimeOnce(){
   }catch(e){}
 }
 function fmtSize(b){if(b<1024)return b+' B';if(b<1048576)return(b/1024).toFixed(1)+' KB';return(b/1048576).toFixed(2)+' MB';}
+const TAB_HINTS={
+  '/Books':'支持 TXT/EPUB/MD/MOBI/AZW/FB2/CBZ/HTML/RTF 电子书，可建子文件夹分类管理',
+  '/Fonts':'支持 TTF / OTF / TTC 原生字体（上传自动校验，不支持 WOFF）',
+  '/Dicts':'支持 .pdict 与 StarDict (.ifo/.idx[.gz]/.dict[.dz]，支持子目录) 离线词典',
+  '/wallpapers':'支持 JPG / PNG / BMP 锁屏壁纸（≤1.5 MB，大图及 WebP/HEIC 自动压缩转为 JPG）。上传后在设备「设置 → 5. 休眠锁屏画面」选「卡内壁纸轮播」。'
+};
+function isWpTab(){return rootDir==='/wallpapers';}
+function isWpExt(n){return /\\.(jpe?g|png|bmp)$/i.test(n||'');}
+function closePreview(){document.getElementById('wpPrev').style.display='none';document.getElementById('wpPrevImg').removeAttribute('src');}
+function previewWp(name){
+  document.getElementById('wpPrevName').textContent='🖼 '+name;
+  document.getElementById('wpPrevImg').src='/api/wallpaper?name='+encodeURIComponent(name)+'&_='+Date.now();
+  document.getElementById('wpPrev').style.display='block';
+}
 function setTab(btn){document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));btn.classList.add('on');}
-function switchRoot(r,btn){setTab(btn);rootDir=r;cur=r;document.getElementById('filesPanel').style.display='';document.getElementById('morePanel').style.display='none';loadList();}
-function showPanel(p,btn){setTab(btn);document.getElementById('filesPanel').style.display='none';document.getElementById('morePanel').style.display='';loadClippings();loadWifiList();loadWifiScan(false);}
+function switchRoot(r,btn){
+  setTab(btn);rootDir=r;cur=r;closePreview();
+  const wp=isWpTab();
+  document.getElementById('btnUp').style.display=wp?'none':'';
+  document.getElementById('btnMkdir').style.display=wp?'none':'';
+  document.getElementById('fileIn').accept=wp?'image/*':'';
+  document.getElementById('upBtnText').textContent=wp?'🖼 上传壁纸':'📤 上传文件';
+  document.getElementById('upStatus').textContent=TAB_HINTS[r]||TAB_HINTS['/Books'];
+  document.getElementById('filesPanel').style.display='';
+  document.getElementById('morePanel').style.display='none';
+  loadList();
+}
+function showPanel(p,btn){setTab(btn);closePreview();document.getElementById('filesPanel').style.display='none';document.getElementById('morePanel').style.display='';loadClippings();loadWifiList();loadWifiScan(false);}
 async function loadList(){
   document.getElementById('curDir').textContent=cur;
   const r=await fetch('/api/list?dir='+encodeURIComponent(cur));
@@ -190,16 +226,22 @@ async function loadList(){
   if(pinRequired&&!pinCode)showPinBar();
   if(d.free_mb!==undefined)document.getElementById('freeInfo').textContent='剩余 '+d.free_mb+' MB'+(clockSynced?' · 时钟已同步':'');
   const box=document.getElementById('listBox');
-  if(!d.items||!d.items.length){box.innerHTML='<div class="sub">当前目录为空，点击右上角上传文件</div>';return;}
+  if(!d.items||!d.items.length){box.innerHTML='<div class="sub">'+(isWpTab()?'暂无锁屏壁纸，点击右上角「上传壁纸」选择手机相册图片':'当前目录为空，点击右上角上传文件')+'</div>';return;}
+  const wp=isWpTab();
   box.innerHTML=d.items.map(it=>{
     const p=(cur==='/'?'':cur)+'/'+it.name;
-    const icon=it.is_dir?'📁':'📄';
+    const canPrev=wp&&!it.is_dir&&isWpExt(it.name);
+    const icon=it.is_dir?'📁':(canPrev?'🖼':'📄');
+    const jsP=JSON.stringify(p).replace(/"/g,'&quot;');
+    const jsN=JSON.stringify(it.name).replace(/"/g,'&quot;');
+    const onName=it.is_dir?`enterDir(${jsP})`:(canPrev?`previewWp(${jsN})`:'');
+    const prevBtn=canPrev?`<button onclick="previewWp(${jsN})">预览</button>`:'';
     return `<div class="row">
-      <div class="name" onclick="${it.is_dir?`enterDir('${p.replace(/'/g,"\\'")}')`:''}">${icon} ${esc(it.name)}</div>
+      <div class="name" onclick="${onName}">${icon} ${esc(it.name)}</div>
       <div class="meta">${it.is_dir?'目录':fmtSize(it.size)}</div>
       <div class="acts">
-        <button onclick="renItem('${p.replace(/'/g,"\\'")}','${it.name.replace(/'/g,"\\'")}')">改名</button>
-        <button onclick="delItem('${p.replace(/'/g,"\\'")}')">删除</button>
+        ${prevBtn}<button onclick="renItem(${jsP},${jsN})">改名</button>
+        <button onclick="delItem(${jsP})">删除</button>
       </div>
     </div>`;
   }).join('');
@@ -213,17 +255,47 @@ async function postJson(url,obj){
   return r;
 }
 async function mkDir(){const n=prompt('新建文件夹名称：');if(!n)return;await postJson('/api/mkdir',{dir:cur,name:n});loadList();}
-async function renItem(p,old){const n=prompt('修改名称为：',old);if(!n||n===old)return;await postJson('/api/rename',{path:p,new_name:n});loadList();}
-async function delItem(p){if(!confirm('确定删除 '+p+' 吗？'))return;await postJson('/api/delete',{path:p});loadList();}
-function uploadOne(f,overwrite,bar){
+async function renItem(p,old){
+  const n=prompt('修改名称为：',old);if(!n||n===old)return;
+  const r=await postJson('/api/rename',{path:p,new_name:n});
+  if(!r.ok){const d=await r.json().catch(()=>({}));alert(d.error||'改名失败');}
+  loadList();
+}
+async function delItem(p){if(!confirm('确定删除 '+p+' 吗？'))return;closePreview();await postJson('/api/delete',{path:p});loadList();}
+function prepareWallpaper(f){
+  return new Promise(res=>{
+    const url=URL.createObjectURL(f);
+    const img=new Image();
+    img.onload=()=>{
+      const w=img.naturalWidth||0,h=img.naturalHeight||0;
+      const keep=isWpExt(f.name)&&f.size<=1500000&&Math.max(w,h)<=1600;
+      if(keep||!w||!h){URL.revokeObjectURL(url);res({blob:f,name:f.name});return;}
+      const maxEdge=1216,scale=Math.min(1,maxEdge/Math.max(w,h));
+      const tw=Math.max(1,Math.round(w*scale)),th=Math.max(1,Math.round(h*scale));
+      const cv=document.createElement('canvas');cv.width=tw;cv.height=th;
+      const ctx=cv.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,tw,th);ctx.drawImage(img,0,0,tw,th);
+      URL.revokeObjectURL(url);
+      const base=f.name.replace(/\\.[^.]+$/,'')||'wallpaper';
+      const outName=base+'.jpg';
+      const emit=q=>cv.toBlob(b=>{
+        if(b&&b.size>1450000&&q>0.7){emit(0.72);return;}
+        res(b?{blob:b,name:outName}:{blob:f,name:f.name});
+      },'image/jpeg',q);
+      emit(0.88);
+    };
+    img.onerror=()=>{URL.revokeObjectURL(url);res({blob:f,name:f.name});};
+    img.src=url;
+  });
+}
+function uploadOne(blob,name,overwrite,bar){
   return new Promise((res,rej)=>{
     const x=new XMLHttpRequest();
-    x.open('POST',`/api/upload?dir=${encodeURIComponent(cur)}&name=${encodeURIComponent(f.name)}${overwrite?'&overwrite=1':''}`);
+    x.open('POST',`/api/upload?dir=${encodeURIComponent(cur)}&name=${encodeURIComponent(name)}${overwrite?'&overwrite=1':''}`);
     if(pinCode)x.setRequestHeader('X-Pico-Pin',pinCode);
     x.upload.onprogress=e=>{if(e.lengthComputable)bar.style.width=Math.round(e.loaded*100/e.total)+'%';};
     x.onload=()=>res({status:x.status,text:x.responseText});
     x.onerror=()=>rej('网络中断');
-    x.send(f);
+    x.send(blob);
   });
 }
 async function uploadFiles(files){
@@ -232,14 +304,19 @@ async function uploadFiles(files){
   pb.style.display='block';
   let okCnt=0,skipCnt=0;
   for(let i=0;i<files.length;i++){
-    const f=files[i];
+    const raw=files[i];
     bar.style.width='0%';
-    st.textContent=`正在上传 (${i+1}/${files.length}): ${f.name}`;
+    let payload={blob:raw,name:raw.name};
+    if(isWpTab()){
+      st.textContent=`正在优化壁纸 (${i+1}/${files.length}): ${raw.name}`;
+      payload=await prepareWallpaper(raw);
+    }
+    st.textContent=`正在上传 (${i+1}/${files.length}): ${payload.name}`;
     try{
-      let resp=await uploadOne(f,false,bar);
+      let resp=await uploadOne(payload.blob,payload.name,false,bar);
       if(resp.status===409){
-        if(confirm(`《${f.name}》已存在，是否覆盖原文件？`)){
-          resp=await uploadOne(f,true,bar);
+        if(confirm(`《${payload.name}》已存在，是否覆盖原文件？`)){
+          resp=await uploadOne(payload.blob,payload.name,true,bar);
         }else{skipCnt++;continue;}
       }
       if(resp.status===401||resp.status===429){

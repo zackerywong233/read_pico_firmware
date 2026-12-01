@@ -200,6 +200,37 @@ bool pp_validate_font_magic(const uint8_t *hdr, size_t hdr_len, size_t file_size
     return false;
 }
 
+static bool ascii_ext_eq(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+bool pp_is_wallpaper_filename(const char *filename) {
+    if (!filename || !filename[0] || filename[0] == '.') return false;
+    const char *ext = strrchr(filename, '.');
+    if (!ext || ext == filename) return false;
+    return ascii_ext_eq(ext, ".jpg") || ascii_ext_eq(ext, ".jpeg") ||
+           ascii_ext_eq(ext, ".png") || ascii_ext_eq(ext, ".bmp");
+}
+
+bool pp_validate_wallpaper_file(const char *filename, const uint8_t *hdr, size_t hdr_len, size_t file_size) {
+    if (!pp_is_wallpaper_filename(filename)) return false;
+    if (!hdr || file_size <= 16U || file_size > PP_WALLPAPER_MAX_BYTES) return false;
+    // 仅接受与锁屏解码器匹配的原生 JPEG / PNG / BMP 魔数。
+    // Accept only native JPEG / PNG / BMP magic signatures supported by the lockscreen decoder.
+    if (hdr_len >= 3U && hdr[0] == 0xFFU && hdr[1] == 0xD8U && hdr[2] == 0xFFU) return true;
+    if (hdr_len >= 8U && memcmp(hdr, "\x89PNG\r\n\x1a\n", 8U) == 0) return true;
+    if (hdr_len >= 2U && hdr[0] == 'B' && hdr[1] == 'M') return true;
+    return false;
+}
+
 /* ---- FIPS 197 AES-256 与 SP 800-38D GCM / AES-256-GCM ---- */
 
 static const uint8_t k_aes_sbox[256] = {

@@ -3026,6 +3026,27 @@ static bool test_borrowed_pico_os_enhancements(void) {
     T_ASSERT(!pp_validate_font_magic(html_hdr, 4, 65536), "rejects HTML/non-font upload");
     T_ASSERT(!pp_validate_font_magic(ttf_hdr, 4, 512),    "rejects truncated <1KB font file");
 
+    // 2b. 壁纸上传后缀、大小与魔数预检：接收 <=1.5MB 的 JPG/PNG/BMP，拦截伪装或超限文件
+    const uint8_t jpg_hdr[8]  = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F' };
+    const uint8_t png_hdr[8]  = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    const uint8_t bmp_hdr[8]  = { 'B', 'M', 0x36, 0x04, 0x00, 0x00, 0x00, 0x00 };
+    const uint8_t webp_hdr[8] = { 'R', 'I', 'F', 'F', 0x20, 0x00, 0x00, 0x00 };
+    T_ASSERT(pp_is_wallpaper_filename("cover.jpg"),   "accepts .jpg wallpaper filename");
+    T_ASSERT(pp_is_wallpaper_filename("Scene.JPEG"),  "accepts uppercase .JPEG wallpaper filename");
+    T_ASSERT(pp_is_wallpaper_filename("ink.png"),     "accepts .png wallpaper filename");
+    T_ASSERT(pp_is_wallpaper_filename("bg.BMP"),      "accepts .BMP wallpaper filename");
+    T_ASSERT(!pp_is_wallpaper_filename(".hidden.jpg"),"rejects hidden dotfile wallpaper");
+    T_ASSERT(!pp_is_wallpaper_filename("anim.webp"),  "rejects .webp wallpaper filename");
+    T_ASSERT(!pp_is_wallpaper_filename("readme.txt"), "rejects .txt wallpaper filename");
+    T_ASSERT(pp_validate_wallpaper_file("a.jpg",  jpg_hdr, 8, 204800), "accepts valid JPEG wallpaper");
+    T_ASSERT(pp_validate_wallpaper_file("b.png",  png_hdr, 8, 512000), "accepts valid PNG wallpaper");
+    T_ASSERT(pp_validate_wallpaper_file("c.bmp",  bmp_hdr, 8, 102400), "accepts valid BMP wallpaper");
+    T_ASSERT(!pp_validate_wallpaper_file("bad.jpg", html_hdr, 4, 2048), "rejects HTML spoofed as .jpg");
+    T_ASSERT(!pp_validate_wallpaper_file("bad.jpg", webp_hdr, 8, 2048), "rejects WebP magic spoofed as .jpg");
+    T_ASSERT(!pp_validate_wallpaper_file("tiny.png", png_hdr, 8, 16),   "rejects <=16B truncated wallpaper");
+    T_ASSERT(!pp_validate_wallpaper_file("huge.jpg", jpg_hdr, 8, PP_WALLPAPER_MAX_BYTES + 1U),
+             "rejects >1.5MB oversized wallpaper");
+
     // 3. Aspect-Fill 锁屏裁切解码：将宽幅 320x80 BMP 解码到 200x300 必须填满 200x300 零白边
     pp_psram_arenas_t arenas;
     T_ASSERT(pp_arenas_init(&arenas), "arenas init for cover crop test");

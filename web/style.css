@@ -133,14 +133,104 @@ h1 {
   margin-top: 14px;
 }
 
-.feature-tags span {
+.feature-item {
   font-size: 12px;
   font-weight: 500;
   color: var(--green-dark);
   background: var(--green-soft);
   border: 1px solid #cce0d4;
-  padding: 3px 10px;
-  border-radius: 99px;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.feature-item summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 5px 10px;
+}
+
+.feature-item summary::-webkit-details-marker,
+.release-notes summary::-webkit-details-marker {
+  display: none;
+}
+
+.feature-item summary::after {
+  content: "+";
+  margin-left: 6px;
+  font-weight: 700;
+}
+
+.feature-item[open] summary::after {
+  content: "−";
+}
+
+.feature-item p {
+  margin: 0;
+  padding: 0 10px 9px;
+  color: var(--ink);
+  font-weight: 400;
+  line-height: 1.55;
+}
+
+.release-notes {
+  margin-top: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  overflow: hidden;
+}
+
+.release-notes > summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 10px 14px;
+  color: var(--green-dark);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.release-notes > summary::after {
+  content: "＋";
+  float: right;
+}
+
+.release-notes[open] > summary::after {
+  content: "－";
+}
+
+.release-note-body {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 0 14px 14px;
+}
+
+.release-note-body section {
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--paper);
+}
+
+.release-note-body h2 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
+.release-note-body ul {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.release-note-body li + li {
+  margin-top: 6px;
+}
+
+@media (max-width: 640px) {
+  .release-note-body {
+    grid-template-columns: 1fr;
+  }
 }
 
 .browser-warning {

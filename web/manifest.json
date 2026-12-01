@@ -1,6 +1,6 @@
 {
   "name": "小纸 Pico · 墨简 (PicoPure)",
-  "version": "v2.1.8",
+  "version": "v2.1.9",
   "new_install_prompt_erase": true,
   "builds": [
     {

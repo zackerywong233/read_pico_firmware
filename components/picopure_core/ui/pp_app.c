@@ -2793,7 +2793,7 @@ static void render_view_wifi_transfer(pp_canvas_t *c) {
              (unsigned)(s_app.wifi_remain_sec / 60U), (unsigned)(s_app.wifi_remain_sec % 60U));
     draw_topbar(c, "◀ 关闭 Wi-Fi", rem);
 
-    const char *sub = "手机扫码 · 传书 / 传字体 / 管目录 / 导摘录";
+    const char *sub = "手机扫码 · 传书 / 传字体 / 传壁纸 / 管目录";
     int sw = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, sub);
     pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, 1, 2, PP_GRAY_BLACK,
                       (c->width - (sw < c->width - 40 ? sw : c->width - 40)) / 2,
@@ -2862,7 +2862,7 @@ static void render_view_wifi_transfer(pp_canvas_t *c) {
                  "局域网别名：http://picopure.local · 打开网页自动同步设备时钟");
     } else {
         snprintf(meta_line, sizeof(meta_line),
-                 "支持传书/字体/词典、无线 OTA 升级、网页剪藏存书与自动对时");
+                 "支持传书/字体/词典/壁纸、无线 OTA 升级、网页剪藏存书与自动对时");
     }
     draw_wrapped_ui_paragraph_ex(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 2, PP_GRAY_DARK,
                                  44, card_y + 56, c->width - 88, card_h - 64, 34, meta_line);
@@ -3200,14 +3200,17 @@ static epd_refresh_mode_t render_view_sleep(pp_canvas_t *c) {
                 fsz_u   = (uint32_t)st.st_size;
                 mtime_u = (uint32_t)st.st_mtime;
             }
+            uint32_t idx_1based = (uint32_t)(cur_idx % wp_total) + 1U;
             uint32_t kh = lock_key_hash_bytes(0U, wp_path, strlen(wp_path));
             kh = lock_key_hash_bytes(kh, &fsz_u, sizeof(fsz_u));
             kh = lock_key_hash_bytes(kh, &mtime_u, sizeof(mtime_u));
+            kh = lock_key_hash_bytes(kh, &idx_1based, sizeof(idx_1based));
+            kh = lock_key_hash_bytes(kh, &wp_total, sizeof(wp_total));
 
             bool loaded = pp_store_lock_cache_load(c->fb, c->width, c->height, style, kh);
             if (loaded) {
                 hal_display_mark_dirty(0, 0, c->width, c->height);
-            } else if (render_sleep_wallpaper_bg(c, wp_path, (uint32_t)(cur_idx % wp_total) + 1U, wp_total)) {
+            } else if (render_sleep_wallpaper_bg(c, wp_path, idx_1based, wp_total)) {
                 (void)pp_store_lock_cache_save(c->fb, c->width, c->height, style, kh);
                 loaded = true;
             }
@@ -3222,7 +3225,7 @@ static epd_refresh_mode_t render_view_sleep(pp_canvas_t *c) {
         pp_canvas_clear(c);
         (void)draw_status_battery(c, c->width - 28, 24, PP_UI_PX_FOOTER);
         const char *m1 = "wallpapers/ 目录暂无壁纸图片";
-        const char *m2 = "请将 JPG / PNG / BMP 放入 TF 卡 /wallpapers/ 目录";
+        const char *m2 = "请通过无线传书「壁纸」或放入 TF 卡 /wallpapers/ 目录";
         int w1 = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_LG, m1);
         int w2 = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, m2);
         pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_LG, 1, 2, PP_GRAY_BLACK,

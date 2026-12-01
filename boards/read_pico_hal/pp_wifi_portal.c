@@ -2,11 +2,11 @@
  * SPDX-FileCopyrightText: 2026 mindreset
  * SPDX-License-Identifier: Apache-2.0
  *
- * 中文：按需启停的手机扫码无线传书/传字体/文件管理服务（平时 0mA 彻底断电，5 分钟闲置自动关闭）。
+ * 中文：按需启停的手机扫码无线传书/传字体/传壁纸/文件管理服务（平时 0mA 彻底断电，5 分钟闲置自动关闭）。
  *       支持最多 10 组 2.4GHz Wi-Fi 自动扫描择优直连、手机端扫描/管理列表，以及机身 NVS +
  *       TF 卡硬件绑定 AES-256-GCM 加密备份（/sdcard/.picopure/wifi.enc）。
  *
- * English: On-demand QR-code wireless book/font/dict transfer and file management
+ * English: On-demand QR-code wireless book/font/dict/wallpaper transfer and file management
  * portal (0mA when inactive; multi-Wi-Fi 2.4GHz scan-then-connect with APSTA fallback;
  * NVS + hardware-bound AES-256-GCM SD backup; 300s idle auto-off).
  *
@@ -186,7 +186,8 @@ static bool is_protected_sd_subpath(const char *rel) {
     // 禁止直接删除或重命名顶级系统目录本身（允许操作其子项，已剥离首尾 '/' 防绕过）。
     // Forbid deleting/renaming top-level root directories themselves (stripped of leading/trailing '/').
     if (strcasecmp(norm, "Books") == 0 || strcasecmp(norm, "Fonts") == 0 ||
-        strcasecmp(norm, "Dicts") == 0 || strcasecmp(norm, "Lockscreen") == 0) {
+        strcasecmp(norm, "Dicts") == 0 || strcasecmp(norm, "Lockscreen") == 0 ||
+        strcasecmp(norm, "wallpapers") == 0) {
         return true;
     }
     return false;
@@ -323,6 +324,12 @@ static bool is_fonts_upload_dir(const char *dec_dir) {
     if (!dec_dir) return false;
     while (*dec_dir == '/') dec_dir++;
     return strncasecmp(dec_dir, "Fonts", 5) == 0 && (dec_dir[5] == '\0' || dec_dir[5] == '/');
+}
+
+static bool is_wallpapers_upload_dir(const char *dec_dir) {
+    if (!dec_dir) return false;
+    while (*dec_dir == '/') dec_dir++;
+    return strncasecmp(dec_dir, "wallpapers", 10) == 0 && (dec_dir[10] == '\0' || dec_dir[10] == '/');
 }
 
 void pp_portal_impl_set_pin_required(bool required) {
@@ -602,6 +609,19 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
         return ESP_FAIL;
     }
 
+    // 壁纸上传前置校验：提前拦截非法后缀或超过 1.5 MB 上限的文件，免去无效传输与目录创建。
+    // Pre-flight wallpaper guard: reject unsupported extensions or >1.5 MB files before receiving body.
+    if (is_wallpapers_upload_dir(dec_dir)) {
+        if (!pp_is_wallpaper_filename(dec_name)) {
+            return send_json_error_close(req, "400 Bad Request",
+                                         "{\"error\":\"仅支持 JPG / PNG / BMP 格式锁屏壁纸\"}");
+        }
+        if (req->content_len <= 16U || req->content_len > PP_WALLPAPER_MAX_BYTES) {
+            return send_json_error_close(req, "400 Bad Request",
+                                         "{\"error\":\"壁纸文件为空或超过 1.5 MB 上限\"}");
+        }
+    }
+
     (void)mkdir(base_dir, 0777);
     char final_path[528], part_path[536];
     snprintf(final_path, sizeof(final_path), "%s/%s", base_dir, dec_name);
@@ -694,6 +714,16 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
         return ESP_OK;
     }
 
+    // 壁纸上传提交前魔数预检：拦截伪装后缀或损坏图片，避免锁屏解码失败。
+    // Pre-commit wallpaper magic check: reject spoofed extensions or corrupt files before renaming.
+    if (is_wallpapers_upload_dir(dec_dir) &&
+        !pp_validate_wallpaper_file(dec_name, first_bytes, first_got, received_total)) {
+        unlink(part_path);
+        send_json_status(req, "400 Bad Request",
+                         "{\"error\":\"壁纸校验失败：仅支持 1.5 MB 以内的有效 JPG / PNG / BMP 图片\"}");
+        return ESP_OK;
+    }
+
     unlink(final_path);
     if (rename(part_path, final_path) != 0) {
         unlink(part_path);
@@ -758,6 +788,13 @@ static esp_err_t handle_api_rename(httpd_req_t *req) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid path");
         return ESP_FAIL;
     }
+    struct stat old_st;
+    if (is_wallpapers_upload_dir(rel_p) && stat(old_full, &old_st) == 0 &&
+        !S_ISDIR(old_st.st_mode) && !pp_is_wallpaper_filename(new_name)) {
+        send_json_status(req, "400 Bad Request",
+                         "{\"error\":\"壁纸文件名须保留 .jpg / .png / .bmp 后缀\"}");
+        return ESP_OK;
+    }
     snprintf(new_full, sizeof(new_full), "%.*s/%s", (int)(slash - old_full), old_full, new_name);
     if (rename(old_full, new_full) != 0) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Rename failed");
@@ -797,6 +834,49 @@ static esp_err_t handle_api_delete(httpd_req_t *req) {
     touch_activity("✓ 已删除指定项目");
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_sendstr(req, "{\"ok\":true}");
+    return ESP_OK;
+}
+
+static esp_err_t handle_api_wallpaper(httpd_req_t *req) {
+    touch_activity(NULL);
+    char qbuf[512] = { 0 }, raw_name[384] = { 0 }, dec_name[240] = { 0 };
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) != ESP_OK ||
+        httpd_query_key_value(qbuf, "name", raw_name, sizeof(raw_name)) != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing wallpaper name");
+        return ESP_FAIL;
+    }
+    url_decode(raw_name, dec_name, sizeof(dec_name));
+    if (!dec_name[0] || dec_name[0] == '.' || strchr(dec_name, '/') || strchr(dec_name, '\\') ||
+        strstr(dec_name, "..") || !pp_is_wallpaper_filename(dec_name)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid wallpaper name");
+        return ESP_FAIL;
+    }
+
+    char full_p[320];
+    snprintf(full_p, sizeof(full_p), "/sdcard/wallpapers/%s", dec_name);
+    FILE *f = fopen(full_p, "rb");
+    if (!f) {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Wallpaper not found");
+        return ESP_FAIL;
+    }
+
+    const char *ext = strrchr(dec_name, '.');
+    const char *mime = "image/jpeg";
+    if (ext && strcasecmp(ext, ".png") == 0) mime = "image/png";
+    else if (ext && strcasecmp(ext, ".bmp") == 0) mime = "image/bmp";
+    httpd_resp_set_type(req, mime);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    char chunk[1024];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        if (s_stopping || httpd_resp_send_chunk(req, chunk, (ssize_t)n) != ESP_OK) {
+            fclose(f);
+            return ESP_FAIL;
+        }
+    }
+    fclose(f);
+    httpd_resp_send_chunk(req, NULL, 0);
     return ESP_OK;
 }
 
@@ -1484,6 +1564,7 @@ static bool start_http_server(void) {
         { .uri = "/api/mkdir",        .method = HTTP_POST,    .handler = handle_api_mkdir },
         { .uri = "/api/rename",       .method = HTTP_POST,    .handler = handle_api_rename },
         { .uri = "/api/delete",       .method = HTTP_POST,    .handler = handle_api_delete },
+        { .uri = "/api/wallpaper",    .method = HTTP_GET,     .handler = handle_api_wallpaper },
         { .uri = "/api/clippings",    .method = HTTP_GET,     .handler = handle_api_clippings },
         { .uri = "/api/reading_data", .method = HTTP_GET,     .handler = handle_api_reading_data },
         { .uri = "/api/wifi_list",    .method = HTTP_GET,     .handler = handle_api_wifi_list },
