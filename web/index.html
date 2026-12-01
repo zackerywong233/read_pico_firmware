@@ -24,21 +24,32 @@
         <h1>小纸 Pico · 墨简 (PicoPure)</h1>
         <p class="intro">纯粹本地优先的中文电子书阅读固件。使用桌面版 Chrome 或 Edge 连接 USB 数据线即可安装或升级。</p>
 
-        <div id="features" class="feature-tags" aria-label="墨简核心特性">
-          <details class="feature-item"><summary>8 格式直读</summary><p>TXT、EPUB、Markdown、MOBI/AZW/PRC、FB2、CBZ、HTML、RTF 均可从 TF 卡直接打开；支持流式解析、章节导航与页内脚注。</p></details>
-          <details class="feature-item"><summary>W3C CLReq 中文精排</summary><p>按中文排版规范处理标点避头尾、连续标点挤压与中西文间距，并支持横屏双栏阅读。</p></details>
-          <details class="feature-item"><summary>智能选句摘录</summary><p>阅读时可快速选取完整句子或段落，摘录保存到本机并可跳回原文位置。</p></details>
-          <details class="feature-item"><summary>ORD-1 阅读热力图</summary><p>本地记录逐书进度、阅读时长与连续阅读天数，并以 26 周热力图展示；数据遵循开放的 ORD-1 文件规范。</p></details>
-          <details class="feature-item"><summary>离线词典与页内注释</summary><p>使用本地 .pdict 或 StarDict 词典查词，并在阅读页查看 EPUB 脚注，不需要联网。</p></details>
-          <details class="feature-item"><summary>0mA 射频静默</summary><p>平时不启动 Wi-Fi 或蓝牙；仅在用户打开无线传书时按需启用，退出或闲置后自动关闭。</p></details>
-        </div>
+        <section class="feature-showcase" aria-labelledby="feature-heading">
+          <div class="showcase-heading">
+            <span class="section-kicker">墨简的阅读体验 <i>·</i> 01—06</span>
+            <h2 id="feature-heading">让阅读回到纸面本身</h2>
+            <p>轻点卡片，了解墨简如何把复杂留给系统，把安静留给阅读。</p>
+          </div>
+          <div id="features" class="feature-grid" aria-label="墨简核心特性">
+            <details class="feature-item"><summary><span class="feature-meta"><i>01</i><small>阅读引擎</small></span><strong>8 格式直读</strong><span class="feature-toggle" aria-hidden="true"></span></summary><p>TXT、EPUB、Markdown、MOBI/AZW/PRC、FB2、CBZ、HTML、RTF 均可从 TF 卡直接打开；支持流式解析、章节导航与页内脚注。</p></details>
+            <details class="feature-item"><summary><span class="feature-meta"><i>02</i><small>中文排版</small></span><strong>W3C CLReq 精排</strong><span class="feature-toggle" aria-hidden="true"></span></summary><p>按中文排版规范处理标点避头尾、连续标点挤压与中西文间距，并支持横屏双栏阅读。</p></details>
+            <details class="feature-item"><summary><span class="feature-meta"><i>03</i><small>随读随记</small></span><strong>智能选句摘录</strong><span class="feature-toggle" aria-hidden="true"></span></summary><p>阅读时可快速选取完整句子或段落，摘录保存到本机并可跳回原文位置。</p></details>
+            <details class="feature-item"><summary><span class="feature-meta"><i>04</i><small>本地数据</small></span><strong>ORD-1 阅读热力图</strong><span class="feature-toggle" aria-hidden="true"></span></summary><p>本地记录逐书进度、阅读时长与连续阅读天数，并以 26 周热力图展示；数据遵循开放的 ORD-1 文件规范。</p></details>
+            <details class="feature-item"><summary><span class="feature-meta"><i>05</i><small>离线工具</small></span><strong>词典与页内注释</strong><span class="feature-toggle" aria-hidden="true"></span></summary><p>使用本地 .pdict 或 StarDict 词典查词，并在阅读页查看 EPUB 脚注，不需要联网。</p></details>
+            <details class="feature-item"><summary><span class="feature-meta"><i>06</i><small>低功耗设计</small></span><strong>0mA 射频静默</strong><span class="feature-toggle" aria-hidden="true"></span></summary><p>平时不启动 Wi-Fi 或蓝牙；仅在用户打开无线传书时按需启用，退出或闲置后自动关闭。</p></details>
+          </div>
+        </section>
 
         <details class="release-notes">
-          <summary>查看更新日志 · v2.1.9</summary>
+          <summary>
+            <span class="release-mark" aria-hidden="true">↗</span>
+            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.1.9</small><strong>每一次更新，都有迹可循</strong></span>
+            <span class="release-action">展开日志 <i aria-hidden="true">＋</i></span>
+          </summary>
           <div class="release-note-body">
-            <section><h2>新增</h2><ul><li>无线传书管理台增加锁屏壁纸页签，可从手机相册上传、预览图片；超大图片及 WebP/HEIC 会在浏览器端压缩转换为 JPG。</li><li>上传锁屏壁纸时校验格式与 1.5 MB 大小上限，并刷新轮播壁纸的缓存计数。</li></ul></section>
-            <section><h2>修复</h2><ul><li>修复 OTA 在硬件绑定或应用初始化失败时未正确回滚的问题。</li><li>修复连续切换休眠画面样式时局部刷新可能缺字或空白，以及触控长按查词后浮层误关闭的问题。</li><li>修复 FAST 扫描欠载恢复、SD 卡卸载同步及无线管理台请求清理等稳定性问题。</li></ul></section>
-            <section><h2>优化</h2><ul><li>优化电源键在触控异常时的可用性、PMU 时钟刷新与 SY7636A 锁等待期间的触控响应。</li><li>加强无线传书受保护目录、多字节文件名与低电量 OTA 防护；启用 Flash coredump 以便诊断崩溃。</li><li>增加锁屏壁纸文件名、图片魔数和容量检查，并保护壁纸目录避免误删或改成不支持的格式。</li></ul></section>
+            <section class="note-added"><div class="note-heading"><span>01</span><div><h2>新增</h2><small>新功能与新内容</small></div></div><ul><li>无线传书管理台增加锁屏壁纸页签，可从手机相册上传、预览图片；超大图片及 WebP/HEIC 会在浏览器端压缩转换为 JPG。</li><li>上传锁屏壁纸时校验格式与 1.5 MB 大小上限，并刷新轮播壁纸的缓存计数。</li></ul></section>
+            <section class="note-fixed"><div class="note-heading"><span>02</span><div><h2>修复</h2><small>解决已知问题</small></div></div><ul><li>修复 OTA 在硬件绑定或应用初始化失败时未正确回滚的问题。</li><li>修复连续切换休眠画面样式时局部刷新可能缺字或空白，以及触控长按查词后浮层误关闭的问题。</li><li>修复 FAST 扫描欠载恢复、SD 卡卸载同步及无线管理台请求清理等稳定性问题。</li></ul></section>
+            <section class="note-improved"><div class="note-heading"><span>03</span><div><h2>优化</h2><small>体验与稳定性打磨</small></div></div><ul><li>优化电源键在触控异常时的可用性、PMU 时钟刷新与 SY7636A 锁等待期间的触控响应。</li><li>加强无线传书受保护目录、多字节文件名与低电量 OTA 防护；启用 Flash coredump 以便诊断崩溃。</li><li>增加锁屏壁纸文件名、图片魔数和容量检查，并保护壁纸目录避免误删或改成不支持的格式。</li></ul></section>
           </div>
         </details>
 
