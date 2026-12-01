@@ -14,6 +14,10 @@
   --err-border: #dfa8a8;
   --err-ink: #8a2626;
   --line: #dad5c8;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-serif: ui-serif, "Times New Roman", "Songti SC", "Source Han Serif SC",
+    "Noto Serif CJK SC", "STSong", serif;
 }
 
 [hidden] {
@@ -32,8 +36,7 @@ body {
   margin: 0;
   background: var(--paper);
   color: var(--ink);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  font-family: var(--font-sans);
   line-height: 1.55;
 }
 
@@ -154,7 +157,8 @@ h1 {
 
 .showcase-heading h2 {
   margin: 0;
-  font-family: Georgia, "Songti SC", "Noto Serif CJK SC", serif;
+  font-family: var(--font-serif);
+  font-variant-numeric: lining-nums;
   font-size: clamp(20px, 3vw, 25px);
   font-weight: 600;
   letter-spacing: -0.035em;
@@ -235,10 +239,12 @@ h1 {
 
 .feature-item summary strong {
   max-width: calc(100% - 24px);
-  font-family: Georgia, "Songti SC", "Noto Serif CJK SC", serif;
-  font-size: 14.5px;
+  font-family: var(--font-sans);
+  font-variant-numeric: lining-nums tabular-nums;
+  font-size: 15px;
   font-weight: 600;
-  letter-spacing: -0.015em;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
 }
 
 .feature-toggle {
@@ -321,7 +327,8 @@ h1 {
 }
 
 .release-summary-copy strong {
-  font-family: Georgia, "Songti SC", "Noto Serif CJK SC", serif;
+  font-family: var(--font-serif);
+  font-variant-numeric: lining-nums;
   font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.02em;
@@ -391,7 +398,8 @@ h1 {
 
 .note-heading h2 {
   margin: 0;
-  font-family: Georgia, "Songti SC", "Noto Serif CJK SC", serif;
+  font-family: var(--font-serif);
+  font-variant-numeric: lining-nums;
   font-size: 15px;
   font-weight: 650;
 }
@@ -525,15 +533,29 @@ h1 {
 .connect-row {
   display: grid;
   grid-template-columns: 240px 1fr;
-  gap: 16px;
+  gap: 8px 16px;
   align-items: stretch;
 }
 
 .connect-actions {
-  display: flex;
-  flex-direction: column;
+  display: contents;
+}
+
+.connect-actions .primary-btn {
+  grid-column: 1;
+  grid-row: 1;
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
-  gap: 8px;
+  width: 100%;
+  min-height: 46px;
+}
+
+.connect-actions .link-btn {
+  grid-column: 1;
+  grid-row: 2;
+  justify-self: start;
+  align-self: start;
 }
 
 .primary-btn,
@@ -578,12 +600,27 @@ h1 {
 }
 
 .device-card {
+  grid-column: 2;
+  grid-row: 1;
+  min-height: 46px;
   border: 1px dashed var(--line);
   background: var(--paper);
-  border-radius: 9px;
-  padding: 12px 16px;
+  border-radius: 8px;
+  padding: 10px 16px;
   display: flex;
   align-items: center;
+}
+
+.connect-row.is-connected,
+.connect-row:has(#device-info-grid:not([hidden])) {
+  grid-template-rows: auto 1fr;
+  align-items: start;
+}
+
+.connect-row.is-connected .device-card,
+.connect-row:has(#device-info-grid:not([hidden])) .device-card {
+  grid-row: 1 / span 2;
+  padding: 12px 16px;
 }
 
 .device-empty {
@@ -939,8 +976,27 @@ footer {
 
 @media (max-width: 720px) {
   .mode-grid,
-  .connect-row {
+  .connect-row,
+  .connect-row.is-connected,
+  .connect-row:has(#device-info-grid:not([hidden])) {
     grid-template-columns: 1fr;
+    grid-template-rows: auto;
+    gap: 12px;
+  }
+
+  .connect-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .connect-actions .primary-btn,
+  .connect-actions .link-btn,
+  .device-card,
+  .connect-row.is-connected .device-card,
+  .connect-row:has(#device-info-grid:not([hidden])) .device-card {
+    grid-column: auto;
+    grid-row: auto;
   }
 
   .device-specs {

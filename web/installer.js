@@ -235,18 +235,21 @@ function renderDeviceCard(info) {
   const gridEl = $("device-info-grid");
   const flashBtn = $("btn-start-flash");
   const disBtn = $("btn-disconnect");
+  const connectRow = gridEl?.closest(".connect-row");
 
   if (!info) {
     if (emptyEl) emptyEl.hidden = false;
     if (gridEl) gridEl.hidden = true;
     if (flashBtn) flashBtn.disabled = true;
     if (disBtn) disBtn.hidden = true;
+    if (connectRow) connectRow.classList.remove("is-connected");
     return;
   }
 
   if (emptyEl) emptyEl.hidden = true;
   if (gridEl) gridEl.hidden = false;
   if (disBtn) disBtn.hidden = false;
+  if (connectRow) connectRow.classList.add("is-connected");
 
   $("dev-model").textContent = info.compatible
     ? "小纸 Pico (ESP32-S3)"
