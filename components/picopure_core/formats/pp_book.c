@@ -81,6 +81,7 @@ struct pp_book_doc {
     // 字节流窗口状态（TXT / MD / RTF）与内存窗口复用缓存
     pp_encoding_t    txt_enc;
     uint32_t         txt_bom_len;
+    int              rtf_uc_skip;      ///< RTF 头部声明的默认 \ucN 跳过字节数 / Default RTF \ucN skip count
     uint32_t         cur_byte_off;
     bool             stream_win_valid;
     uint32_t         stream_win_start;
@@ -946,6 +947,25 @@ static void precollect_aside_footnotes(pp_book_doc_t *doc, const char *xhtml_buf
     }
 }
 
+// HTML5 raw-text 结束标签大小写不敏感扫描（用于 <script> / <style>，免疫内部 '<' 比较运算符）。
+// Case-insensitive raw-text closing tag scan for <script>/<style> immune to embedded '<' operators.
+static const char *find_closing_raw_tag_ci(const char *p, const char *tag_name) {
+    size_t nlen = strlen(tag_name);
+    while (*p) {
+        if (p[0] == '<' && p[1] == '/') {
+            size_t k = 0;
+            while (k < nlen && tolower((unsigned char)p[2 + k]) == (unsigned char)tag_name[k]) k++;
+            if (k == nlen) {
+                const char *q = p + 2 + nlen;
+                while (*q && isspace((unsigned char)*q)) q++;
+                if (*q == '>') return q + 1;
+            }
+        }
+        p++;
+    }
+    return NULL;
+}
+
 static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup,
                                      const char *base_href, bool preserve_plain_newlines) {
     doc->block_count = 0;
@@ -977,7 +997,18 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
                 continue;
             }
             const char *gt = strchr(p, '>');
-            if (!gt) break;
+            // 孤立 '<' 或纯文本中的数学比较（如 x < 5）当作普通字符输出，绝不截断整章。
+            // Treat unclosed '<' or plain-text comparisons (e.g. x < 5) as literal '<' instead of truncating.
+            bool looks_like_tag = (gt != NULL) &&
+                                  (p[1] == '/' || p[1] == '!' || p[1] == '?' || isalpha((unsigned char)p[1])) &&
+                                  (!preserve_plain_newlines || (size_t)(gt - p) < 256U);
+            if (!looks_like_tag) {
+                if (skip_depth == 0 && !in_figcaption) {
+                    cp_arena[cp_used++] = '<';
+                }
+                p++;
+                continue;
+            }
             // 基于原始标签末端检测自闭合 '/>'，避免超长标签截断后漏判。
             // Check self-closing '/>' on the original tag slice before truncating into tag[].
             bool raw_self_close = (gt > p + 1 && *(gt - 1) == '/');
@@ -997,11 +1028,21 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
                 low_name[k] = (char)tolower((unsigned char)tname[k]);
             }
 
+            // <script> / <style> 按 HTML5 raw-text 语义直接跳到配对结束标签，防止内部 '<' 卡死 skip_depth。
+            // Skip <script>/<style> as HTML5 raw text so embedded '<' operators never stick skip_depth.
+            if (!closing && !raw_self_close &&
+                (strcmp(low_name, "script") == 0 || strcmp(low_name, "style") == 0)) {
+                const char *after_end = find_closing_raw_tag_ci(p, low_name);
+                if (!after_end) break;
+                p = after_end;
+                continue;
+            }
+
             if (strcmp(low_name, "head") == 0 || strcmp(low_name, "style") == 0 ||
                 strcmp(low_name, "script") == 0 || strcmp(low_name, "aside") == 0 ||
                 strcmp(low_name, "description") == 0 || strcmp(low_name, "binary") == 0) {
-                // 使用嵌套深度计数，避免 <head><style>...</style><title>...</title></head> 提前退出跳过态。
-                // Track nested skip depth so closing an inner <style> does not exit <head> prematurely.
+                // 使用嵌套深度计数，避免 <head><aside>...</aside><title>...</title></head> 提前退出跳过态。
+                // Track nested skip depth so closing an inner skipped tag does not exit <head> prematurely.
                 if (!raw_self_close) {
                     if (!closing) skip_depth++;
                     else if (skip_depth > 0) skip_depth--;
@@ -1014,6 +1055,17 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
             if (strcmp(low_name, "figcaption") == 0) { in_figcaption = !closing; continue; }
 
             if (!closing && (strcmp(low_name, "img") == 0 || strcmp(low_name, "image") == 0)) {
+                if (active_fn_id >= 0) {
+                    uint32_t cur_rel = (uint32_t)(cp_used - blk_cp_start);
+                    if (cur_rel > active_fn_cp0 && (cur_rel - active_fn_cp0) < 24U && fn_used < fn_cap) {
+                        fn_arena[fn_used++] = (pp_inline_fn_t){
+                            .char_index  = active_fn_cp0,
+                            .char_len    = (uint8_t)(cur_rel - active_fn_cp0),
+                            .footnote_id = (uint8_t)active_fn_id,
+                        };
+                    }
+                    active_fn_id = -1;
+                }
                 if (cp_used > blk_cp_start) {
                     pp_rich_block_t *b = doc_push_block(doc);
                     if (b) {
@@ -1088,13 +1140,16 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
                         }
                     }
                 } else if (active_fn_id >= 0) {
-                    uint16_t len = (uint16_t)((cp_used - blk_cp_start) - active_fn_cp0);
-                    if (len > 0 && len < 24 && fn_used < fn_cap) {
-                        fn_arena[fn_used++] = (pp_inline_fn_t){
-                            .char_index  = active_fn_cp0,
-                            .char_len    = (uint8_t)len,
-                            .footnote_id = (uint8_t)active_fn_id,
-                        };
+                    uint32_t cur_rel = (uint32_t)(cp_used - blk_cp_start);
+                    if (cur_rel > active_fn_cp0) {
+                        uint32_t len = cur_rel - active_fn_cp0;
+                        if (len > 0U && len < 24U && fn_used < fn_cap) {
+                            fn_arena[fn_used++] = (pp_inline_fn_t){
+                                .char_index  = active_fn_cp0,
+                                .char_len    = (uint8_t)len,
+                                .footnote_id = (uint8_t)active_fn_id,
+                            };
+                        }
                     }
                     active_fn_id = -1;
                 }
@@ -1108,6 +1163,17 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
             if (!closing && (strcmp(low_name, "hr") == 0 ||
                              strcmp(low_name, "empty-line") == 0 ||
                              strcmp(low_name, "mbp:pagebreak") == 0)) {
+                if (active_fn_id >= 0) {
+                    uint32_t cur_rel = (uint32_t)(cp_used - blk_cp_start);
+                    if (cur_rel > active_fn_cp0 && (cur_rel - active_fn_cp0) < 24U && fn_used < fn_cap) {
+                        fn_arena[fn_used++] = (pp_inline_fn_t){
+                            .char_index  = active_fn_cp0,
+                            .char_len    = (uint8_t)(cur_rel - active_fn_cp0),
+                            .footnote_id = (uint8_t)active_fn_id,
+                        };
+                    }
+                    active_fn_id = -1;
+                }
                 if (cp_used > blk_cp_start) {
                     pp_rich_block_t *b = doc_push_block(doc);
                     if (b) {
@@ -1139,6 +1205,17 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
                                    strcmp(low_name, "text-author") == 0);
 
             if (is_heading_tag || is_quote_tag || is_para_tag) {
+                if (active_fn_id >= 0) {
+                    uint32_t cur_rel = (uint32_t)(cp_used - blk_cp_start);
+                    if (cur_rel > active_fn_cp0 && (cur_rel - active_fn_cp0) < 24U && fn_used < fn_cap) {
+                        fn_arena[fn_used++] = (pp_inline_fn_t){
+                            .char_index  = active_fn_cp0,
+                            .char_len    = (uint8_t)(cur_rel - active_fn_cp0),
+                            .footnote_id = (uint8_t)active_fn_id,
+                        };
+                    }
+                    active_fn_id = -1;
+                }
                 if (cp_used > blk_cp_start) {
                     pp_rich_block_t *b = doc_push_block(doc);
                     if (b) {
@@ -1202,6 +1279,7 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
         if (cp == '\r') continue;
         if (cp == '\n') {
             if (preserve_plain_newlines) {
+                active_fn_id = -1;
                 if (cp_used > blk_cp_start) {
                     pp_rich_block_t *b = doc_push_block(doc);
                     if (b) {
@@ -2176,6 +2254,7 @@ static bool mobi_load_spine(pp_book_doc_t *doc, uint16_t spine_idx) {
             fread(comp_rec, 1, clen, doc->fp) != clen) break;
         clen = mobi_trim_trailing_extra(comp_rec, clen, doc->mobi_extra_flags);
         if (doc->mobi_compression == 1) {
+            if (clen > half_cap - raw_used) clen = half_cap - raw_used;
             memcpy(raw_out + raw_used, comp_rec, clen);
             raw_used += clen;
         } else {
@@ -2782,15 +2861,22 @@ static bool md_load_window_blocks(pp_book_doc_t *doc, uint32_t start_byte) {
             in_fence = !in_fence;
             continue;
         }
-        if (!in_fence && llen >= 3 &&
-            ((cp_buf[ls] == '-' && cp_buf[ls + 1] == '-' && cp_buf[ls + 2] == '-') ||
-             (cp_buf[ls] == '*' && cp_buf[ls + 1] == '*' && cp_buf[ls + 2] == '*'))) {
-            pp_rich_block_t *hb = doc_push_block(doc);
-            if (!hb) break;
-            hb->kind           = PP_BLK_HR;
-            hb->src_offset     = off_buf[ls];
-            hb->src_end_offset = (i < n_cps) ? off_buf[i] : win_end;
-            continue;
+        if (!in_fence && llen >= 3 && (cp_buf[ls] == '-' || cp_buf[ls] == '*')) {
+            uint32_t sym = cp_buf[ls];
+            size_t sym_cnt = 0;
+            bool hr_only = true;
+            for (size_t k = ls; k < le; ++k) {
+                if (cp_buf[k] == sym) sym_cnt++;
+                else if (cp_buf[k] != ' ' && cp_buf[k] != '\t') { hr_only = false; break; }
+            }
+            if (hr_only && sym_cnt >= 3U) {
+                pp_rich_block_t *hb = doc_push_block(doc);
+                if (!hb) break;
+                hb->kind           = PP_BLK_HR;
+                hb->src_offset     = off_buf[ls];
+                hb->src_end_offset = (i < n_cps) ? off_buf[i] : win_end;
+                continue;
+            }
         }
 
         pp_block_kind_t kind = in_fence ? PP_BLK_QUOTE : PP_BLK_PARAGRAPH;
@@ -2856,10 +2942,11 @@ static bool rtf_load_window_blocks(pp_book_doc_t *doc, uint32_t start_byte) {
     uint32_t *off_buf = cp_buf + 8192U;
     const size_t max_cps = 8000U;
 
-    // 外层迭代循环跨 16KB 分块保留 brace_depth / skip_depth / uc_skip，杜绝大图/大头尾递归爆栈与状态丢失。
-    // Outer loop preserves brace_depth/skip_depth/uc_skip across 16KB chunks without tail recursion.
+    // 外层迭代循环跨 16KB 分块保留 brace_depth / skip_depth / uc_skip（初值来自头部预扫的 rtf_uc_skip），
+    // 并在非 EOF 分块末尾预留 32B 安全边界防止转义控制字被跨块截断。
+    // Preserve brace_depth/skip_depth/uc_skip (seeded from header rtf_uc_skip) and keep a 32B boundary guard.
     int brace_depth = 0, skip_depth = -1;
-    int uc_skip = 1;
+    int uc_skip = (doc->rtf_uc_skip >= 0 && doc->rtf_uc_skip <= 4) ? doc->rtf_uc_skip : 1;
     uint32_t cur_start = start_byte;
     uint32_t final_win_end = start_byte;
     doc->block_count = 0;
@@ -2869,9 +2956,14 @@ static bool rtf_load_window_blocks(pp_book_doc_t *doc, uint32_t start_byte) {
         if (fseek(doc->fp, (long)cur_start, SEEK_SET) != 0) return false;
         size_t got = fread(raw, 1, to_rd, doc->fp);
         if (got == 0) break;
+        const bool is_eof_chunk = (cur_start + (uint32_t)got >= doc->file_size);
+        const size_t safe_end   = (!is_eof_chunk && got > 32U) ? (got - 32U) : got;
 
         size_t n_cps = 0, p = 0;
         while (p < got && n_cps + 4 < max_cps) {
+            if (!is_eof_chunk && p >= safe_end && p > 0U && (raw[p] == '\\' || raw[p] == '{')) {
+                break; // 留给下一块从完整控制字/分组起点解析 / Defer token spanning chunk boundary
+            }
             size_t b0 = p;
             uint8_t c = raw[p++];
             if (c == '{') {
@@ -3278,6 +3370,21 @@ pp_book_doc_t *pp_book_open(const char *path, const pp_config_t *cfg,
         if (fseek(doc->fp, 0, SEEK_SET) == 0) slen = fread(sample, 1, sample_cap, doc->fp);
         size_t bom = 0;
         doc->txt_enc     = (doc->fmt == PP_FMT_RTF) ? PP_ENC_UTF8 : pp_encoding_detect(sample, slen, &bom);
+        doc->rtf_uc_skip = 1;
+        if (doc->fmt == PP_FMT_RTF && slen > 4U) {
+            // 预扫 RTF 头部顶层 \ucN（如 Word/WPS 中文 RTF 常见 \uc2），防止翻页滑窗重载丢失跳过计数。
+            // Pre-scan RTF header for default \ucN (e.g. \uc2 in CJK RTF) so sliding-window reloads keep it.
+            int depth = 0;
+            for (size_t i = 0; i + 3 < slen; ++i) {
+                if (sample[i] == '{') { depth++; continue; }
+                if (sample[i] == '}') { if (depth > 0) depth--; continue; }
+                if (depth <= 1 && sample[i] == '\\' && sample[i + 1] == 'u' && sample[i + 2] == 'c' &&
+                    isdigit((unsigned char)sample[i + 3])) {
+                    int v = sample[i + 3] - '0';
+                    if (v >= 0 && v <= 4) doc->rtf_uc_skip = v;
+                }
+            }
+        }
         hal_psram_free(sample);
         doc->txt_bom_len = (uint32_t)bom;
         if (doc->fmt == PP_FMT_MD) {
@@ -3679,7 +3786,7 @@ bool pp_book_prev_page(pp_book_doc_t *doc, uint16_t canvas_w, uint16_t canvas_h,
         uint32_t probe = back, best_prev = back;
         pp_typeset_page_t *trial = (pp_typeset_page_t *)hal_psram_alloc(sizeof(pp_typeset_page_t));
         if (!trial) return false;
-        for (int guard = 0; guard < 24 && probe < doc->cur_byte_off; ++guard) {
+        for (int guard = 0; guard < 128 && probe < doc->cur_byte_off; ++guard) {
             best_prev = probe;
             uint16_t sb = 0;
             uint32_t sc = 0;
@@ -3710,7 +3817,7 @@ bool pp_book_prev_page(pp_book_doc_t *doc, uint16_t canvas_w, uint16_t canvas_h,
     uint32_t c = 0, prev_c = 0;
     pp_typeset_page_t *trial = (pp_typeset_page_t *)hal_psram_alloc(sizeof(pp_typeset_page_t));
     if (!trial) return false;
-    for (int guard = 0; guard < 256; ++guard) {
+    for (int guard = 0; guard < 4096; ++guard) {
         prev_b = b;
         prev_c = c;
         if (!pp_typeset_layout_page(doc->blocks, doc->block_count, b, c,
@@ -3719,6 +3826,10 @@ bool pp_book_prev_page(pp_book_doc_t *doc, uint16_t canvas_w, uint16_t canvas_h,
         if (!to_end_of_prev &&
             (trial->next_block_idx > stop_blk ||
              (trial->next_block_idx == stop_blk && trial->next_cp_in_block >= stop_cp))) {
+            break;
+        }
+        if (trial->next_block_idx < b ||
+            (trial->next_block_idx == b && trial->next_cp_in_block <= c)) {
             break;
         }
         b = trial->next_block_idx;

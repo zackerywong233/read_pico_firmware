@@ -355,6 +355,14 @@ static void scan_library_dir(void) {
         }
 
         DIR *d = opendir(dir_path);
+        if (!d && s_app.cur_rel_dir[0]) {
+            // 若当前子目录在无线传书/U 盘模式中被删除，自动回退根目录避免卡死在失效空目录。
+            // Auto-fallback to /Books root if the active subfolder was removed externally.
+            s_app.cur_rel_dir[0] = '\0';
+            s_app.has_resume_card = pp_store_load_last_session(&s_app.resume_anchor);
+            snprintf(dir_path, sizeof(dir_path), "%s/Books", hal_sdcard_root());
+            d = opendir(dir_path);
+        }
         if (d) {
             struct dirent *ent;
             while ((ent = readdir(d)) != NULL && s_app.lib_count < MAX_LIB_ITEMS - 1) {
@@ -578,7 +586,16 @@ static void flush_reading_stats(bool new_session) {
         refresh_pmu_snapshot_ex(false);
         pp_reading_anchor_t anc;
         pp_book_fill_anchor(s_app.doc, &anc);
+        if (s_app.book_stats_seeded) {
+            anc.total_read_sec = s_app.book_total_read_sec;
+            anc.read_sessions  = s_app.book_read_sessions;
+        }
         (void)pp_store_record_reading_activity(&anc, add_sec, add_pg, new_session, &s_app.pmu);
+        s_app.book_total_read_sec += add_sec;
+        if (new_session) {
+            s_app.book_read_sessions = s_app.book_read_sessions ? (s_app.book_read_sessions + 1U) : 1U;
+        }
+        s_app.book_stats_seeded = true;
     }
 }
 
@@ -657,6 +674,10 @@ static bool open_book_at_path(const char *path, bool use_saved_progress) {
 
     s_app.doc                   = ndoc;
     s_app.toast_msg[0]          = '\0';
+    s_app.search_query[0]       = '\0';
+    s_app.search_hit_count      = 0;
+    s_app.search_hit_page       = 0;
+    s_app.search_focus_idx      = 0;
     s_app.jump_undo.valid       = false;
     s_app.flips_since_gc16      = 0;
     s_app.read_tick_ms          = hal_uptime_ms();
@@ -783,6 +804,34 @@ static int draw_status_battery(pp_canvas_t *c, int right_x, int y_top, uint8_t p
     pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, px_size, 0, 2, PP_GRAY_DARK,
                       ix + icon_w + nub_w + gap, y_top, text_w + 4, bat);
     return total_w;
+}
+
+// 在深色/摄影背景（壁纸、真实书封锁屏）右上角绘制带白底黑框衬底的电量胶囊，避免深色画面淹没电量图标。
+// Draw battery status inside a crisp white-fill / black-border pill so it stays legible over dark wallpapers/covers.
+static void draw_status_battery_pill(pp_canvas_t *c, int right_x, int y_top, uint8_t px_size) {
+    uint8_t pct = s_app.pmu.battery_percent;
+    if (pct > 100) pct = 100;
+    bool critical_warn = (!s_app.pmu.is_charging && pct <= 10);
+    if (critical_warn) {
+        // 临界低电自身已带黑底白字反色胶囊，补 1px 白外框即可在黑底壁纸上清晰可见。
+        // Critical pill is already inverted black-on-white; add 1px white outline via direct draw.
+        int w = draw_status_battery(c, right_x, y_top, px_size);
+        pp_canvas_stroke_rect(c, right_x - w - 1, y_top - 4, w + 2, px_size + 8, 1, PP_GRAY_WHITE);
+        return;
+    }
+    char bat[24];
+    snprintf(bat, sizeof(bat), "%u%%", (unsigned)pct);
+    int icon_w = (px_size >= 26) ? 28 : 26;
+    int text_w = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, px_size, bat);
+    int inner_w = icon_w + 3 + 5 + text_w;
+    int pad_x = 10, pad_y = 5;
+    int px = right_x - inner_w - pad_x;
+    int py = y_top - pad_y;
+    int pw = inner_w + pad_x * 2;
+    int ph = (int)px_size + pad_y * 2;
+    pp_canvas_fill_rect(c, px, py, pw, ph, PP_GRAY_WHITE);
+    pp_canvas_stroke_rect(c, px, py, pw, ph, 1, PP_GRAY_BLACK);
+    (void)draw_status_battery(c, right_x, y_top, px_size);
 }
 
 static void draw_topbar_ex(pp_canvas_t *c, const char *left_title, const char *right_info,
@@ -2292,11 +2341,15 @@ typedef struct {
     int query_h;
     int list_y;
     int list_h;
+    int pager_y;
+    int pager_h;
     int kb_y;
     int kb_row_h;
     int per_page;
     pp_rect_t btn_bksp;
     pp_rect_t btn_clear;
+    pp_rect_t btn_prev_hits;
+    pp_rect_t btn_next_hits;
     pp_rect_t btn_space;
     pp_rect_t btn_go;
 } chapter_search_layout_t;
@@ -2311,12 +2364,21 @@ static void compute_chapter_search_layout(uint16_t cw, uint16_t ch, chapter_sear
     int kb_total_h = L->kb_row_h * 5 + 32;
     L->kb_y     = ch - kb_total_h;
     L->list_y   = L->query_y + L->query_h + 10;
-    L->list_h   = L->kb_y - L->list_y - 8;
     L->per_page = landscape ? 3 : 5;
+    bool need_pager = (s_app.search_hit_count > L->per_page);
+    L->pager_h  = need_pager ? (landscape ? 40 : 48) : 0;
+    L->pager_y  = need_pager ? (L->kb_y - L->pager_h - 10) : (L->kb_y - 8);
+    L->list_h   = L->pager_y - L->list_y - (need_pager ? 4 : 0);
 
     const int bw = 88;
     L->btn_clear = (pp_rect_t){ (int16_t)(cw - 20 - bw), (int16_t)L->query_y, (int16_t)bw, (int16_t)L->query_h };
     L->btn_bksp  = (pp_rect_t){ (int16_t)(L->btn_clear.x - 8 - bw), (int16_t)L->query_y, (int16_t)bw, (int16_t)L->query_h };
+
+    if (need_pager) {
+        int pbw = 136;
+        L->btn_prev_hits = (pp_rect_t){ 20, (int16_t)L->pager_y, (int16_t)pbw, (int16_t)L->pager_h };
+        L->btn_next_hits = (pp_rect_t){ (int16_t)(cw - 20 - pbw), (int16_t)L->pager_y, (int16_t)pbw, (int16_t)L->pager_h };
+    }
 
     int r4y = L->kb_y + 4 * (L->kb_row_h + 6);
     int sp_w = (cw - 40 - 12) * 3 / 5;
@@ -2379,6 +2441,18 @@ static void render_view_chapter_search(pp_canvas_t *c) {
             snprintf(line, sizeof(line), "%d. %s", idx + 1, s_app.search_hits[idx].snippet);
             pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 2, PP_GRAY_BLACK,
                               28, ry + (row_h - PP_UI_PX_FOOTER) / 2, c->width - 56, line);
+        }
+        if (L.pager_h > 0) {
+            int total_pg = (s_app.search_hit_count + L.per_page - 1) / L.per_page;
+            draw_button_ex(c, L.btn_prev_hits, "◀ 上页", PP_UI_PX_FOOTER, false, s_app.search_hit_page <= 0);
+            char pinfo[32];
+            snprintf(pinfo, sizeof(pinfo), "第 %d / %d 页", s_app.search_hit_page + 1, total_pg);
+            int pw = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, pinfo);
+            pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, 0, 2, PP_GRAY_DARK,
+                              (c->width - pw) / 2, L.pager_y + (L.pager_h - PP_UI_PX_FOOTER) / 2,
+                              pw + 8, pinfo);
+            draw_button_ex(c, L.btn_next_hits, "下页 ▶", PP_UI_PX_FOOTER, false,
+                           s_app.search_hit_page + 1 >= total_pg);
         }
     }
 
@@ -2503,6 +2577,7 @@ static void render_view_reading_stats(pp_canvas_t *c) {
         draw_button_ex(c, (pp_rect_t){ (int16_t)(c->width - 296), (int16_t)(footer_y + 12), 276, (int16_t)(footer_h - 24) },
                        is_hm_sleep ? "✓ 已设为休眠锁屏" : "设为休眠锁屏热力图",
                        PP_UI_PX_BADGE, is_hm_sleep, false);
+        if (s_app.toast_msg[0]) draw_toast_banner(c, footer_y - 48);
         return;
     }
 
@@ -2559,6 +2634,7 @@ static void render_view_reading_stats(pp_canvas_t *c) {
                       (c->width - pw) / 2, footer_y + (footer_h - PP_UI_PX_FOOTER) / 2, pw + 8, pg_lbl);
     draw_button_ex(c, (pp_rect_t){ (int16_t)(c->width - 20 - 168), (int16_t)py, 168, (int16_t)ph },
                    "下一页 ▶", PP_UI_PX_BADGE, false, s_app.excerpt_page + 1 >= total_pages);
+    if (s_app.toast_msg[0]) draw_toast_banner(c, footer_y - 48);
 }
 
 static void draw_settings_row(pp_canvas_t *c, const settings_layout_t *S, int i, bool clear_bg) {
@@ -2991,57 +3067,54 @@ static int cmp_str_ptr(const void *a, const void *b) {
     return strcasecmp(sa, sb);
 }
 
-static bool pick_wallpaper_path(uint16_t index, char *out_path, size_t cap, uint32_t *out_total) {
-    if (out_total) *out_total = 0;
-    if (!out_path || cap == 0 || !hal_storage_is_mounted()) return false;
-    out_path[0] = '\0';
-
-    const char *sub_candidates[3] = { "wallpapers", "Wallpapers", "Lockscreen" };
-    char dir_path[PP_MAX_PATH] = { 0 };
-    DIR *d = NULL;
-    for (int s = 0; s < 3; ++s) {
-        snprintf(dir_path, sizeof(dir_path), "%s/%s", hal_sdcard_root(), sub_candidates[s]);
-        d = opendir(dir_path);
-        if (!d) continue;
-        int found = 0;
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL) {
-            if (ent->d_name[0] != '.' && is_wallpaper_image_ext(ent->d_name)) {
-                found++;
-                break;
-            }
-        }
-        closedir(d);
-        if (found > 0) {
-            d = opendir(dir_path);
-            break;
-        }
-        d = NULL;
-    }
-    if (!d) return false;
-
-    enum { MAX_WP = 64 };
-    char *names[MAX_WP];
-    int count = 0;
+static void collect_wallpaper_dir(const char *dir_path, int depth,
+                                  char **out_paths, int max_wp, int *io_count) {
+    if (!dir_path || !out_paths || !io_count || *io_count >= max_wp) return;
+    DIR *d = opendir(dir_path);
+    if (!d) return;
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL && count < MAX_WP) {
-        if (ent->d_name[0] == '.' || !is_wallpaper_image_ext(ent->d_name)) continue;
-        size_t len = strlen(ent->d_name) + 1U;
+    while ((ent = readdir(d)) != NULL && *io_count < max_wp) {
+        if (ent->d_name[0] == '.') continue;
+        char full[PP_MAX_PATH];
+        int n = snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < 1) {
+                collect_wallpaper_dir(full, depth + 1, out_paths, max_wp, io_count);
+            }
+            continue;
+        }
+        if (!S_ISREG(st.st_mode) || st.st_size <= 16 || !is_wallpaper_image_ext(ent->d_name)) {
+            continue;
+        }
+        size_t len = (size_t)n + 1U;
         char *copy = (char *)hal_psram_alloc(len);
         if (!copy) break;
-        memcpy(copy, ent->d_name, len);
-        names[count++] = copy;
+        memcpy(copy, full, len);
+        out_paths[(*io_count)++] = copy;
     }
     closedir(d);
+}
 
-    if (count == 0) return false;
-    if (count > 1) qsort(names, (size_t)count, sizeof(names[0]), cmp_str_ptr);
+static int collect_wallpaper_paths(char **out_paths, int max_wp) {
+    if (!out_paths || max_wp <= 0 || !hal_storage_is_mounted()) return 0;
 
-    int pick = (int)(index % (uint16_t)count);
-    snprintf(out_path, cap, "%s/%s", dir_path, names[pick]);
-    if (out_total) *out_total = (uint32_t)count;
-    for (int i = 0; i < count; ++i) hal_psram_free(names[i]);
-    return true;
+    // 兼容标准 /wallpapers、大小写/单复数变体、历史 /Lockscreen 与中文 /壁纸目录（支持 1 级子目录）。
+    // Scan /wallpapers first, then common case/singular/legacy/Chinese folder aliases (including 1-level subfolders).
+    const char *sub_candidates[] = {
+        "wallpapers", "Wallpapers", "wallpaper", "Wallpaper", "Lockscreen", "壁纸"
+    };
+    char dir_path[PP_MAX_PATH] = { 0 };
+    int count = 0;
+    for (size_t s = 0; s < sizeof(sub_candidates) / sizeof(sub_candidates[0]); ++s) {
+        snprintf(dir_path, sizeof(dir_path), "%s/%s", hal_sdcard_root(), sub_candidates[s]);
+        collect_wallpaper_dir(dir_path, 0, out_paths, max_wp, &count);
+        if (count > 0) break;
+    }
+    if (count > 1) qsort(out_paths, (size_t)count, sizeof(out_paths[0]), cmp_str_ptr);
+    return count;
 }
 
 static void render_sleep_dark_vertical_bg(pp_canvas_t *c, const char *title,
@@ -3116,24 +3189,9 @@ static void render_sleep_dark_vertical_bg(pp_canvas_t *c, const char *title,
 }
 
 static bool render_sleep_wallpaper_bg(pp_canvas_t *c, const char *wp_path, uint32_t idx_1based, uint32_t total) {
-    FILE *f = fopen(wp_path, "rb");
-    if (!f) return false;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
-    long fsz = ftell(f);
-    if (fsz <= 16L || fsz > 1536L * 1024L || fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        return false;
-    }
-    uint8_t *buf = (uint8_t *)hal_psram_alloc((size_t)fsz);
-    if (!buf) { fclose(f); return false; }
-    size_t got = fread(buf, 1, (size_t)fsz, f);
-    fclose(f);
-    if (got != (size_t)fsz) { hal_psram_free(buf); return false; }
-
     pp_decoded_image_t dec;
-    bool ok = pp_image_decode_cover_4bpp(buf, got, c->width, c->height, false, &dec) &&
+    bool ok = pp_image_decode_cover_file_4bpp(wp_path, c->width, c->height, false, &dec) &&
               dec.pixels_4bpp != NULL;
-    hal_psram_free(buf);
     if (!ok) return false;
 
     pp_canvas_fill_rect(c, 0, 0, c->width, c->height, PP_GRAY_WHITE);
@@ -3188,44 +3246,63 @@ static epd_refresh_mode_t render_view_sleep(pp_canvas_t *c) {
         return (style == PP_SLEEP_CUSTOM_PNG) ? EPD_REFRESH_FULL_GC16 : EPD_REFRESH_FAST_DU;
     }
 
-    // 风格 6：/sdcard/wallpapers/ 多图轮播锁屏（带 4bpp .raw 预渲染缓存）
+    // 风格 6：/sdcard/wallpapers/ 多图轮播锁屏（流式低内存解码 + 单图失败自动跳过 + 4bpp .raw 预渲染缓存）
     if (style == PP_SLEEP_WALLPAPER_CYCLE) {
-        char wp_path[PP_MAX_PATH];
-        uint32_t wp_total = 0;
+        enum { MAX_WP = 64 };
+        char *wp_paths[MAX_WP];
+        int wp_total = collect_wallpaper_paths(wp_paths, MAX_WP);
         uint16_t cur_idx = s_app.cfg.wallpaper_index;
-        if (pick_wallpaper_path(cur_idx, wp_path, sizeof(wp_path), &wp_total) && wp_total > 0U) {
-            struct stat st;
-            uint32_t fsz_u = 0, mtime_u = 0;
-            if (stat(wp_path, &st) == 0) {
-                fsz_u   = (uint32_t)st.st_size;
-                mtime_u = (uint32_t)st.st_mtime;
-            }
-            uint32_t idx_1based = (uint32_t)(cur_idx % wp_total) + 1U;
-            uint32_t kh = lock_key_hash_bytes(0U, wp_path, strlen(wp_path));
-            kh = lock_key_hash_bytes(kh, &fsz_u, sizeof(fsz_u));
-            kh = lock_key_hash_bytes(kh, &mtime_u, sizeof(mtime_u));
-            kh = lock_key_hash_bytes(kh, &idx_1based, sizeof(idx_1based));
-            kh = lock_key_hash_bytes(kh, &wp_total, sizeof(wp_total));
+        bool rendered = false;
+        if (wp_total > 0) {
+            uint32_t wp_total_u = (uint32_t)wp_total;
+            for (int attempt = 0; attempt < wp_total; ++attempt) {
+                uint32_t try_idx = (uint32_t)((cur_idx + (uint32_t)attempt) % wp_total_u);
+                const char *wp_path = wp_paths[try_idx];
+                struct stat st;
+                uint32_t fsz_u = 0, mtime_u = 0;
+                if (stat(wp_path, &st) == 0) {
+                    fsz_u   = (uint32_t)st.st_size;
+                    mtime_u = (uint32_t)st.st_mtime;
+                }
+                uint32_t idx_1based = try_idx + 1U;
+                uint32_t kh = lock_key_hash_bytes(0U, wp_path, strlen(wp_path));
+                kh = lock_key_hash_bytes(kh, &fsz_u, sizeof(fsz_u));
+                kh = lock_key_hash_bytes(kh, &mtime_u, sizeof(mtime_u));
+                kh = lock_key_hash_bytes(kh, &idx_1based, sizeof(idx_1based));
+                kh = lock_key_hash_bytes(kh, &wp_total_u, sizeof(wp_total_u));
 
-            bool loaded = pp_store_lock_cache_load(c->fb, c->width, c->height, style, kh);
-            if (loaded) {
-                hal_display_mark_dirty(0, 0, c->width, c->height);
-            } else if (render_sleep_wallpaper_bg(c, wp_path, idx_1based, wp_total)) {
-                (void)pp_store_lock_cache_save(c->fb, c->width, c->height, style, kh);
-                loaded = true;
+                bool loaded = pp_store_lock_cache_load(c->fb, c->width, c->height, style, kh);
+                if (loaded) {
+                    hal_display_mark_dirty(0, 0, c->width, c->height);
+                } else if (render_sleep_wallpaper_bg(c, wp_path, idx_1based, wp_total_u)) {
+                    (void)pp_store_lock_cache_save(c->fb, c->width, c->height, style, kh);
+                    loaded = true;
+                }
+                if (loaded) {
+                    s_app.cfg.wallpaper_index = (uint16_t)((try_idx + 1U) % wp_total_u);
+                    (void)pp_store_save_config(&s_app.cfg);
+                    rendered = true;
+                    break;
+                }
             }
-            if (loaded) {
-                s_app.cfg.wallpaper_index = (uint16_t)((cur_idx + 1U) % wp_total);
-                (void)pp_store_save_config(&s_app.cfg);
-                (void)draw_status_battery(c, c->width - 24, 16, PP_UI_PX_FOOTER);
-                return EPD_REFRESH_FULL_GC16;
-            }
+            for (int i = 0; i < wp_total; ++i) hal_psram_free(wp_paths[i]);
         }
-        // 目录为空或解码失败时给出温和指引卡片 / Graceful empty-folder guidance card
+        if (rendered) {
+            draw_status_battery_pill(c, c->width - 24, 16, PP_UI_PX_FOOTER);
+            return EPD_REFRESH_FULL_GC16;
+        }
+        // 目录为空与全部解码失败区分提示，避免目录内已有图片却误报为空目录。
+        // Distinguish empty folder from all-decode-failed so existing wallpapers never falsely report empty.
         pp_canvas_clear(c);
         (void)draw_status_battery(c, c->width - 28, 24, PP_UI_PX_FOOTER);
+        char m1_buf[72];
         const char *m1 = "wallpapers/ 目录暂无壁纸图片";
         const char *m2 = "请通过无线传书「壁纸」或放入 TF 卡 /wallpapers/ 目录";
+        if (wp_total > 0) {
+            snprintf(m1_buf, sizeof(m1_buf), "壁纸图片解码失败（检测到 %d 张）", wp_total);
+            m1 = m1_buf;
+            m2 = "请确认图片为标准 JPG / PNG / BMP 且未损坏";
+        }
         int w1 = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_LG, m1);
         int w2 = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_FOOTER, m2);
         pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_LG, 1, 2, PP_GRAY_BLACK,
@@ -3284,7 +3361,7 @@ static epd_refresh_mode_t render_view_sleep(pp_canvas_t *c) {
         kh = lock_key_hash_bytes(kh, &pct, sizeof(pct));
         if (pp_store_lock_cache_load(c->fb, c->width, c->height, style, kh)) {
             hal_display_mark_dirty(0, 0, c->width, c->height);
-            (void)draw_status_battery(c, c->width - 24, 18, PP_UI_PX_FOOTER);
+            draw_status_battery_pill(c, c->width - 24, 18, PP_UI_PX_FOOTER);
             return EPD_REFRESH_FULL_GC16;
         }
 
@@ -3323,7 +3400,11 @@ static epd_refresh_mode_t render_view_sleep(pp_canvas_t *c) {
             pp_store_draw_fullscreen_cover(c, crc, t, b, pct);
         }
         (void)pp_store_lock_cache_save(c->fb, c->width, c->height, style, kh);
-        (void)draw_status_battery(c, c->width - 24, 18, PP_UI_PX_FOOTER);
+        if (has_real_cov) {
+            draw_status_battery_pill(c, c->width - 24, 18, PP_UI_PX_FOOTER);
+        } else {
+            (void)draw_status_battery(c, c->width - 24, 18, PP_UI_PX_FOOTER);
+        }
         return EPD_REFRESH_FULL_GC16;
     }
 
@@ -3565,12 +3646,28 @@ static void reload_external_fonts_and_dicts(void) {
     pp_dict_reload_external(dicts_dir);
 }
 
+static void sync_hal_timezone_to_config(void) {
+    int16_t hal_tz = hal_pmu_get_timezone();
+    if (hal_tz >= -720 && hal_tz <= 840 && hal_tz != s_app.cfg.tz_offset_min) {
+        s_app.cfg.tz_offset_min = hal_tz;
+        (void)pp_store_save_config(&s_app.cfg);
+    }
+}
+
 static void enter_sleep_flow(void) {
+    refresh_pmu_snapshot();
     save_active_book_progress();
+    sync_hal_timezone_to_config();
     (void)pp_store_save_config(&s_app.cfg);
+
+    uint8_t sstyle = s_app.cfg.sleep_screen_style % PP_SLEEP_STYLE_COUNT;
+    bool had_ephemeral = (s_app.toast_msg[0] != '\0') || s_app.show_credits;
+    s_app.toast_msg[0] = '\0';
+    s_app.show_credits = false;
 
     if (s_app.view == PP_VIEW_WIFI_TRANSFER) {
         hal_wifi_portal_stop();
+        sync_hal_timezone_to_config();
         reload_external_fonts_and_dicts();
         scan_library_dir();
         s_app.view = PP_VIEW_LIBRARY;
@@ -3588,15 +3685,17 @@ static void enter_sleep_flow(void) {
                s_app.view == PP_VIEW_BOOK_FINISHED_POPOVER) {
         s_app.view = PP_VIEW_READER;
         paint_current_view(EPD_REFRESH_FAST_DU, false);
+    } else if (had_ephemeral && (sstyle == PP_SLEEP_RETAIN_PAGE || sstyle == PP_SLEEP_CUSTOM_PNG)) {
+        // 清理临时 Toast 或开源致谢蒙版，避免定格休眠将瞬时提示永久烙在锁屏画面上。
+        // Repaint clean underlying view so temporary toasts or credits overlay are not frozen on retain-page sleep.
+        paint_current_view(EPD_REFRESH_FAST_DU, false);
     }
 
-    s_app.show_credits = false;
     s_app.prev_view_before_sleep = s_app.view;
     s_app.view = PP_VIEW_SLEEP;
 
     // 摄影壁纸、真实封面与自带纯黑底的「黑底竖排大字」锁屏不叠加深色反相，避免照片反色成负片。
     // Do not double-invert photo wallpapers, book covers, or the native dark-vertical slipcase screen.
-    uint8_t sstyle = s_app.cfg.sleep_screen_style % PP_SLEEP_STYLE_COUNT;
     bool suspend_invert = s_app.cfg.dark_mode &&
                           (sstyle == PP_SLEEP_DARK_VERTICAL ||
                            sstyle == PP_SLEEP_WALLPAPER_CYCLE ||
@@ -3677,6 +3776,7 @@ static void start_wifi_transfer_view(void) {
 
 static void stop_wifi_transfer_view(void) {
     hal_wifi_portal_stop();
+    sync_hal_timezone_to_config();
     reload_external_fonts_and_dicts();
     scan_library_dir();
     s_app.view = PP_VIEW_LIBRARY;
@@ -3758,6 +3858,9 @@ static void cycle_font_panel_row(int row, int old_focus) {
             char fonts_dir[PP_MAX_PATH] = { 0 };
             if (hal_storage_is_mounted()) snprintf(fonts_dir, sizeof(fonts_dir), "%s/Fonts", hal_sdcard_root());
             pp_font_select_body(fonts_dir, fe->file_name, fe->face_index);
+            if (s_app.cfg.ui_follow_reader_font) {
+                need_full_repaint = true;
+            }
         } else if (row == 1) {
             // 字形缓存键已含 weight_level，无需清空缓存即可瞬时对比 4 档字重。
             // Glyph cache key includes weight_level; keep cache warm for instant weight comparisons.
@@ -3819,7 +3922,7 @@ static void cycle_font_panel_row(int row, int old_focus) {
         }
     }
     if (need_full_repaint) {
-        paint_current_view(EPD_REFRESH_FAST_DU, false);
+        paint_current_view(EPD_REFRESH_PARTIAL_GC16, false);
     } else {
         paint_font_panel_partial(true, had_active_preset, row, old_focus);
     }
@@ -3829,6 +3932,10 @@ static void apply_preset_slot(int pidx) {
     if (pidx < 0 || pidx >= PP_PRESET_COUNT) return;
     const pp_style_preset_t *p = &s_app.cfg.presets[pidx];
     s_app.cfg.active_preset               = (int8_t)pidx;
+    if (p->font_file[0]) {
+        strncpy(s_app.pending_style.font_file, p->font_file, sizeof(s_app.pending_style.font_file) - 1);
+        s_app.pending_style.face_index = p->face_index;
+    }
     s_app.pending_style.font_size_px      = p->font_size_px;
     s_app.pending_style.weight_level      = p->weight_level;
     s_app.pending_style.contrast_mode     = p->contrast_mode;
@@ -3837,7 +3944,7 @@ static void apply_preset_slot(int pidx) {
     s_app.pending_style.para_spacing_x100 = p->para_spacing_x100;
     s_app.pending_style.margin_h_px       = p->margin_h_px;
     pp_font_clear_glyph_cache();
-    paint_current_view(EPD_REFRESH_FAST_DU, false);
+    paint_current_view(EPD_REFRESH_PARTIAL_GC16, false);
 }
 
 static void trigger_local_ota_from_settings(void) {
@@ -4142,8 +4249,15 @@ static void jump_to_saved_excerpt(const pp_excerpt_t *ex) {
     }
     if (!same_book) {
         pp_reading_anchor_t saved;
-        if (!pp_store_load_progress(ex->book_crc32, &saved) || !saved.book_path[0]) return;
-        if (!open_book_at_path(saved.book_path, false)) return;
+        if (!pp_store_load_progress(ex->book_crc32, &saved) || !saved.book_path[0]) {
+            show_toast("未找到原书文件，可能已移动或删除", 2200ULL);
+            paint_current_view(EPD_REFRESH_FAST_DU, false);
+            return;
+        }
+        if (!open_book_at_path(saved.book_path, false)) {
+            paint_current_view(EPD_REFRESH_FAST_DU, false);
+            return;
+        }
     }
     if (s_app.doc) {
         (void)pp_book_jump_to_anchor(s_app.doc, ex->spine_index, ex->block_index, ex->offset,
@@ -4366,10 +4480,16 @@ static void handle_key_event(uint8_t key_id, bool is_long) {
             if (key_id == HAL_KEY_2) {
                 s_app.view = PP_VIEW_READER;
                 paint_current_view(EPD_REFRESH_FAST_DU, false);
+            } else if (s_app.doc && pp_book_format(s_app.doc) == PP_FMT_CBZ) {
+                s_app.cfg.cbz_rtl_manga = !s_app.cfg.cbz_rtl_manga;
+                (void)pp_store_save_config(&s_app.cfg);
+                show_toast(s_app.cfg.cbz_rtl_manga ? "已切为日漫左翻 (RTL)" : "已切为常规右翻 (LTR)", 1600ULL);
+                paint_current_view(EPD_REFRESH_FAST_DU, true);
             } else {
                 int delta = map_key_to_step(key_id) * 2;
                 int nsz = (int)s_app.cfg.style.font_size_px + delta;
                 if (nsz >= PP_BODY_FONT_MIN_PX && nsz <= PP_BODY_FONT_MAX_PX) {
+                    s_app.cfg.active_preset      = -1;
                     s_app.cfg.style.font_size_px = (uint8_t)nsz;
                     (void)pp_store_save_config(&s_app.cfg);
                     (void)pp_book_layout_current(s_app.doc, hal_display_width(), hal_display_height(),
@@ -4388,7 +4508,7 @@ static void handle_key_event(uint8_t key_id, bool is_long) {
             } else if (key_id == HAL_KEY_1 && is_long) {
                 s_app.font_panel_tab = (uint8_t)(1U - s_app.font_panel_tab);
                 s_app.font_focus_row = 0;
-                paint_current_view(EPD_REFRESH_FAST_DU, false);
+                paint_current_view(EPD_REFRESH_PARTIAL_GC16, false);
             } else if (key_id == HAL_KEY_3 && is_long) {
                 int cur_p = (s_app.cfg.active_preset >= 0 && s_app.cfg.active_preset < PP_PRESET_COUNT)
                     ? s_app.cfg.active_preset : -1;
@@ -4416,19 +4536,24 @@ static void handle_key_event(uint8_t key_id, bool is_long) {
             }
             break;
 
-        case PP_VIEW_DICT_POPOVER:
-            if (s_app.dict_res.found && key_id == HAL_KEY_1 &&
-                s_app.dict_res.active_idx + 1 < s_app.dict_res.count) {
-                s_app.dict_res.active_idx++;
-                paint_current_view(EPD_REFRESH_FAST_DU, false);
-            } else if (s_app.dict_res.found && key_id == HAL_KEY_3 && s_app.dict_res.active_idx > 0) {
-                s_app.dict_res.active_idx--;
-                paint_current_view(EPD_REFRESH_FAST_DU, false);
+        case PP_VIEW_DICT_POPOVER: {
+            int step = map_key_to_step(key_id);
+            if (s_app.dict_res.found && step != 0) {
+                // 左右键遵循四向方向镜像切换缩字/扩词，到达边界停留不误关浮层，仅 KEY2 关闭。
+                // Use orientation-aware step to shrink/expand candidates; clamp at bounds instead of dismissing.
+                if (step < 0 && s_app.dict_res.active_idx + 1 < s_app.dict_res.count) {
+                    s_app.dict_res.active_idx++;
+                    paint_current_view(EPD_REFRESH_FAST_DU, false);
+                } else if (step > 0 && s_app.dict_res.active_idx > 0) {
+                    s_app.dict_res.active_idx--;
+                    paint_current_view(EPD_REFRESH_FAST_DU, false);
+                }
             } else {
                 s_app.view = PP_VIEW_READER;
                 paint_current_view(EPD_REFRESH_FAST_DU, false);
             }
             break;
+        }
 
         case PP_VIEW_EXCERPT_POPOVER:
             if (key_id == HAL_KEY_2) {
@@ -4645,6 +4770,7 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
                 s_app.settings_return_view = PP_VIEW_LIBRARY;
                 s_app.setting_page         = 0;
                 s_app.setting_focus_idx    = 0;
+                s_app.reset_prefs_armed    = false;
                 s_app.view = PP_VIEW_SETTINGS;
                 paint_current_view(EPD_REFRESH_FULL_GC16, false);
                 return;
@@ -5043,28 +5169,29 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
         }
         if (y >= M.row_y[0] && y < M.row_y[0] + M.row_h) {
             int cur_ch = pp_book_current_chapter_index(s_app.doc);
-            bool acted = false;
+            bool moved = false;
+            const char *bound_msg = NULL;
             if (rect_contains(M.r1_prev_ch, x, y)) {
-                if (pp_book_jump_chapter(s_app.doc, cur_ch - 1, cw, ch, &s_app.cfg, &s_app.jump_undo, &s_app.cur_page))
-                    save_active_book_progress();
-                acted = true;
+                moved = pp_book_jump_chapter(s_app.doc, cur_ch - 1, cw, ch, &s_app.cfg, &s_app.jump_undo, &s_app.cur_page);
+                if (!moved) bound_msg = "已是第一章";
             } else if (rect_contains(M.r1_minus5, x, y)) {
-                (void)pp_book_step_pages(s_app.doc, -5, cw, ch, &s_app.cfg, &s_app.jump_undo, &s_app.cur_page);
-                save_active_book_progress();
-                acted = true;
+                moved = pp_book_step_pages(s_app.doc, -5, cw, ch, &s_app.cfg, &s_app.jump_undo, &s_app.cur_page);
+                if (!moved) bound_msg = "已在书籍开头";
             } else if (rect_contains(M.r1_plus5, x, y)) {
-                (void)pp_book_step_pages(s_app.doc, 5, cw, ch, &s_app.cfg, &s_app.jump_undo, &s_app.cur_page);
-                save_active_book_progress();
-                acted = true;
+                moved = pp_book_step_pages(s_app.doc, 5, cw, ch, &s_app.cfg, &s_app.jump_undo, &s_app.cur_page);
+                if (!moved) bound_msg = "已在书籍末尾";
             } else if (rect_contains(M.r1_next_ch, x, y)) {
-                if (pp_book_jump_chapter(s_app.doc, cur_ch + 1, cw, ch, &s_app.cfg, &s_app.jump_undo, &s_app.cur_page))
-                    save_active_book_progress();
-                acted = true;
+                moved = pp_book_jump_chapter(s_app.doc, cur_ch + 1, cw, ch, &s_app.cfg, &s_app.jump_undo, &s_app.cur_page);
+                if (!moved) bound_msg = "已是最后一章";
             }
-            if (acted) {
+            if (moved) {
+                save_active_book_progress();
                 sync_page_excerpt_underlines();
                 s_app.view = PP_VIEW_READER;
                 paint_current_view(EPD_REFRESH_FULL_GC16, false);
+            } else if (bound_msg) {
+                show_toast(bound_msg, 1600ULL);
+                paint_current_view(EPD_REFRESH_FAST_DU, true);
             }
             return;
         }
@@ -5075,12 +5202,14 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
                 show_toast(s_app.cfg.cbz_rtl_manga ? "已切为日漫左翻 (RTL)" : "已切为常规右翻 (LTR)", 1600ULL);
                 paint_current_view(EPD_REFRESH_FAST_DU, true);
             } else if (rect_contains(M.r2_minus, x, y) && s_app.cfg.style.font_size_px > PP_BODY_FONT_MIN_PX) {
+                s_app.cfg.active_preset = -1;
                 s_app.cfg.style.font_size_px -= 2;
                 (void)pp_store_save_config(&s_app.cfg);
                 (void)pp_book_layout_current(s_app.doc, cw, ch, &s_app.cfg, &s_app.cur_page);
                 sync_page_excerpt_underlines();
                 paint_current_view(EPD_REFRESH_FAST_DU, false);
             } else if (rect_contains(M.r2_plus, x, y) && s_app.cfg.style.font_size_px < PP_BODY_FONT_MAX_PX) {
+                s_app.cfg.active_preset = -1;
                 s_app.cfg.style.font_size_px += 2;
                 (void)pp_store_save_config(&s_app.cfg);
                 (void)pp_book_layout_current(s_app.doc, cw, ch, &s_app.cfg, &s_app.cur_page);
@@ -5126,6 +5255,7 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
                 s_app.settings_return_view = PP_VIEW_READER;
                 s_app.setting_page         = 0;
                 s_app.setting_focus_idx    = 0;
+                s_app.reset_prefs_armed    = false;
                 s_app.view = PP_VIEW_SETTINGS;
                 paint_current_view(EPD_REFRESH_FULL_GC16, false);
             } else {
@@ -5159,7 +5289,7 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
                 pp_font_reset_to_builtin();
                 pp_font_set_ui_follow(s_app.cfg.ui_follow_reader_font);
                 pp_font_clear_glyph_cache();
-                paint_current_view(EPD_REFRESH_FAST_DU, false);
+                paint_current_view(EPD_REFRESH_PARTIAL_GC16, false);
             } else if (x < cw - 144 - 134) {
                 apply_font_panel_and_return();
             }
@@ -5168,7 +5298,7 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
         if (y >= tab_y && y < tab_y + tab_h + 4) {
             s_app.font_panel_tab = (x < cw / 2) ? 0 : 1;
             s_app.font_focus_row = 0;
-            paint_current_view(EPD_REFRESH_FAST_DU, false);
+            paint_current_view(EPD_REFRESH_PARTIAL_GC16, false);
             return;
         }
         if (y >= preset_y) {
@@ -5244,6 +5374,20 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
             paint_current_view(EPD_REFRESH_FAST_DU, false);
             return;
         }
+        if (L.pager_h > 0 && y >= L.pager_y - 4 && y < L.kb_y) {
+            int total_pg = (s_app.search_hit_count + L.per_page - 1) / L.per_page;
+            if ((rect_contains(L.btn_prev_hits, x, y) || x < cw / 3) && s_app.search_hit_page > 0) {
+                s_app.search_hit_page--;
+                s_app.search_focus_idx = s_app.search_hit_page * L.per_page;
+                paint_current_view(EPD_REFRESH_FAST_DU, false);
+            } else if ((rect_contains(L.btn_next_hits, x, y) || x > (cw * 2) / 3) &&
+                       s_app.search_hit_page + 1 < total_pg) {
+                s_app.search_hit_page++;
+                s_app.search_focus_idx = s_app.search_hit_page * L.per_page;
+                paint_current_view(EPD_REFRESH_FAST_DU, false);
+            }
+            return;
+        }
         if (s_app.search_hit_count > 0 && y >= L.list_y && y < L.list_y + L.list_h) {
             int row_h = L.list_h / L.per_page;
             if (row_h > 0) {
@@ -5316,15 +5460,19 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
                 paint_current_view(EPD_REFRESH_FULL_GC16, false);
                 return;
             }
-            s_app.show_credits = false;
-            s_app.reset_prefs_armed = false;
-            if (s_app.settings_return_view == PP_VIEW_READER && s_app.doc) {
-                s_app.view = PP_VIEW_READER;
-            } else {
-                scan_library_dir();
-                s_app.view = PP_VIEW_LIBRARY;
+            // 仅左侧返回标题区触发退出设置，避免误触右上角电量图标离开设置页。
+            // Only the left back-title region dismisses Settings so tapping the top-right battery does not exit.
+            if (x < S.btn_page_tab.x - 4) {
+                s_app.show_credits = false;
+                s_app.reset_prefs_armed = false;
+                if (s_app.settings_return_view == PP_VIEW_READER && s_app.doc) {
+                    s_app.view = PP_VIEW_READER;
+                } else {
+                    scan_library_dir();
+                    s_app.view = PP_VIEW_LIBRARY;
+                }
+                paint_current_view(EPD_REFRESH_FULL_GC16, false);
             }
-            paint_current_view(EPD_REFRESH_FULL_GC16, false);
             return;
         }
         if (y >= S.footer_y) {
@@ -5478,10 +5626,15 @@ bool pp_app_init(const pp_startup_opts_t *opts) {
     // Fast-path cold resume: skip full bookshelf directory scan when directly resuming last book.
     if (!s_app.safe_mode_active) {
         s_app.has_resume_card = pp_store_load_last_session(&s_app.resume_anchor);
-        if (s_app.has_resume_card && open_book_at_path(s_app.resume_anchor.book_path, true)) {
-            paint_current_view(EPD_REFRESH_FULL_GC16, false);
-            hal_pmu_set_wake_led(false);
-            return true;
+        if (s_app.has_resume_card) {
+            if (open_book_at_path(s_app.resume_anchor.book_path, true)) {
+                paint_current_view(EPD_REFRESH_FULL_GC16, false);
+                hal_pmu_set_wake_led(false);
+                return true;
+            }
+            // 上次阅读的书籍若在电脑端被移走或删除，静默回落书架而不弹开机报错提示。
+            // Fall back cleanly to Bookshelf without an alarming boot error if the last book was deleted.
+            s_app.toast_msg[0] = '\0';
         }
     }
 
@@ -5515,13 +5668,15 @@ void pp_app_step_event(const hal_input_event_t *evt) {
         s_app.opening_guard_active = false;
     }
 
-    // 自动消散顶部免打扰微提示
+    // 自动消散顶部免打扰微提示（设置页重置二次确认超时一并自动解除武装）
     if (s_app.toast_msg[0] && now >= s_app.toast_expire_ms) {
         s_app.toast_msg[0] = '\0';
         if (s_app.view == PP_VIEW_SETTINGS) {
-            paint_settings_rows_partial(6, -1);
+            bool disarm = s_app.reset_prefs_armed;
+            s_app.reset_prefs_armed = false;
+            paint_settings_rows_partial(disarm ? 5 : 6, 6);
         } else if (s_app.view == PP_VIEW_READER || s_app.view == PP_VIEW_READER_MENU ||
-                   s_app.view == PP_VIEW_LIBRARY) {
+                   s_app.view == PP_VIEW_LIBRARY || s_app.view == PP_VIEW_READING_STATS) {
             paint_current_view(EPD_REFRESH_FAST_DU, false);
         }
     }
@@ -5544,6 +5699,7 @@ void pp_app_step_event(const hal_input_event_t *evt) {
             stop_wifi_transfer_view();
             return;
         }
+        sync_hal_timezone_to_config();
         bool changed = (status_line[0] && strcmp(status_line, s_app.wifi_status_line) != 0);
         if (status_line[0]) strncpy(s_app.wifi_status_line, status_line, sizeof(s_app.wifi_status_line) - 1);
         s_app.wifi_remain_sec = rem;

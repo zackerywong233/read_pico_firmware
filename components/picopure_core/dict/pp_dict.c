@@ -515,8 +515,10 @@ static bool read_dictzip_slice(loaded_dict_t *d, uint32_t data_off, uint8_t *dst
 static bool find_companion_file(const char *dir_path, const char *stem_name,
                                 const char *suffix, char *out_path, size_t cap) {
     char expected[PP_MAX_PATH];
-    snprintf(expected, sizeof(expected), "%s%s", stem_name, suffix);
-    snprintf(out_path, cap, "%s/%s", dir_path, expected);
+    int en = snprintf(expected, sizeof(expected), "%s%s", stem_name, suffix);
+    if (en <= 0 || (size_t)en >= sizeof(expected)) return false;
+    int pn = snprintf(out_path, cap, "%s/%s", dir_path, expected);
+    if (pn <= 0 || (size_t)pn >= cap) return false;
 
     struct stat st;
     if (stat(out_path, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -530,8 +532,8 @@ static bool find_companion_file(const char *dir_path, const char *stem_name,
     while ((ent = readdir(d)) != NULL) {
         if (ent->d_name[0] == '.') continue;
         if (strcasecmp(ent->d_name, expected) == 0) {
-            snprintf(out_path, cap, "%s/%s", dir_path, ent->d_name);
-            if (stat(out_path, &st) == 0 && S_ISREG(st.st_mode)) {
+            int dn = snprintf(out_path, cap, "%s/%s", dir_path, ent->d_name);
+            if (dn > 0 && (size_t)dn < cap && stat(out_path, &st) == 0 && S_ISREG(st.st_mode)) {
                 found = true;
                 break;
             }
@@ -675,8 +677,8 @@ static bool open_stardict_triplet(loaded_dict_t *slot, const char *ifo_path) {
     if (!find_companion_file(dir_path, stem_name, ".idx", idx_path, sizeof(idx_path))) {
         char idxgz_path[PP_MAX_PATH + 16];
         if (find_companion_file(dir_path, stem_name, ".idx.gz", idxgz_path, sizeof(idxgz_path))) {
-            snprintf(idx_path, sizeof(idx_path), "%s/%s.idx", dir_path, stem_name);
-            if (!decompress_idx_gz_to_file(idxgz_path, idx_path)) {
+            int in = snprintf(idx_path, sizeof(idx_path), "%s/%s.idx", dir_path, stem_name);
+            if (in <= 0 || (size_t)in >= sizeof(idx_path) || !decompress_idx_gz_to_file(idxgz_path, idx_path)) {
                 record_issue("StarDict .idx.gz 解压失败，请在电脑端解压为 .idx");
                 return false;
             }
@@ -1236,7 +1238,7 @@ bool pp_dict_init(const char *assets_root, const char *sd_dicts_dir) {
     (void)open_pdict_file(&s_dicts[MAX_LOADED_DICTS - 1], starter_path, true);
 
     pp_dict_reload_external(sd_dicts_dir);
-    return s_dicts[MAX_LOADED_DICTS - 1].active;
+    return s_dicts[MAX_LOADED_DICTS - 1].active || s_status.external_count > 0;
 }
 
 void pp_dict_reload_external(const char *sd_dicts_dir) {

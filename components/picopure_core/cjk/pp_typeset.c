@@ -152,6 +152,7 @@ typedef struct {
     uint32_t blk_cp_idx;
     int16_t  adv;
     int16_t  pre_gap;
+    int16_t  trimmed_prev;         ///< 入行时从前项扣除的挤压宽度，回溯时精确还原 / Prev advance trim for backtrack undo
     int8_t   draw_dx;
     int8_t   fn_id;                ///< >= 0 表示属于某脚注角标 / >=0 if part of footnote marker
 } line_item_t;
@@ -293,10 +294,14 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
 
             // 2. 四级自适应插图块（绝不腰斩跨页，图注强制同页） / 4-Tier Adaptive Figure Block
             if (blk->kind == PP_BLK_IMAGE) {
-                // 横屏双栏右栏遇全幅插画推迟至下一页绘制，避免覆盖左栏已排文字。
-                // Defer full-bleed images encountered in the right column of a 2-col spread to next page.
-                if (use_two_col && col == 1 && blk->img_full_bleed) {
-                    break;
+                // 横屏双栏遇全幅插画：若当前页已有内容（左栏已有字或已到右栏）则推迟至下一页独页显示，
+                // 若在页首排入则关闭双栏与中缝线并独占整页，防止右栏文字覆盖全幅插图！
+                // Full-bleed figures in 2-col landscape: defer to next page if page is non-empty;
+                // otherwise disable two_column_active and occupy the entire spread exclusively.
+                if (use_two_col && blk->img_full_bleed) {
+                    if (col == 1 || out_page->glyph_count > 0 || out_page->image_count > 0 || out_page->rule_count > 0) {
+                        break;
+                    }
                 }
                 uint16_t src_w = blk->img_src_w ? blk->img_src_w : 400;
                 uint16_t src_h = blk->img_src_h ? blk->img_src_h : 240;
@@ -348,6 +353,11 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
                 cur_y += total_fig_h;
                 b_idx++;
                 c_idx = 0;
+                if (use_two_col && blk->img_full_bleed) {
+                    out_page->two_column_active = false;
+                    col = num_cols; // 终止外层双栏循环，避免右栏覆盖全幅插图 / End spread loop
+                    break;
+                }
                 continue;
             }
 
@@ -437,33 +447,30 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
                     int adv = pp_font_measure_advance(role, item_sz, cp);
                     int pre_gap = (n_items > 0) ? cfg->style.letter_spacing_px : 0;
                     int draw_dx = 0;
+                    int trim_prev = 0;
 
-                    // 规则 3：行首/段首开标点左半侧留白裁切 40%，视觉左对齐。
-                    // Rule 3a: Trim 40% left bearing of line-initial fullwidth opening punctuation.
+                    // 规则 3：行首/段首开标点左半侧留白裁切 38%，视觉左对齐。
+                    // Rule 3a: Trim 38% left bearing of line-initial fullwidth opening punctuation.
                     if (do_squeeze && n_items == 0 && pp_cjk_is_open_punct(cp)) {
                         int trim = (adv * 38) / 100;
                         draw_dx = -trim;
                         adv -= trim;
                     } else if (n_items > 0) {
                         uint32_t prev_cp = items[n_items - 1].cp;
-                        // 规则 3b：闭标点 + 开标点相邻（如 ，“ / 。” / 》：）双侧挤压。
-                        // Rule 3b: Adjacent close + open fullwidth punctuation squeezing.
+                        // 规则 3b：闭标点 + 开标点相邻（如 ，“ / 。” / 》：）双侧挤压（先试算，确认入行再落盘）。
+                        // Rule 3b: Adjacent close + open punctuation squeezing (commit trim_prev only if cp fits).
                         if (do_squeeze && pp_cjk_is_close_punct(prev_cp) && pp_cjk_is_open_punct(cp)) {
-                            int trim_prev = (items[n_items - 1].adv * 42) / 100;
-                            int trim_cur  = (adv * 32) / 100;
-                            items[n_items - 1].adv = (int16_t)(items[n_items - 1].adv - trim_prev);
-                            used_w -= trim_prev;
+                            trim_prev = (items[n_items - 1].adv * 42) / 100;
+                            int trim_cur = (adv * 32) / 100;
                             draw_dx = -trim_cur;
                             adv -= trim_cur;
                         } else if (do_squeeze && pp_cjk_is_close_punct(prev_cp) && pp_cjk_is_close_punct(cp)) {
-                            // 规则 3c：闭标点 + 闭标点相邻（如 。” / ）》）中间留白裁切 45%。
-                            // Rule 3c: Adjacent close + close fullwidth punctuation squeezing.
-                            int trim_prev = (items[n_items - 1].adv * 42) / 100;
-                            items[n_items - 1].adv = (int16_t)(items[n_items - 1].adv - trim_prev);
-                            used_w -= trim_prev;
+                            // 规则 3c：闭标点 + 闭标点相邻（如 。” / ）》）中间留白裁切 42%。
+                            // Rule 3c: Adjacent close + close punctuation squeezing.
+                            trim_prev = (items[n_items - 1].adv * 42) / 100;
                         } else if (do_squeeze && pp_cjk_is_open_punct(prev_cp) && pp_cjk_is_open_punct(cp)) {
                             // 规则 3d：开标点 + 开标点相邻（如 “《 / （《）左留白裁切 38%。
-                            // Rule 3d: Adjacent open + open fullwidth punctuation squeezing.
+                            // Rule 3d: Adjacent open + open punctuation squeezing.
                             int trim_cur = (adv * 38) / 100;
                             draw_dx = -trim_cur;
                             adv -= trim_cur;
@@ -475,18 +482,23 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
                         }
                     }
 
-                    if (used_w + pre_gap + adv > line_max_w && n_items > 0) {
+                    if (used_w - trim_prev + pre_gap + adv > line_max_w && n_items > 0) {
                         // 行尾避头点优先尝试半宽挤压悬挂（最多压缩 40% 塞入本行末尾）。
                         // Try hanging/squeezing a line-start-forbidden punctuation mark at line end first.
                         if (do_kinsoku && pp_cjk_is_line_start_forbidden(cp)) {
                             int squeezed_adv = (adv * 60) / 100;
-                            if (used_w + pre_gap + squeezed_adv <= line_max_w + (int)fsize / 4) {
+                            if (used_w - trim_prev + pre_gap + squeezed_adv <= line_max_w + (int)fsize / 4) {
+                                if (trim_prev > 0) {
+                                    items[n_items - 1].adv = (int16_t)(items[n_items - 1].adv - trim_prev);
+                                    used_w -= trim_prev;
+                                }
                                 items[n_items++] = (line_item_t){
                                     .cp = cp,
                                     .byte_off = blk->cp_byte_offsets ? blk->cp_byte_offsets[scan] : blk->src_offset,
                                     .blk_cp_idx = scan,
                                     .adv = (int16_t)squeezed_adv,
                                     .pre_gap = (int16_t)pre_gap,
+                                    .trimmed_prev = (int16_t)trim_prev,
                                     .draw_dx = (int8_t)draw_dx,
                                     .fn_id = (int8_t)fn_id,
                                 };
@@ -498,12 +510,17 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
                         break;
                     }
 
+                    if (trim_prev > 0 && n_items > 0) {
+                        items[n_items - 1].adv = (int16_t)(items[n_items - 1].adv - trim_prev);
+                        used_w -= trim_prev;
+                    }
                     items[n_items++] = (line_item_t){
                         .cp = cp,
                         .byte_off = blk->cp_byte_offsets ? blk->cp_byte_offsets[scan] : blk->src_offset,
                         .blk_cp_idx = scan,
                         .adv = (int16_t)adv,
                         .pre_gap = (int16_t)pre_gap,
+                        .trimmed_prev = (int16_t)trim_prev,
                         .draw_dx = (int8_t)draw_dx,
                         .fn_id = (int8_t)fn_id,
                     };
@@ -523,7 +540,13 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
                         int k = n_items - 1;
                         while (k > 0 && is_ascii_alnum(items[k - 1].cp)) k--;
                         if (k > 0 && (n_items - k) <= 18) {
-                            for (int r = k; r < n_items; ++r) used_w -= (items[r].pre_gap + items[r].adv);
+                            for (int r = n_items - 1; r >= k; --r) {
+                                used_w -= (items[r].pre_gap + items[r].adv);
+                                if (r > 0 && items[r].trimmed_prev > 0) {
+                                    items[r - 1].adv = (int16_t)(items[r - 1].adv + items[r].trimmed_prev);
+                                    used_w += items[r].trimmed_prev;
+                                }
+                            }
                             scan = items[k].blk_cp_idx;
                             n_items = k;
                             next_cp = blk->codepoints[scan];
@@ -535,6 +558,10 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
                     if (n_items > 1 && is_atomic_pair(items[n_items - 1].cp, next_cp)) {
                         n_items--;
                         used_w -= (items[n_items].pre_gap + items[n_items].adv);
+                        if (n_items > 0 && items[n_items].trimmed_prev > 0) {
+                            items[n_items - 1].adv = (int16_t)(items[n_items - 1].adv + items[n_items].trimmed_prev);
+                            used_w += items[n_items].trimmed_prev;
+                        }
                         scan = items[n_items].blk_cp_idx;
                         next_cp = blk->codepoints[scan];
                     }
@@ -548,6 +575,10 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
                                 pp_cjk_is_line_start_forbidden(next_cp))) {
                             n_items--;
                             used_w -= (items[n_items].pre_gap + items[n_items].adv);
+                            if (n_items > 0 && items[n_items].trimmed_prev > 0) {
+                                items[n_items - 1].adv = (int16_t)(items[n_items - 1].adv + items[n_items].trimmed_prev);
+                                used_w += items[n_items].trimmed_prev;
+                            }
                             scan = items[n_items].blk_cp_idx;
                             next_cp = blk->codepoints[scan];
                             backtrack_guard++;
@@ -678,9 +709,12 @@ void pp_typeset_render_page_ex(pp_canvas_t *c, const pp_typeset_page_t *page,
             pp_canvas_stroke_rect(c, im->x, im->y, im->w, im->h, 1, PP_GRAY_BLACK);
             const char *ph = "[ 插图 · 轻触打开横屏高清视图 ]";
             int pw = pp_font_measure_utf8(PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, ph);
+            int max_ph_w = (int)im->w - 16;
+            if (max_ph_w < 16) max_ph_w = 16;
+            int ph_x = (pw <= max_ph_w) ? (im->x + ((int)im->w - pw) / 2) : (im->x + 8);
             pp_font_draw_utf8(c, PP_FONT_ROLE_UI_FIXED, PP_UI_PX_BADGE, 0, 2, PP_GRAY_DARK,
-                              im->x + ((int)im->w - pw) / 2, im->y + ((int)im->h - PP_UI_PX_BADGE) / 2,
-                              im->w - 16, ph);
+                              ph_x, im->y + ((int)im->h - PP_UI_PX_BADGE) / 2,
+                              max_ph_w, ph);
         }
         if (im->caption[0]) {
             int max_cap_w = page->two_column_active ? (int)im->w : (c->width - (int)cfg->style.margin_h_px * 2);

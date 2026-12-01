@@ -199,9 +199,11 @@ const TAB_HINTS={
 function isWpTab(){return rootDir==='/wallpapers';}
 function isWpExt(n){return /\\.(jpe?g|png|bmp)$/i.test(n||'');}
 function closePreview(){document.getElementById('wpPrev').style.display='none';document.getElementById('wpPrevImg').removeAttribute('src');}
-function previewWp(name){
-  document.getElementById('wpPrevName').textContent='🖼 '+name;
-  document.getElementById('wpPrevImg').src='/api/wallpaper?name='+encodeURIComponent(name)+'&_='+Date.now();
+let curItems=[];
+function jsAttr(v){return esc(JSON.stringify(v));}
+function previewWp(relPath,dispName){
+  document.getElementById('wpPrevName').textContent='🖼 '+(dispName||relPath);
+  document.getElementById('wpPrevImg').src='/api/wallpaper?name='+encodeURIComponent(relPath)+'&_='+Date.now();
   document.getElementById('wpPrev').style.display='block';
 }
 function setTab(btn){document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));btn.classList.add('on');}
@@ -220,22 +222,26 @@ function switchRoot(r,btn){
 function showPanel(p,btn){setTab(btn);closePreview();document.getElementById('filesPanel').style.display='none';document.getElementById('morePanel').style.display='';loadClippings();loadWifiList();loadWifiScan(false);}
 async function loadList(){
   document.getElementById('curDir').textContent=cur;
+  document.getElementById('btnUp').style.display=(isWpTab()&&cur===rootDir)?'none':'';
   const r=await fetch('/api/list?dir='+encodeURIComponent(cur));
   const d=await r.json();
   pinRequired=!!d.pin_required;
   if(pinRequired&&!pinCode)showPinBar();
   if(d.free_mb!==undefined)document.getElementById('freeInfo').textContent='剩余 '+d.free_mb+' MB'+(clockSynced?' · 时钟已同步':'');
+  curItems=d.items||[];
   const box=document.getElementById('listBox');
-  if(!d.items||!d.items.length){box.innerHTML='<div class="sub">'+(isWpTab()?'暂无锁屏壁纸，点击右上角「上传壁纸」选择手机相册图片':'当前目录为空，点击右上角上传文件')+'</div>';return;}
+  if(!curItems.length){box.innerHTML='<div class="sub">'+(isWpTab()?'暂无锁屏壁纸，点击右上角「上传壁纸」选择手机相册图片':'当前目录为空，点击右上角上传文件')+'</div>';return;}
   const wp=isWpTab();
-  box.innerHTML=d.items.map(it=>{
+  box.innerHTML=curItems.map(it=>{
     const p=(cur==='/'?'':cur)+'/'+it.name;
     const canPrev=wp&&!it.is_dir&&isWpExt(it.name);
+    const wpRel=p.replace(/^\\/wallpapers\\//,'');
     const icon=it.is_dir?'📁':(canPrev?'🖼':'📄');
-    const jsP=JSON.stringify(p).replace(/"/g,'&quot;');
-    const jsN=JSON.stringify(it.name).replace(/"/g,'&quot;');
-    const onName=it.is_dir?`enterDir(${jsP})`:(canPrev?`previewWp(${jsN})`:'');
-    const prevBtn=canPrev?`<button onclick="previewWp(${jsN})">预览</button>`:'';
+    const jsP=jsAttr(p);
+    const jsN=jsAttr(it.name);
+    const jsWp=jsAttr(wpRel);
+    const onName=it.is_dir?`enterDir(${jsP})`:(canPrev?`previewWp(${jsWp},${jsN})`:'');
+    const prevBtn=canPrev?`<button onclick="previewWp(${jsWp},${jsN})">预览</button>`:'';
     return `<div class="row">
       <div class="name" onclick="${onName}">${icon} ${esc(it.name)}</div>
       <div class="meta">${it.is_dir?'目录':fmtSize(it.size)}</div>
@@ -262,13 +268,37 @@ async function renItem(p,old){
   loadList();
 }
 async function delItem(p){if(!confirm('确定删除 '+p+' 吗？'))return;closePreview();await postJson('/api/delete',{path:p});loadList();}
-function prepareWallpaper(f){
+async function isProgressiveJpeg(f){
+  if(!/\\.jpe?g$/i.test(f.name||''))return false;
+  try{
+    const u=new Uint8Array(await f.slice(0,131072).arrayBuffer());
+    if(u.length<4||u[0]!==0xFF||u[1]!==0xD8)return false;
+    let i=2;
+    while(i+3<u.length){
+      while(i<u.length&&u[i]!==0xFF)i++;
+      while(i<u.length&&u[i]===0xFF)i++;
+      if(i>=u.length)break;
+      const m=u[i++];
+      if(m===0xD9||m===0xDA)break;
+      if(m===0x00||(m>=0xD0&&m<=0xD7))continue;
+      if(m===0xC2)return true;
+      if(m===0xC0)return false;
+      if(i+2>u.length)break;
+      const len=(u[i]<<8)|u[i+1];
+      if(len<2)break;
+      i+=len;
+    }
+  }catch(e){}
+  return false;
+}
+async function prepareWallpaper(f){
+  const progJpg=await isProgressiveJpeg(f);
   return new Promise(res=>{
     const url=URL.createObjectURL(f);
     const img=new Image();
     img.onload=()=>{
       const w=img.naturalWidth||0,h=img.naturalHeight||0;
-      const keep=isWpExt(f.name)&&f.size<=1500000&&Math.max(w,h)<=1600;
+      const keep=isWpExt(f.name)&&!progJpg&&f.size<=1500000&&Math.max(w,h)<=1600;
       if(keep||!w||!h){URL.revokeObjectURL(url);res({blob:f,name:f.name});return;}
       const maxEdge=1216,scale=Math.min(1,maxEdge/Math.max(w,h));
       const tw=Math.max(1,Math.round(w*scale)),th=Math.max(1,Math.round(h*scale));
@@ -301,6 +331,7 @@ function uploadOne(blob,name,overwrite,bar){
 async function uploadFiles(files){
   if(!files.length)return;
   const pb=document.getElementById('progBox'),bar=document.getElementById('progBar'),st=document.getElementById('upStatus');
+  if(pinRequired&&!pinCode){showPinBar('请先输入设备屏幕显示的 6 位配对码');st.textContent='✗ 请先验证 6 位配对码';document.getElementById('fileIn').value='';return;}
   pb.style.display='block';
   let okCnt=0,skipCnt=0;
   for(let i=0;i<files.length;i++){
@@ -311,9 +342,14 @@ async function uploadFiles(files){
       st.textContent=`正在优化壁纸 (${i+1}/${files.length}): ${raw.name}`;
       payload=await prepareWallpaper(raw);
     }
+    let preOverwrite=false;
+    if(curItems.some(it=>!it.is_dir&&it.name===payload.name)){
+      if(!confirm(`《${payload.name}》已存在，是否覆盖原文件？`)){skipCnt++;continue;}
+      preOverwrite=true;
+    }
     st.textContent=`正在上传 (${i+1}/${files.length}): ${payload.name}`;
     try{
-      let resp=await uploadOne(payload.blob,payload.name,false,bar);
+      let resp=await uploadOne(payload.blob,payload.name,preOverwrite,bar);
       if(resp.status===409){
         if(confirm(`《${payload.name}》已存在，是否覆盖原文件？`)){
           resp=await uploadOne(payload.blob,payload.name,true,bar);
@@ -402,7 +438,7 @@ async function loadWifiList(){
     if(!d.saved||!d.saved.length){box.innerHTML='<div class="sub">尚未保存局域网 Wi-Fi，可从下方扫描点选或手动添加</div>';return;}
     box.innerHTML=d.saved.map(s=>{
       const act=(d.mode==='sta'&&d.active_ssid===s)?' <span class="meta">[当前已连]</span>':'';
-      const js=JSON.stringify(s).replace(/"/g,'&quot;');
+      const js=jsAttr(s);
       return `<div class="row"><div class="name">📶 ${esc(s)}${act}</div><div class="acts"><button onclick="pickSsid(${js})">改密</button><button onclick="delWifi(${js})">删除</button></div></div>`;
     }).join('');
   }catch(e){box.textContent='无法读取已保存列表';}
@@ -417,7 +453,7 @@ async function loadWifiScan(refresh){
     if(!d.aps||!d.aps.length){box.innerHTML='<div class="sub">暂未发现附近 2.4 GHz Wi-Fi，可点击右上角重新扫描</div>';}
     else{
       box.innerHTML=d.aps.map(a=>{
-        const js=JSON.stringify(a.ssid).replace(/"/g,'&quot;');
+        const js=jsAttr(a.ssid);
         return `<div class="row" style="cursor:pointer" onclick="pickSsid(${js})"><div class="name">${a.auth?'🔒':'🔓'} ${esc(a.ssid)}</div><div class="meta">${sigBars(a.rssi)} ${a.rssi}dBm · CH${a.ch}</div></div>`;
       }).join('');
     }

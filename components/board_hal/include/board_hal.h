@@ -242,6 +242,10 @@ bool hal_pmu_set_time(uint64_t unix_sec, int16_t tz_offset_min);
 /// Set local timezone offset in minutes (-720..+840, default +480) without altering RTC seconds.
 void hal_pmu_set_timezone(int16_t tz_offset_min);
 
+/// 读取当前 HAL 生效的本地时区偏移（分钟，-720..+840），用于同步网页对时后的时区持久化。
+/// Query the active HAL timezone offset in minutes (-720..+840) to persist browser-synced timezones.
+int16_t hal_pmu_get_timezone(void);
+
 /// 开启或关闭 CW32L010 充电指示灯（夜间床头充电防刺眼）。
 /// Enable or disable the CW32L010 charging status LED (night-friendly toggle).
 bool hal_pmu_set_charge_led(bool enabled);

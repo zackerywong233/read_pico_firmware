@@ -241,12 +241,16 @@ static void to_sd_rel_path(const char *full_path, char *out_rel, size_t cap) {
     }
     const char *sd = hal_sdcard_root();
     size_t sd_len = sd ? strlen(sd) : 0;
-    const char *p = full_path;
-    if (sd_len > 0 && strncmp(full_path, sd, sd_len) == 0) {
-        p = full_path + sd_len;
+    if (sd_len > 0 && strncmp(full_path, sd, sd_len) == 0 &&
+        (full_path[sd_len] == '/' || full_path[sd_len] == '\0')) {
+        const char *p = full_path + sd_len;
+        while (*p == '/') p++;
+        sanitize_tsv_cell(p, out_rel, cap);
+        return;
     }
-    while (*p == '/') p++;
-    sanitize_tsv_cell(p, out_rel, cap);
+    // 非 SD 卡路径（如只读内置 /assets/welcome_guide.epub）保留完整路径，避免回拼成 /sdcard/assets/...
+    // Preserve non-SD absolute paths (e.g. /assets/welcome_guide.epub) so restore never prepends /sdcard.
+    sanitize_tsv_cell(full_path, out_rel, cap);
 }
 
 static uint32_t probe_file_size_u32(const char *path) {
@@ -275,29 +279,59 @@ static const char *infer_format_code(const char *path, const char *fallback) {
 
 /* ---- 极简零依赖 config.json 读写 / Lightweight config.json Serializer & Parser ---- */
 
-static void find_json_int(const char *json, const char *key, int *out_val) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+// 词法级 JSON 键定位器：逐 token 跳过字符串值与转义符，仅匹配对象键且后紧跟 ':' 的值起点。
+// Lexical JSON key finder: skips string literals/escapes so values never masquerade as keys.
+static const char *find_json_key_val(const char *json, const char *key) {
+    if (!json || !key || !key[0]) return NULL;
+    size_t klen = strlen(key);
+    const char *p = json;
+    while (*p) {
+        if (*p == '"') {
+            const char *s0 = p + 1;
+            const char *q = s0;
+            while (*q && *q != '"') {
+                if (*q == '\\' && q[1]) q += 2;
+                else q++;
+            }
+            if (*q != '"') return NULL;
+            size_t slen = (size_t)(q - s0);
+            const char *after = q + 1;
+            while (*after == ' ' || *after == '\t' || *after == '\n' || *after == '\r') after++;
+            if (*after == ':') {
+                if (slen == klen && memcmp(s0, key, klen) == 0) {
+                    after++;
+                    while (*after == ' ' || *after == '\t' || *after == '\n' || *after == '\r') after++;
+                    return after;
+                }
+            }
+            p = q + 1;
+            continue;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static int store_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool find_json_int(const char *json, const char *key, int *out_val) {
+    const char *p = find_json_key_val(json, key);
+    if (!p) return false;
     if (*p == '-' || (*p >= '0' && *p <= '9')) {
         *out_val = (int)strtol(p, NULL, 10);
+        return true;
     }
+    return false;
 }
 
 static void find_json_bool(const char *json, const char *key, bool *out_val) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
+    const char *p = find_json_key_val(json, key);
     if (!p) return;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
     if (strncmp(p, "true", 4) == 0) *out_val = true;
     else if (strncmp(p, "false", 5) == 0) *out_val = false;
 }
@@ -342,8 +376,9 @@ static void json_escape_str(const char *src, char *dst, size_t cap) {
     dst[o] = '\0';
 }
 
-// 统一原子写收尾：校验写入/ferror/fflush/fclose 全部成功后再替换目标，失败仅删 .tmp 保旧文件。
-// Shared atomic commit: verify write/ferror/fflush/fclose before replacing dst; on failure unlink only .tmp.
+// 统一原子写收尾：校验写入/ferror/fflush/fclose 后优先直接 rename（LittleFS/POSIX 真原子替换），
+// 仅在 FATFS 等不允许直接覆盖 rename 失败时再 remove(dst) + rename，失败仅删 .tmp 保护旧文件。
+// Atomic commit: prefer direct rename() first (atomic on LittleFS/POSIX), falling back to remove+rename for FATFS.
 static bool finish_atomic_file(FILE *f, const char *tmp_path, const char *dst_path, bool ok) {
     if (ferror(f)) ok = false;
     if (fflush(f) != 0) ok = false;
@@ -352,31 +387,59 @@ static bool finish_atomic_file(FILE *f, const char *tmp_path, const char *dst_pa
         (void)remove(tmp_path);
         return false;
     }
+    if (rename(tmp_path, dst_path) == 0) return true;
     (void)remove(dst_path);
     return rename(tmp_path, dst_path) == 0;
 }
 
+// 打开持久化文件；若主文件在断电窗口缺失而 .tmp 幸存，自动恢复改名回位。
+// Open persistent file; if primary is absent after power loss while .tmp survived, recover automatically.
+static FILE *fopen_or_recover_tmp(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (f) return f;
+    char tmp[PP_MAX_PATH + 8];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return NULL;
+    f = fopen(tmp, "rb");
+    if (!f) return NULL;
+    fclose(f);
+    if (rename(tmp, path) == 0) {
+        return fopen(path, "rb");
+    }
+    return fopen(tmp, "rb");
+}
+
 static void find_json_str(const char *json, const char *key, char *out, size_t cap) {
     if (!json || !key || !out || cap == 0) return;
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    // 值区遇 null / , / } / 非引号字符立即停止，避免跨字段误抓下一个键名。
-    // Stop immediately if the value does not begin with '"' (e.g. null, comma, brace).
-    if (*p != '"') return;
+    const char *p = find_json_key_val(json, key);
+    if (!p || *p != '"') return;
     p++;
     size_t i = 0;
     while (*p && *p != '"' && i + 1 < cap) {
         if (*p == '\\' && p[1]) {
             p++;
-            if (*p == 'n') { out[i++] = '\n'; p++; continue; }
-            if (*p == 'r') { out[i++] = '\r'; p++; continue; }
-            if (*p == 't') { out[i++] = '\t'; p++; continue; }
+            if (*p == 'n')      { out[i++] = '\n'; p++; continue; }
+            if (*p == 'r')      { out[i++] = '\r'; p++; continue; }
+            if (*p == 't')      { out[i++] = '\t'; p++; continue; }
+            if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
+                int h0 = store_hex_nibble(p[1]), h1 = store_hex_nibble(p[2]),
+                    h2 = store_hex_nibble(p[3]), h3 = store_hex_nibble(p[4]);
+                if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                    uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    if (cp < 0x80U) {
+                        out[i++] = (char)cp;
+                    } else if (cp < 0x800U && i + 2 < cap) {
+                        out[i++] = (char)(0xC0U | (cp >> 6));
+                        out[i++] = (char)(0x80U | (cp & 0x3FU));
+                    } else if (i + 3 < cap) {
+                        out[i++] = (char)(0xE0U | (cp >> 12));
+                        out[i++] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+                        out[i++] = (char)(0x80U | (cp & 0x3FU));
+                    }
+                    p += 5;
+                    continue;
+                }
+            }
         }
         out[i++] = *p++;
     }
@@ -384,7 +447,7 @@ static void find_json_str(const char *json, const char *key, char *out, size_t c
 }
 
 static bool read_config_file(const char *path, pp_config_t *cfg) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = fopen_or_recover_tmp(path);
     if (!f) return false;
     const size_t buf_cap = 3072U;
     char *buf = (char *)hal_psram_alloc(buf_cap);
@@ -396,13 +459,14 @@ static bool read_config_file(const char *path, pp_config_t *cfg) {
 
     int v = 0;
     find_json_bool(buf, "first_boot_done", &cfg->first_boot_done);
-    v = (int)cfg->orientation; find_json_int(buf, "orientation_deg", &v);
-    cfg->orientation = (v == 90) ? EPD_ORIENT_90_LANDSCAPE_R
-                     : (v == 180) ? EPD_ORIENT_180_PORTRAIT_L
-                     : (v == 270) ? EPD_ORIENT_270_LANDSCAPE_L : EPD_ORIENT_0_PORTRAIT;
+    if (find_json_int(buf, "orientation_deg", &v)) {
+        cfg->orientation = (v == 90) ? EPD_ORIENT_90_LANDSCAPE_R
+                         : (v == 180) ? EPD_ORIENT_180_PORTRAIT_L
+                         : (v == 270) ? EPD_ORIENT_270_LANDSCAPE_L : EPD_ORIENT_0_PORTRAIT;
+    }
     find_json_bool(buf, "landscape_two_column", &cfg->landscape_two_column);
     find_json_bool(buf, "ui_follow_reader_font", &cfg->ui_follow_reader_font);
-    v = cfg->epub_image_mode;    find_json_int(buf, "epub_image_mode", &v);    cfg->epub_image_mode = (uint8_t)(v & 3);
+    v = cfg->epub_image_mode;    find_json_int(buf, "epub_image_mode", &v);    cfg->epub_image_mode = (uint8_t)((v >= 0 ? v : 0) % 3);
     v = cfg->gc16_every_n_pages; find_json_int(buf, "gc16_every_n_pages", &v); cfg->gc16_every_n_pages = (uint8_t)v;
     v = cfg->sleep_timeout_min;  find_json_int(buf, "sleep_timeout_min", &v);  cfg->sleep_timeout_min = (uint8_t)v;
     v = cfg->sleep_screen_style; find_json_int(buf, "sleep_screen_style", &v); cfg->sleep_screen_style = (uint8_t)((v >= 0 ? v : 0) % PP_SLEEP_STYLE_COUNT);
@@ -613,7 +677,7 @@ static bool parse_ord_progress_line(char *line, ord_prog_row_t *out) {
 }
 
 static int load_ord_progress_table(const char *tsv_path, ord_prog_row_t *rows, int max_rows) {
-    FILE *f = fopen(tsv_path, "rb");
+    FILE *f = fopen_or_recover_tmp(tsv_path);
     if (!f) return 0;
     char line[1024];
     int n = 0;
@@ -671,12 +735,24 @@ static bool upsert_ord_progress(const pp_reading_anchor_t *anc,
     char ymd[12], iso[20];
     format_pmu_date(pmu_opt, ymd, iso);
 
+    uint32_t fsz = anc->file_size ? anc->file_size : probe_file_size_u32(anc->book_path);
+
+    // 两阶段查找：优先精确匹配 book_id；未命中时再按 rel_path + file_size 一致回退，避免覆盖异书或重复行。
+    // Two-pass match: exact book_id first, then fallback to rel_path + matching file_size per ORD-1 §3.
     int hit = -1;
     for (int i = 0; i < n; ++i) {
-        if (strcasecmp(rows[i].book_id, target_id) == 0 ||
-            (rel_p[0] && strcmp(rows[i].rel_path, rel_p) == 0)) {
+        if (strcasecmp(rows[i].book_id, target_id) == 0) {
             hit = i;
             break;
+        }
+    }
+    if (hit < 0 && rel_p[0]) {
+        for (int i = 0; i < n; ++i) {
+            if (strcmp(rows[i].rel_path, rel_p) == 0 &&
+                (fsz == 0 || rows[i].file_size == 0 || rows[i].file_size == fsz)) {
+                hit = i;
+                break;
+            }
         }
     }
 
@@ -690,7 +766,6 @@ static bool upsert_ord_progress(const pp_reading_anchor_t *anc,
 
     strncpy(updated.book_id, target_id, sizeof(updated.book_id) - 1);
     strncpy(updated.format, infer_format_code(anc->book_path, anc->format), sizeof(updated.format) - 1);
-    uint32_t fsz = anc->file_size ? anc->file_size : probe_file_size_u32(anc->book_path);
     if (fsz > 0) updated.file_size = fsz;
     updated.progress_pct = anc->progress_pct > 100 ? 100 : anc->progress_pct;
     snprintf(updated.status, sizeof(updated.status), "%s",
@@ -741,7 +816,7 @@ static bool write_anchor_atomic(const char *path, const pp_reading_anchor_t *anc
 }
 
 static bool read_anchor_file(const char *path, pp_reading_anchor_t *out) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = fopen_or_recover_tmp(path);
     if (!f) return false;
     pp_reading_anchor_t tmp;
     bool ok = (fread(&tmp, sizeof(tmp), 1, f) == 1) && (tmp.magic == PP_SESSION_MAGIC);
@@ -756,8 +831,22 @@ static void ord_row_to_anchor(const ord_prog_row_t *r, pp_reading_anchor_t *out)
     out->book_crc32     = (uint32_t)strtoul(r->book_id, NULL, 16);
     out->file_size      = r->file_size;
     strncpy(out->format, r->format, sizeof(out->format) - 1);
-    if (hal_storage_is_mounted() && r->rel_path[0]) {
-        snprintf(out->book_path, sizeof(out->book_path), "%s/%s", hal_sdcard_root(), r->rel_path);
+    if (r->rel_path[0] == '/') {
+        // 绝对路径（如内置 /assets/welcome_guide.epub）直接保留，不拼接 /sdcard 前缀。
+        // Preserve absolute non-SD paths (e.g. built-in /assets/welcome_guide.epub) directly.
+        strncpy(out->book_path, r->rel_path, sizeof(out->book_path) - 1);
+    } else if (r->rel_path[0]) {
+        if (hal_storage_is_mounted()) {
+            snprintf(out->book_path, sizeof(out->book_path), "%s/%s", hal_sdcard_root(), r->rel_path);
+        }
+        // 兼容历史版本写入的 "assets/welcome_guide.epub"：若 SD 路径不存在则回退到内置资产根路径。
+        // Backward-compat for legacy "assets/welcome_guide.epub": fallback to hal_assets_root().
+        if (strstr(r->rel_path, "welcome_guide.epub") != NULL) {
+            struct stat st;
+            if (!out->book_path[0] || stat(out->book_path, &st) != 0) {
+                snprintf(out->book_path, sizeof(out->book_path), "%s/welcome_guide.epub", hal_assets_root());
+            }
+        }
     }
     strncpy(out->book_title, r->title, sizeof(out->book_title) - 1);
     strncpy(out->chapter_name, r->chapter, sizeof(out->chapter_name) - 1);
@@ -779,12 +868,11 @@ bool pp_store_save_progress_and_activity(const pp_reading_anchor_t *anchor,
     if (!anchor || anchor->book_crc32 == 0) return false;
     make_dir_if_missing(hal_state_root());
 
-    // 先合并磁盘已有累计时长与本次增量（取较大值再累加），避免丢弃新增时长或覆盖历史统计。
-    // Merge disk total_read_sec (taking max) before adding add_read_sec so deltas are never lost.
+    // 始终与磁盘已有累计时长与场次取最大值后再叠加本次增量，避免中间 flush 后被旧内存值覆盖回退。
+    // Always merge max(disk, memory) for total_read_sec & read_sessions before adding deltas.
     pp_reading_anchor_t merged = *anchor;
     pp_reading_anchor_t prev;
-    if ((merged.total_read_sec == 0 || add_read_sec > 0) &&
-        pp_store_load_progress(anchor->book_crc32, &prev)) {
+    if (pp_store_load_progress_by_path(anchor->book_path, anchor->book_crc32, &prev)) {
         if (prev.total_read_sec > merged.total_read_sec) {
             merged.total_read_sec = prev.total_read_sec;
         }
@@ -842,28 +930,39 @@ bool pp_store_load_progress_by_path(const char *full_path, uint32_t book_crc32,
     to_sd_rel_path(full_path, rel_p, sizeof(rel_p));
     uint32_t disk_sz = probe_file_size_u32(full_path);
 
-    FILE *f = fopen(tsv_path, "rb");
+    FILE *f = fopen_or_recover_tmp(tsv_path);
     if (f) {
         char target_id[12];
         snprintf(target_id, sizeof(target_id), "%08x", (unsigned)book_crc32);
         char line[1024];
-        ord_prog_row_t row;
+        ord_prog_row_t row, path_fallback;
+        bool has_path_fallback = false;
         while (fgets(line, sizeof(line), f)) {
             if (!parse_ord_progress_line(line, &row)) continue;
-            bool id_match = (book_crc32 != 0 && strcasecmp(row.book_id, target_id) == 0);
-            bool path_match = (rel_p[0] && strcmp(row.rel_path, rel_p) == 0 &&
-                               (disk_sz == 0 || row.file_size == 0 || row.file_size == disk_sz));
-            if (id_match || path_match) {
+            if (book_crc32 != 0 && strcasecmp(row.book_id, target_id) == 0) {
                 fclose(f);
                 ord_row_to_anchor(&row, out_anchor);
                 if (full_path && full_path[0]) {
                     strncpy(out_anchor->book_path, full_path, sizeof(out_anchor->book_path) - 1);
                 }
-                if (book_crc32 != 0) out_anchor->book_crc32 = book_crc32;
+                out_anchor->book_crc32 = book_crc32;
                 return true;
+            }
+            if (!has_path_fallback && rel_p[0] && strcmp(row.rel_path, rel_p) == 0 &&
+                (disk_sz == 0 || row.file_size == 0 || row.file_size == disk_sz)) {
+                path_fallback = row;
+                has_path_fallback = true;
             }
         }
         fclose(f);
+        if (has_path_fallback) {
+            ord_row_to_anchor(&path_fallback, out_anchor);
+            if (full_path && full_path[0]) {
+                strncpy(out_anchor->book_path, full_path, sizeof(out_anchor->book_path) - 1);
+            }
+            if (book_crc32 != 0) out_anchor->book_crc32 = book_crc32;
+            return true;
+        }
     }
 
     // 2. 回退至 .pos 二进制锚点与芯片内部 LittleFS 双备份镜像。
@@ -921,9 +1020,17 @@ bool pp_store_load_last_session(pp_reading_anchor_t *out_anchor) {
         FILE *f = fopen(out_anchor->book_path, "rb");
         if (f) {
             fclose(f);
-            // 同步补齐 ORD-1 中的最新阅读时长
+            // 同步补齐 ORD-1 中的最新阅读位置与累计时长（兼容跨固件续读）。
+            // Sync latest ORD-1 progress position & cumulative duration for cross-firmware resume.
             pp_reading_anchor_t ord_copy;
             if (pp_store_load_progress_by_path(out_anchor->book_path, out_anchor->book_crc32, &ord_copy)) {
+                out_anchor->progress_pct   = ord_copy.progress_pct;
+                out_anchor->spine_index    = ord_copy.spine_index;
+                out_anchor->block_index    = ord_copy.block_index;
+                out_anchor->byte_offset    = ord_copy.byte_offset;
+                if (ord_copy.chapter_name[0]) {
+                    strncpy(out_anchor->chapter_name, ord_copy.chapter_name, sizeof(out_anchor->chapter_name) - 1);
+                }
                 out_anchor->total_read_sec = ord_copy.total_read_sec;
                 out_anchor->read_sessions  = ord_copy.read_sessions;
             }
@@ -935,7 +1042,7 @@ bool pp_store_load_last_session(pp_reading_anchor_t *out_anchor) {
     char rd_dir[PP_MAX_PATH], tsv_path[PP_MAX_PATH];
     active_data_root(rd_dir, sizeof(rd_dir));
     snprintf(tsv_path, sizeof(tsv_path), "%s/progress.tsv", rd_dir);
-    FILE *ft = fopen(tsv_path, "rb");
+    FILE *ft = fopen_or_recover_tmp(tsv_path);
     if (ft) {
         char line[1024];
         ord_prog_row_t row;
@@ -957,11 +1064,16 @@ bool pp_store_load_last_session(pp_reading_anchor_t *out_anchor) {
 /* ---- ORD-1 daily_stats.tsv 与 26 周阅读热力图聚合 / Daily Stats & 26-Week Heatmap ---- */
 
 static int load_daily_rows(const char *path, daily_row_t *rows, int max_rows) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
+    FILE *f = fopen_or_recover_tmp(path);
+    if (!f || max_rows <= 0) {
+        if (f) fclose(f);
+        return 0;
+    }
     char line[256];
     int n = 0;
-    while (n < max_rows && fgets(line, sizeof(line), f)) {
+    // 滑动窗口保留末尾最新的 max_rows 条日期记录，避免超过 400 天后截断丢失近期统计与热力图！
+    // Sliding window retains the newest max_rows daily entries so >400-day logs never drop recent stats.
+    while (fgets(line, sizeof(line), f)) {
         if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
         daily_row_t r = { 0 };
         unsigned s = 0, p = 0, e = 0, b = 0;
@@ -970,7 +1082,12 @@ static int load_daily_rows(const char *path, daily_row_t *rows, int max_rows) {
             r.pages_turned   = p;
             r.excerpts_added = e;
             r.books_touched  = b ? b : 1U;
-            rows[n++] = r;
+            if (n < max_rows) {
+                rows[n++] = r;
+            } else {
+                memmove(&rows[0], &rows[1], (size_t)(max_rows - 1) * sizeof(daily_row_t));
+                rows[max_rows - 1] = r;
+            }
         }
     }
     fclose(f);
@@ -1270,7 +1387,22 @@ static void append_markdown_mirror(const char *book_title, const char *chapter_n
                 if (tail_buf) {
                     size_t n = fread(tail_buf, 1, (size_t)tail, fr);
                     tail_buf[n] = '\0';
-                    has_heading = (strstr(tail_buf, heading_line) != NULL);
+                    // 仅当文件末尾最后一个 "## " 书名标题与本书一致时才省略标题，避免 A->B->A 切书归错类。
+                    // Omit heading only if the LAST "## " section heading in the file matches this book.
+                    const char *last_h = NULL;
+                    const char *scan = tail_buf;
+                    if (strncmp(scan, "## ", 3) == 0) last_h = scan;
+                    while ((scan = strstr(scan, "\n## ")) != NULL) {
+                        last_h = scan + 1;
+                        scan += 4;
+                    }
+                    if (last_h) {
+                        size_t hlen = strlen(heading_line);
+                        if (strncmp(last_h, heading_line, hlen) == 0 &&
+                            (last_h[hlen] == '\n' || last_h[hlen] == '\r' || last_h[hlen] == '\0')) {
+                            has_heading = true;
+                        }
+                    }
                     hal_psram_free(tail_buf);
                 }
             }
@@ -1384,7 +1516,7 @@ int pp_store_load_excerpts(uint32_t filter_book_crc32, pp_excerpt_t *out_list, i
     active_data_root(rd_dir, sizeof(rd_dir));
     snprintf(exc_path, sizeof(exc_path), "%s/excerpts.jsonl", rd_dir);
 
-    FILE *f = fopen(exc_path, "rb");
+    FILE *f = fopen_or_recover_tmp(exc_path);
     if (!f) return 0;
 
     char *line = (char *)hal_psram_alloc(PP_EXCERPT_LINE_BUF_CAP);
@@ -1818,7 +1950,7 @@ int pp_store_clear_visual_caches(void) {
 }
 
 static int read_favorites_file(const char *path, uint32_t *out_crcs, int max_count) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = fopen_or_recover_tmp(path);
     if (!f) return -1;
     int cnt = 0;
     char line[64];

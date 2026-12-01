@@ -345,6 +345,10 @@ void hal_pmu_set_timezone(int16_t tz_offset_min) {
     s_mock_tz_min = tz_offset_min;
 }
 
+int16_t hal_pmu_get_timezone(void) {
+    return s_mock_tz_min;
+}
+
 bool hal_pmu_set_charge_led(bool enabled) {
     s_mock_charge_led = enabled;
     return true;
@@ -4549,6 +4553,9 @@ static bool test_comprehensive_bugfix_regressions(void) {
         s_ota_call_counter = 0;
         hal_display_init(-1620);
 
+        s_mock_batt_pct   = 85;
+        s_mock_charging   = false;
+        s_mock_sd_mounted = true;
         pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
         T_ASSERT(pp_app_init(&opts), "init UI state machine for reg22");
         T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "starts in Library");
@@ -4702,6 +4709,661 @@ static bool test_comprehensive_bugfix_regressions(void) {
     return true;
 }
 
+/* ---- 23. 锁屏壁纸零爆内存流式解码、损坏图跳过、子目录与单复数目录兼容回归 ---- */
+
+static uint32_t test_png_crc32(const uint8_t *buf, size_t len) {
+    uint32_t c = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; ++i) {
+        c ^= buf[i];
+        for (int b = 0; b < 8; ++b) {
+            c = (c >> 1) ^ (0xEDB88320U & (0U - (c & 1U)));
+        }
+    }
+    return c ^ 0xFFFFFFFFU;
+}
+
+static void test_write_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v & 0xFFU);
+}
+
+static void test_append_png_chunk(uint8_t **io_buf, size_t *io_len, size_t *io_cap,
+                                  const char type[4], const uint8_t *data, size_t dlen) {
+    size_t need = *io_len + 12U + dlen;
+    if (need > *io_cap) {
+        size_t ncap = (*io_cap ? *io_cap * 2U : 4096U);
+        while (ncap < need) ncap *= 2U;
+        *io_buf = (uint8_t *)realloc(*io_buf, ncap);
+        *io_cap = ncap;
+    }
+    uint8_t *p = *io_buf + *io_len;
+    test_write_be32(p, (uint32_t)dlen);
+    memcpy(p + 4, type, 4);
+    if (dlen > 0U && data) memcpy(p + 8, data, dlen);
+    uint32_t crc = test_png_crc32(p + 4, 4U + dlen);
+    test_write_be32(p + 8 + dlen, crc);
+    *io_len += 12U + dlen;
+}
+
+// 生成无需外部 zlib 依赖的合法非交错 PNG（支持 RGBA color_type=6、Gray=0、Indexed=3+tRNS）。
+// Generate a valid non-interlaced PNG using stored zlib blocks (supports RGBA=6, Gray=0, Indexed=3+tRNS).
+static uint8_t *make_test_png(uint16_t w, uint16_t h, uint8_t color_type, size_t *out_len) {
+    const uint8_t bpp = (color_type == 6U) ? 4U : 1U;
+    const size_t row_bytes = (size_t)w * bpp;
+    const size_t raw_len = (size_t)h * (1U + row_bytes);
+    uint8_t *raw = (uint8_t *)malloc(raw_len);
+    if (!raw) return NULL;
+
+    for (uint16_t y = 0; y < h; ++y) {
+        uint8_t *r = raw + (size_t)y * (1U + row_bytes);
+        // 混合使用 None (0) 与 Sub (1) 滤镜，验证流式 PNG 解滤镜正确性。
+        // Mix None (0) and Sub (1) filters to exercise streaming PNG unfiltering.
+        uint8_t filt = (y & 1U) ? 1U : 0U;
+        r[0] = filt;
+        for (uint16_t x = 0; x < w; ++x) {
+            if (color_type == 6U) {
+                bool transparent = (x < w / 2U);
+                r[1U + x * 4U + 0U] = 0U;
+                r[1U + x * 4U + 1U] = 0U;
+                r[1U + x * 4U + 2U] = 0U;
+                r[1U + x * 4U + 3U] = transparent ? 0U : 255U;
+            } else if (color_type == 3U) {
+                r[1U + x] = (x < w / 2U) ? 0U : 1U; // 0 = transparent black, 1 = opaque black
+            } else {
+                r[1U + x] = (x < w / 2U) ? 255U : 0U;
+            }
+        }
+        if (filt == 1U) {
+            for (size_t i = row_bytes; i-- > bpp; ) {
+                r[1U + i] = (uint8_t)(r[1U + i] - r[1U + i - bpp]);
+            }
+        }
+    }
+
+    // 封装为标准未压缩 stored zlib 流（支持任意尺寸多块切片 + Adler32）。
+    // Wrap raw scanlines in standard stored zlib blocks + Adler-32 checksum.
+    size_t nblocks = (raw_len + 65534U) / 65535U;
+    size_t zcap = 2U + nblocks * 5U + raw_len + 4U;
+    uint8_t *zbuf = (uint8_t *)malloc(zcap);
+    size_t zlen = 0U;
+    zbuf[zlen++] = 0x78U;
+    zbuf[zlen++] = 0x01U;
+    uint32_t s1 = 1U, s2 = 0U;
+    for (size_t i = 0; i < raw_len; ++i) {
+        s1 = (s1 + raw[i]) % 65521U;
+        s2 = (s2 + s1) % 65521U;
+    }
+    size_t off = 0U;
+    while (off < raw_len) {
+        size_t chunk = raw_len - off;
+        if (chunk > 65535U) chunk = 65535U;
+        uint8_t final_b = (off + chunk == raw_len) ? 1U : 0U;
+        uint16_t len16 = (uint16_t)chunk;
+        uint16_t nlen16 = (uint16_t)(~len16);
+        zbuf[zlen++] = final_b;
+        zbuf[zlen++] = (uint8_t)(len16 & 0xFFU);
+        zbuf[zlen++] = (uint8_t)(len16 >> 8);
+        zbuf[zlen++] = (uint8_t)(nlen16 & 0xFFU);
+        zbuf[zlen++] = (uint8_t)(nlen16 >> 8);
+        memcpy(zbuf + zlen, raw + off, chunk);
+        zlen += chunk;
+        off += chunk;
+    }
+    test_write_be32(zbuf + zlen, (s2 << 16) | s1);
+    zlen += 4U;
+    free(raw);
+
+    uint8_t *png = NULL;
+    size_t plen = 0U, pcap = 0U;
+    pcap = zlen + 256U;
+    png = (uint8_t *)malloc(pcap);
+    memcpy(png, "\x89PNG\r\n\x1a\n", 8);
+    plen = 8U;
+
+    uint8_t ihdr[13];
+    test_write_be32(ihdr + 0, w);
+    test_write_be32(ihdr + 4, h);
+    ihdr[8] = 8U;
+    ihdr[9] = color_type;
+    ihdr[10] = 0U;
+    ihdr[11] = 0U;
+    ihdr[12] = 0U;
+    test_append_png_chunk(&png, &plen, &pcap, "IHDR", ihdr, sizeof(ihdr));
+    if (color_type == 3U) {
+        const uint8_t plte[6] = { 0, 0, 0, 0, 0, 0 };
+        const uint8_t trns[2] = { 0, 255 };
+        test_append_png_chunk(&png, &plen, &pcap, "PLTE", plte, sizeof(plte));
+        test_append_png_chunk(&png, &plen, &pcap, "tRNS", trns, sizeof(trns));
+    }
+    // 刻意拆分为两块 IDAT，验证跨 IDAT 拼接流式读取正确性。
+    // Deliberately split across two IDAT chunks to exercise multi-IDAT streaming.
+    size_t split = zlen / 2U;
+    test_append_png_chunk(&png, &plen, &pcap, "IDAT", zbuf, split);
+    test_append_png_chunk(&png, &plen, &pcap, "IDAT", zbuf + split, zlen - split);
+    test_append_png_chunk(&png, &plen, &pcap, "IEND", NULL, 0U);
+    free(zbuf);
+
+    *out_len = plen;
+    return png;
+}
+
+static bool test_wallpaper_streaming_and_lockscreen_resilience(void) {
+    printf("[23/23] Testing streaming wallpaper decoders (JPEG/PNG/BMP >1.5MB) under tight PSRAM & lockscreen skip/subfolder resilience...\n");
+
+    char wp_dir[320], sub_dir[360], alias_dir[320];
+    snprintf(wp_dir,    sizeof(wp_dir),    "%s/wallpapers", s_sdcard_root);
+    snprintf(sub_dir,   sizeof(sub_dir),   "%s/wallpapers/scenery", s_sdcard_root);
+    snprintf(alias_dir, sizeof(alias_dir), "%s/Wallpaper", s_sdcard_root);
+    char clear_cmd[600];
+    snprintf(clear_cmd, sizeof(clear_cmd), "rm -rf '%s'/* '%s'/* '%s'/.picopure",
+             s_state_root, s_sdcard_root, s_sdcard_root);
+    (void)system(clear_cmd);
+    mkdir_p(wp_dir);
+    mkdir_p(sub_dir);
+
+    // 1. 直接验证 pp_image_decode_cover_file_4bpp 在极紧 PSRAM 余量（仅 256KB 动态余量）下流式解码 JPEG / >1.5MB BMP / PNG
+    pp_psram_arenas_t arenas;
+    T_ASSERT(pp_arenas_init(&arenas), "arenas init for streaming wallpaper decode");
+    pp_image_bind_arena(arenas.image_decode_pool, arenas.image_decode_cap);
+
+    // 1a. 2.49 MB 684x1216 24-bit BMP（超过原 1.5MB 上限且原 812KB gray_buf 会必爆 PSRAM）
+    char big_bmp_p[400];
+    snprintf(big_bmp_p, sizeof(big_bmp_p), "%s/01_big.bmp", wp_dir);
+    size_t big_bmp_len = 0;
+    uint8_t *big_bmp = make_test_bmp(684, 1216, &big_bmp_len);
+    T_ASSERT(big_bmp != NULL && big_bmp_len > 2000000U, "generated >2MB 684x1216 24-bit BMP fixture");
+    FILE *fb = fopen(big_bmp_p, "wb");
+    T_ASSERT(fb != NULL && fwrite(big_bmp, 1, big_bmp_len, fb) == big_bmp_len, "write >2MB BMP wallpaper");
+    fclose(fb);
+    free(big_bmp);
+
+    size_t base_live = s_psram_live_bytes;
+    s_psram_peak_bytes  = base_live;
+    s_psram_limit_bytes = base_live + 256U * 1024U; // 仅 256KB 空闲 PSRAM 余量（远小于旧版 812KB gray_buf）
+    pp_decoded_image_t dec;
+    T_ASSERT(pp_image_decode_cover_file_4bpp(big_bmp_p, 684, 1216, false, &dec) &&
+             dec.width == 684 && dec.height == 1216 && dec.pixels_4bpp != NULL,
+             "streaming BMP decoder handles >2MB 684x1216 wallpaper within 256KB PSRAM headroom");
+    T_ASSERT(s_psram_peak_bytes - base_live < 64U * 1024U,
+             "streaming BMP peak dynamic PSRAM stays <64KB");
+
+    // 1b. 基线 JPEG 在 256KB 余量下通过 tjpgd 带状流式解码直出 684x1216 4bpp
+    char jpg_p[400];
+    snprintf(jpg_p, sizeof(jpg_p), "%s/02_striped.jpg", wp_dir);
+    uint8_t *jpg_buf = (uint8_t *)malloc(128U * 1024U);
+    size_t jpg_len = build_wide_striped_jpeg(jpg_buf, 128U * 1024U);
+    T_ASSERT(jpg_len > 128U, "generated baseline JPEG wallpaper fixture");
+    FILE *fj = fopen(jpg_p, "wb");
+    T_ASSERT(fj != NULL && fwrite(jpg_buf, 1, jpg_len, fj) == jpg_len, "write baseline JPEG wallpaper");
+    fclose(fj);
+    free(jpg_buf);
+
+    s_psram_peak_bytes = base_live;
+    T_ASSERT(pp_image_decode_cover_file_4bpp(jpg_p, 684, 1216, false, &dec) &&
+             dec.width == 684 && dec.height == 1216 && dec.pixels_4bpp != NULL,
+             "streaming JPEG decoder renders full-screen 684x1216 within 256KB PSRAM headroom");
+    T_ASSERT(s_psram_peak_bytes - base_live < 64U * 1024U,
+             "streaming JPEG peak dynamic PSRAM stays <64KB");
+
+    // 1c. PNG（RGBA 含透明通道 + 多块 IDAT + Sub 滤镜，以及 Indexed+tRNS）在白纸底精确融合
+    s_psram_limit_bytes = 0; // 宿主机非 ESP_PLATFORM 路径用 stbi_zlib_decode_malloc 展开 IDAT
+    char png_rgba_p[400], png_idx_p[400];
+    snprintf(png_rgba_p, sizeof(png_rgba_p), "%s/03_sub.png", sub_dir);
+    snprintf(png_idx_p,  sizeof(png_idx_p),  "%s/idx_tmp.png", s_sdcard_root);
+    size_t png_len = 0;
+    uint8_t *png_rgba = make_test_png(120, 160, 6U, &png_len);
+    T_ASSERT(png_rgba != NULL && png_len > 64U, "generated multi-IDAT RGBA PNG fixture");
+    FILE *fp = fopen(png_rgba_p, "wb");
+    T_ASSERT(fp != NULL && fwrite(png_rgba, 1, png_len, fp) == png_len, "write subfolder RGBA PNG wallpaper");
+    fclose(fp);
+    free(png_rgba);
+
+    T_ASSERT(pp_image_decode_cover_file_4bpp(png_rgba_p, 684, 1216, false, &dec) &&
+             dec.width == 684 && dec.height == 1216 && dec.pixels_4bpp != NULL,
+             "streaming PNG decoder renders RGBA multi-IDAT Sub-filtered PNG to 684x1216");
+    // 验证左半透明区与纯白纸底融合为 0xF，右半不透明黑为 0x0
+    uint8_t left_byte  = dec.pixels_4bpp[(size_t)600U * dec.stride + 20U];
+    uint8_t right_byte = dec.pixels_4bpp[(size_t)600U * dec.stride + 300U];
+    T_ASSERT(left_byte == 0xFFU && right_byte == 0x00U,
+             "streaming PNG composites RGBA alpha=0 onto pure white (0xF) and opaque black as 0x0");
+
+    uint8_t *png_idx = make_test_png(64, 64, 3U, &png_len);
+    T_ASSERT(png_idx != NULL, "generated Indexed+tRNS PNG fixture");
+    fp = fopen(png_idx_p, "wb");
+    T_ASSERT(fp != NULL && fwrite(png_idx, 1, png_len, fp) == png_len, "write Indexed+tRNS PNG");
+    fclose(fp);
+    free(png_idx);
+    T_ASSERT(pp_image_decode_cover_file_4bpp(png_idx_p, 200, 200, false, &dec) &&
+             dec.width == 200 && dec.height == 200 &&
+             dec.pixels_4bpp[(size_t)100U * dec.stride + 10U] == 0xFFU &&
+             dec.pixels_4bpp[(size_t)100U * dec.stride + 90U] == 0x00U,
+             "streaming PNG handles Indexed PLTE + tRNS alpha cleanly");
+    remove(png_idx_p);
+
+    pp_arenas_free(&arenas);
+
+    // 2. 端到端状态机验证：严格 8MB 真机 PSRAM 预算下，损坏文件 00_bad.jpg 不阻塞后续 2.49MB BMP / JPEG / 子目录 PNG！
+    char bad_p[400];
+    snprintf(bad_p, sizeof(bad_p), "%s/00_bad.jpg", wp_dir);
+    FILE *fbad = fopen(bad_p, "wb");
+    const char *garbage = "NOT_A_REAL_JPEG_PAYLOAD_1234567890";
+    T_ASSERT(fbad != NULL && fwrite(garbage, 1, strlen(garbage), fbad) == strlen(garbage),
+             "write corrupt 00_bad.jpg poison file");
+    fclose(fbad);
+
+    pp_config_t wcfg;
+    pp_config_set_defaults(&wcfg);
+    wcfg.first_boot_done    = true;
+    wcfg.sleep_screen_style = PP_SLEEP_WALLPAPER_CYCLE;
+    wcfg.wallpaper_index    = 0;
+    T_ASSERT(pp_store_save_config(&wcfg), "persist wallpaper lockscreen config");
+
+    s_psram_live_bytes  = 0;
+    s_psram_peak_bytes  = 0;
+    s_psram_limit_bytes = 5905U * 1024U; // 真实 ESP32-S3 8MB PSRAM 扣除 epdiy+canvas 后的硬顶
+
+    pp_startup_opts_t opts = {
+        .safe_mode_recovery = false,
+        .factory_vcom_mv    = -1620,
+    };
+    T_ASSERT(pp_app_init(&opts), "init app under strict 8MB PSRAM cap for wallpaper lockscreen");
+    T_ASSERT(pp_app_config()->sleep_screen_style == PP_SLEEP_WALLPAPER_CYCLE,
+             "loaded PP_SLEEP_WALLPAPER_CYCLE style cleanly");
+
+    // 4 张候选排序：0=00_bad.jpg(损坏), 1=01_big.bmp(2.49MB), 2=02_striped.jpg, 3=scenery/03_sub.png
+    // 第 1 次锁屏应自动跳过 00_bad.jpg 并成功渲染 01_big.bmp，序号推进到 2！
+    send_key(HAL_KEY_POWER, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SLEEP && pp_app_config()->wallpaper_index == 2U,
+             "lockscreen skips corrupt 00_bad.jpg and renders >2MB 01_big.bmp under 8MB PSRAM cap");
+    send_key(HAL_KEY_POWER, false); // wake
+
+    // 第 2 次锁屏渲染 02_striped.jpg，序号推进到 3
+    send_key(HAL_KEY_POWER, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SLEEP && pp_app_config()->wallpaper_index == 3U,
+             "second lockscreen renders 02_striped.jpg and advances index to 3");
+    send_key(HAL_KEY_POWER, false); // wake
+
+    // 第 3 次锁屏渲染子目录 scenery/03_sub.png，序号回绕到 0
+    send_key(HAL_KEY_POWER, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SLEEP && pp_app_config()->wallpaper_index == 0U,
+             "third lockscreen renders subfolder scenery/03_sub.png and wraps index to 0");
+    send_key(HAL_KEY_POWER, false); // wake
+
+    pp_app_shutdown();
+    T_ASSERT(s_psram_live_bytes == 0, "zero PSRAM leaks after wallpaper lockscreen cycle");
+    s_psram_limit_bytes = 0;
+
+    // 3. 验证单数目录 /Wallpaper/ 别名兜底：清空 /wallpapers/ 后放入 /Wallpaper/solo.bmp 仍可正常渲染
+    snprintf(clear_cmd, sizeof(clear_cmd), "rm -rf '%s'/* '%s'/.picopure/cache/*", wp_dir, s_sdcard_root);
+    (void)system(clear_cmd);
+    mkdir_p(alias_dir);
+    char solo_p[400];
+    snprintf(solo_p, sizeof(solo_p), "%s/solo.bmp", alias_dir);
+    size_t small_len = 0;
+    uint8_t *small_bmp = make_test_bmp(120, 180, &small_len);
+    fb = fopen(solo_p, "wb");
+    T_ASSERT(fb != NULL && fwrite(small_bmp, 1, small_len, fb) == small_len, "write /Wallpaper/solo.bmp");
+    fclose(fb);
+    free(small_bmp);
+
+    T_ASSERT(pp_store_save_config(&wcfg), "persist config for /Wallpaper/ alias test");
+    T_ASSERT(pp_app_init(&opts), "re-init for /Wallpaper/ alias test");
+    send_key(HAL_KEY_POWER, false);
+    char cache_p[400];
+    snprintf(cache_p, sizeof(cache_p), "%s/.picopure/cache/lock_cache.raw", s_sdcard_root);
+    struct stat cst;
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SLEEP && stat(cache_p, &cst) == 0,
+             "singular /Wallpaper/ directory fallback renders and writes lock_cache.raw");
+    pp_app_shutdown();
+    return true;
+}
+
+/* ---- [24/24] 深度审计 Bug 与 UI 逻辑修复回归验证 ---- */
+static bool test_deep_audit_and_ux_fixes(void) {
+    printf("[24/24] Testing deep audit fixes (UTF-8 overlong, <script> '<', MD ***, RTF \\uc2 window, 2-col bleed, JSON/tmp/400d/builtin, UI search/settings/tz/dict)...\n");
+
+    // 1. UTF-8 过长编码 0xC0 0x80 拦截返回 U+FFFD，不产生 NUL 截断
+    {
+        const uint8_t overlong[2] = { 0xC0U, 0x80U };
+        size_t pos = 0;
+        uint32_t cp = pp_encoding_next_cp(PP_ENC_UTF8, overlong, sizeof(overlong), &pos);
+        T_ASSERT(cp == 0xFFFDU && pos == 2U, "overlong UTF-8 0xC0 0x80 decodes to U+FFFD instead of NUL");
+    }
+
+    // 2. Wi-Fi Vault 参数防御：aad==NULL && aad_len>0 返回 false；sha256_update(NULL, 0) 安全
+    {
+        uint8_t key[32] = { 1 }, iv[12] = { 2 }, in[4] = { 3, 4, 5, 6 }, out[4] = { 0 }, tag[16] = { 0 };
+        T_ASSERT(!pp_aes256_gcm_crypt(true, key, iv, NULL, 4U, in, sizeof(in), out, tag),
+                 "AES-GCM rejects NULL aad with non-zero aad_len");
+        pp_sha256_ctx_t sctx;
+        pp_sha256_init(&sctx);
+        uint8_t b = 'a';
+        pp_sha256_update(&sctx, &b, 1U);
+        pp_sha256_update(&sctx, NULL, 0U);
+        uint8_t dig[32];
+        pp_sha256_final(&sctx, dig);
+        T_ASSERT(dig[0] == 0xCAU && dig[1] == 0x97U, "pp_sha256_update(NULL, 0) keeps valid SHA-256('a')");
+    }
+
+    // 3. .tmp 掉电恢复（config.json.tmp 与 wifi.enc.tmp）
+    {
+        char cfg_p[320], cfg_tmp[330];
+        snprintf(cfg_p, sizeof(cfg_p), "%s/config.json", s_state_root);
+        snprintf(cfg_tmp, sizeof(cfg_tmp), "%s.tmp", cfg_p);
+        char sd_cfg_p[320];
+        snprintf(sd_cfg_p, sizeof(sd_cfg_p), "%s/.picopure/config.json", s_sdcard_root);
+        (void)remove(sd_cfg_p);
+        pp_config_t scfg;
+        pp_config_set_defaults(&scfg);
+        scfg.sleep_timeout_min = 15U;
+        scfg.epub_image_mode   = PP_EPUB_IMG_BW_HALFTONE;
+        T_ASSERT(pp_store_save_config(&scfg), "save config baseline");
+        (void)remove(sd_cfg_p);
+        T_ASSERT(rename(cfg_p, cfg_tmp) == 0, "simulate power-loss leaving only config.json.tmp");
+        pp_config_t loaded;
+        pp_store_load_config(&loaded);
+        T_ASSERT(loaded.sleep_timeout_min == 15U && loaded.epub_image_mode == PP_EPUB_IMG_BW_HALFTONE,
+                 "config loader recovers surviving config.json.tmp after power-loss window");
+
+        char vp[320], vtmp[330];
+        snprintf(vp, sizeof(vp), "%s/audit_wifi.enc", s_state_root);
+        snprintf(vtmp, sizeof(vtmp), "%s.tmp", vp);
+        pp_wifi_store_t ws, ws_out;
+        pp_wifi_store_init(&ws);
+        pp_wifi_store_upsert(&ws, "Home24G", "secret123");
+        uint8_t uid[6] = { 1, 2, 3, 4, 5, 6 }, nonce[12] = { 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2 };
+        T_ASSERT(pp_wifi_vault_save_file(vp, &ws, uid, nonce), "save wifi vault");
+        T_ASSERT(rename(vp, vtmp) == 0, "simulate power-loss leaving only wifi.enc.tmp");
+        T_ASSERT(pp_wifi_vault_load_file(vp, uid, &ws_out) && ws_out.count == 1 &&
+                 strcmp(ws_out.items[0].ssid, "Home24G") == 0,
+                 "wifi vault loader recovers and verifies surviving wifi.enc.tmp");
+    }
+
+    // 4. JSON 词法防键名串台（title="text"）+ 摘录 Markdown A->B->A 标题归属
+    {
+        hal_pmu_status_t pmu = { .year = 2026, .month = 12, .day = 1, .hour = 10, .minute = 30 };
+        pp_excerpt_t ex;
+        memset(&ex, 0, sizeof(ex));
+        ex.book_crc32 = 0xCAFE1111U;
+        strncpy(ex.title, "text", sizeof(ex.title) - 1);
+        strncpy(ex.chapter, "第1章", sizeof(ex.chapter) - 1);
+        strncpy(ex.text, "真正的摘录正文内容", sizeof(ex.text) - 1);
+        T_ASSERT(pp_store_save_excerpt(&ex, &pmu), "save excerpt with title=='text'");
+
+        pp_excerpt_t list[8];
+        int cnt = pp_store_load_excerpts(0xCAFE1111U, list, 8);
+        T_ASSERT(cnt >= 1 && strcmp(list[0].text, "真正的摘录正文内容") == 0,
+                 "lexical JSON parser reads real excerpt text when title=='text'");
+
+        pp_excerpt_t ex_b = ex;
+        ex_b.book_crc32 = 0xCAFE2222U;
+        strncpy(ex_b.title, "BookB", sizeof(ex_b.title) - 1);
+        strncpy(ex_b.text, "书B摘录内容", sizeof(ex_b.text) - 1);
+        T_ASSERT(pp_store_save_excerpt(&ex_b, &pmu), "save BookB excerpt");
+
+        pp_excerpt_t ex_a2 = ex;
+        strncpy(ex_a2.text, "回到书A的新摘录", sizeof(ex_a2.text) - 1);
+        T_ASSERT(pp_store_save_excerpt(&ex_a2, &pmu), "save second BookA excerpt after BookB");
+
+        char md_p[320];
+        snprintf(md_p, sizeof(md_p), "%s/读书摘录.md", s_sdcard_root);
+        FILE *fm = fopen(md_p, "rb");
+        T_ASSERT(fm != NULL, "open markdown clippings file");
+        char mdbuf[4096] = { 0 };
+        size_t mr = fread(mdbuf, 1, sizeof(mdbuf) - 1, fm);
+        fclose(fm);
+        mdbuf[mr] = '\0';
+        const char *pos_b  = strstr(mdbuf, "## 《BookB》");
+        const char *pos_a2 = pos_b ? strstr(pos_b, "## 《text》") : NULL;
+        T_ASSERT(pos_b != NULL && pos_a2 != NULL,
+                 "append_markdown_mirror emits fresh heading for A->B->A book switch");
+    }
+
+    // 5. daily_stats.tsv 超过 400 行使用滑动窗口保留最新日期
+    {
+        char ds_p[320];
+        snprintf(ds_p, sizeof(ds_p), "%s/ReadingData/daily_stats.tsv", s_sdcard_root);
+        FILE *fd = fopen(ds_p, "wb");
+        T_ASSERT(fd != NULL, "create 420-row daily_stats.tsv");
+        fprintf(fd, "# ORD-1 daily_stats.tsv\n# date\tread_sec\tpages_turned\texcerpts_added\tbooks_touched\n");
+        for (int i = 0; i < 419; ++i) {
+            int yr = 2024 + (i / 365);
+            int d0 = i % 365;
+            int mo = 1 + (d0 / 31);
+            int da = 1 + (d0 % 28);
+            if (mo > 12) mo = 12;
+            fprintf(fd, "%04d-%02d-%02d\t60\t2\t0\t1\n", yr, mo, da);
+        }
+        fprintf(fd, "2026-12-01\t600\t25\t1\t2\n");
+        fclose(fd);
+
+        hal_pmu_status_t pmu = { .year = 2026, .month = 12, .day = 1, .hour = 15, .minute = 0 };
+        pp_stats_overview_t ov;
+        T_ASSERT(pp_store_load_stats_overview(&pmu, &ov) && ov.today_read_sec == 600U && ov.today_pages == 25U,
+                 "daily_stats.tsv >400 rows retains newest entries via sliding window");
+    }
+
+    // 6. 内置 welcome_guide.epub 进度路径保留绝对路径，不拼出 /sdcard/assets/...
+    {
+        char guide_p[320];
+        snprintf(guide_p, sizeof(guide_p), "%s/welcome_guide.epub", hal_assets_root());
+        uint32_t gcrc = pp_store_book_crc32(guide_p);
+        pp_reading_anchor_t anc;
+        memset(&anc, 0, sizeof(anc));
+        anc.book_crc32 = gcrc;
+        strncpy(anc.book_path, guide_p, sizeof(anc.book_path) - 1);
+        strncpy(anc.book_title, "墨简·上手手札", sizeof(anc.book_title) - 1);
+        anc.progress_pct = 42U;
+        T_ASSERT(pp_store_save_progress(&anc), "save built-in guide progress");
+        pp_reading_anchor_t restored;
+        T_ASSERT(pp_store_load_progress(gcrc, &restored) && strcmp(restored.book_path, guide_p) == 0,
+                 "built-in welcome_guide.epub restores exact non-SD absolute path from ORD-1");
+    }
+
+    // 7. HTML <script> 内含 '<' + Markdown ***粗斜体*** + RTF \uc2 跨 16KB 滑窗 + 横屏双栏全幅插图
+    {
+        pp_psram_arenas_t ar;
+        T_ASSERT(pp_arenas_init(&ar), "init arenas for format audit tests");
+        pp_book_bind_arenas(&ar);
+        T_ASSERT(pp_encoding_init(hal_assets_root()), "init encoding");
+        T_ASSERT(pp_font_init(&ar), "init font");
+
+        pp_config_t cfg;
+        pp_config_set_defaults(&cfg);
+
+        // 7a. HTML <script> 含 '<'
+        char html_p[320];
+        snprintf(html_p, sizeof(html_p), "%s/Books/script_lt.html", s_sdcard_root);
+        FILE *fh = fopen(html_p, "wb");
+        fprintf(fh, "<html><body><script>if (a < b && c < d) { x = 1; }</script><p>脚本后的真实正文</p></body></html>");
+        fclose(fh);
+        pp_book_doc_t *hdoc = pp_book_open(html_p, &cfg, NULL);
+        T_ASSERT(hdoc != NULL, "open HTML with '<' inside <script>");
+        pp_typeset_page_t page;
+        T_ASSERT(pp_book_layout_current(hdoc, 684, 1216, &cfg, &page), "layout HTML after <script>");
+        char txt[128] = { 0 };
+        pp_typeset_extract_span_text(&page, 0, page.glyph_count, txt, sizeof(txt));
+        T_ASSERT(strstr(txt, "脚本后的真实正文") != NULL, "HTML body after <script> with '<' is preserved");
+        pp_book_close(hdoc);
+
+        // 7b. Markdown ***粗斜体*** 不被吞成水平线
+        char md_p[320];
+        snprintf(md_p, sizeof(md_p), "%s/Books/bold_italic.md", s_sdcard_root);
+        FILE *fmd = fopen(md_p, "wb");
+        fprintf(fmd, "***重要提示***：保留完整段落\n\n---\n\n正文结束。\n");
+        fclose(fmd);
+        pp_book_doc_t *mdoc = pp_book_open(md_p, &cfg, NULL);
+        T_ASSERT(mdoc != NULL, "open Markdown with ***bold-italic***");
+        T_ASSERT(pp_book_layout_current(mdoc, 684, 1216, &cfg, &page), "layout Markdown");
+        memset(txt, 0, sizeof(txt));
+        pp_typeset_extract_span_text(&page, 0, page.glyph_count, txt, sizeof(txt));
+        T_ASSERT(strstr(txt, "重要提示") != NULL && page.rule_count >= 1,
+                 "Markdown preserves ***bold-italic*** paragraph while keeping standalone --- rule");
+        pp_book_close(mdoc);
+
+        // 7c. RTF \uc2 跨 16KB 滑窗无 U+FFFD 乱码
+        char rtf_p[320];
+        snprintf(rtf_p, sizeof(rtf_p), "%s/Books/cjk_uc2_long.rtf", s_sdcard_root);
+        FILE *fr = fopen(rtf_p, "wb");
+        fprintf(fr, "{\\rtf1\\ansi\\ansicpg936\\uc2 ");
+        for (int i = 0; i < 1500; ++i) {
+            fprintf(fr, "\\u20013\\'d6\\'d0"); // '中' (15 bytes each -> ~22.5KB)
+            if ((i % 40) == 39) fprintf(fr, "\\par ");
+        }
+        fprintf(fr, "}");
+        fclose(fr);
+        pp_book_doc_t *rdoc = pp_book_open(rtf_p, &cfg, NULL);
+        T_ASSERT(rdoc != NULL, "open long \\uc2 CJK RTF");
+        bool flipped_past_16k = false;
+        bool found_fffd = false;
+        T_ASSERT(pp_book_layout_current(rdoc, 684, 1216, &cfg, &page), "layout RTF page 1");
+        for (int step = 0; step < 25; ++step) {
+            for (uint16_t g = 0; g < page.glyph_count; ++g) {
+                if (page.glyphs[g].codepoint == 0xFFFDU) found_fffd = true;
+            }
+            if (page.start_offset > 12000U) flipped_past_16k = true;
+            if (!pp_book_next_page(rdoc, 684, 1216, &cfg, &page)) break;
+        }
+        T_ASSERT(flipped_past_16k && !found_fffd,
+                 "RTF sliding window past 12KB preserves \\uc2 with zero U+FFFD corruption");
+        pp_book_close(rdoc);
+
+        // 7d. 横屏双栏左栏排入全幅插图后必须关闭双栏且不叠画右栏文字
+        cfg.orientation = EPD_ORIENT_90_LANDSCAPE_R;
+        cfg.landscape_two_column = true;
+        uint32_t sample_cps[6] = { 0x6B63U, 0x6587U, 0x4E0DU, 0x5E94U, 0x8986U, 0x76D6U };
+        pp_rich_block_t blks[2];
+        memset(blks, 0, sizeof(blks));
+        blks[0].kind = PP_BLK_IMAGE;
+        blks[0].img_src_w = 1000;
+        blks[0].img_src_h = 560;
+        blks[0].img_full_bleed = true;
+        blks[1].kind = PP_BLK_PARAGRAPH;
+        blks[1].codepoints = sample_cps;
+        blks[1].cp_count = 6;
+        T_ASSERT(pp_typeset_layout_page(blks, 2, 0, 0, 1216, 684, &cfg, &page), "layout 2-col full-bleed");
+        T_ASSERT(page.image_count == 1 && page.glyph_count == 0 && !page.two_column_active && page.has_more,
+                 "2-col full-bleed figure disables spine and defers following text to next page");
+
+        pp_font_shutdown();
+        pp_encoding_shutdown();
+        pp_arenas_free(&ar);
+    }
+
+    // 8. UI 状态机：设置页点右上角电量不误退、重置武装超时解除、无线传书同步时区持久化、本章搜索触控翻页
+    {
+        char books_dir[320];
+        snprintf(books_dir, sizeof(books_dir), "%s/Books", s_sdcard_root);
+        mkdir_p(books_dir);
+        char search_bk[360];
+        snprintf(search_bk, sizeof(search_bk), "%s/search_many.txt", books_dir);
+        FILE *fs = fopen(search_bk, "wb");
+        for (int i = 0; i < 12; ++i) {
+            fprintf(fs, "Line %02d contains ALPHA keyword for multi-page chapter search.\n", i + 1);
+        }
+        fclose(fs);
+
+        char lfs_last[320];
+        snprintf(lfs_last, sizeof(lfs_last), "%s/last_session.bin", s_state_root);
+        (void)remove(lfs_last);
+        pp_config_t ucfg;
+        pp_config_set_defaults(&ucfg);
+        ucfg.first_boot_done = true;
+        ucfg.tz_offset_min   = 480;
+        T_ASSERT(pp_store_save_config(&ucfg), "save UI audit config");
+
+        s_mock_batt_pct   = 85;
+        s_mock_charging   = false;
+        s_mock_sd_mounted = true;
+        pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
+        T_ASSERT(pp_app_init(&opts), "init app for UI audit fixes");
+        if (pp_app_current_view() != PP_VIEW_LIBRARY) {
+            send_key(HAL_KEY_2, true); // 全局逃生回到书架 / Return to Library
+        }
+        T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "on Library before entering Settings");
+
+        // 进入设置页，点右上角电量图标 (x=640, y=30) 必须留在设置页
+        send_tap(490, 30);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "entered Settings from Library");
+        send_tap(640, 30);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS,
+                 "tapping top-right battery in Settings does NOT exit Settings");
+
+        // 切到 Page 2 武装恢复默认，再推进时钟让 Toast 过期 -> 自动解除武装（再点一次不会重置 tz）
+        send_key(HAL_KEY_3, true); // page 1
+        send_key(HAL_KEY_3, true); // page 2
+        // 点 Row 5 (恢复默认) 第一次武装
+        send_tap(340, 1080);
+        s_mock_now_ms += 3500ULL;
+        hal_input_event_t idle_ev = { .type = INPUT_EVT_NONE };
+        pp_app_step_event(&idle_ev); // Toast 过期，自动解除武装
+        // 再次点 Row 5 仅重新武装而不触发真正重置（故仍保留当前页面且不重置）
+        send_tap(340, 1080);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "timed-out reset confirmation disarmed safely");
+
+        // 切回 Page 0 启动无线传书，模拟网页 /api/time 写入 UTC-5 (-300)，退出后同步并持久化至 config
+        send_key(HAL_KEY_3, true); // back to page 0
+        send_key(HAL_KEY_2, false); // row 0 -> start Wi-Fi portal
+        T_ASSERT(pp_app_current_view() == PP_VIEW_WIFI_TRANSFER, "entered Wi-Fi transfer for tz sync test");
+        T_ASSERT(hal_pmu_set_time(1796100000ULL, -300), "simulate browser /api/time setting UTC-5");
+        send_key(HAL_KEY_2, false); // stop Wi-Fi transfer
+        T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY && pp_app_config()->tz_offset_min == -300,
+                 "exiting Wi-Fi transfer syncs browser timezone (-300) into persistent config");
+        pp_config_t persisted;
+        pp_store_load_config(&persisted);
+        T_ASSERT(persisted.tz_offset_min == -300, "browser-synced timezone persisted across reboot");
+
+        // 打开 search_many.txt，在阅读菜单首章点「◀ 上章」停留菜单不误关；调字号清 active_preset
+        send_key(HAL_KEY_3, false); // focus search_many.txt or next item
+        // 直接确保打开含 12 个 ALPHA 的文件：按名称扫或点书架
+        // 先用搜索验证：回到书架点进阅读器（内置书或 search_many.txt）
+        pp_app_shutdown();
+
+        // 单独以 search_many.txt 作为上次会话打开，测试阅读菜单边界提示 + 本章搜索多页触控翻页
+        pp_reading_anchor_t sanc;
+        memset(&sanc, 0, sizeof(sanc));
+        sanc.book_crc32 = pp_store_book_crc32(search_bk);
+        strncpy(sanc.book_path, search_bk, sizeof(sanc.book_path) - 1);
+        strncpy(sanc.book_title, "search_many", sizeof(sanc.book_title) - 1);
+        T_ASSERT(pp_store_save_progress(&sanc), "seed search_many.txt as last session");
+
+        ucfg.active_preset = 0;
+        T_ASSERT(pp_store_save_config(&ucfg), "seed active_preset=0");
+        T_ASSERT(pp_app_init(&opts), "boot directly into search_many.txt");
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "resumed into search_many.txt");
+
+        // 呼出阅读菜单，点 Row 1 最左「◀ 上章」(x=70) -> 首章不移动，停留菜单
+        send_key(HAL_KEY_2, false);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU, "opened Reader Menu");
+        // 竖屏无 undo 时 M.my = 1216 - (54 + 4*74 + 36 + 22) = 808, row_y[0] = 870
+        send_tap(70, 900);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU,
+                 "tapping Prev Chapter on chapter 1 stays in Reader Menu with boundary toast");
+
+        // 菜单内点 A+ (x=300, row_y[1] = 956) -> 必须重置 active_preset = -1
+        send_tap(300, 990);
+        T_ASSERT(pp_app_config()->active_preset == -1,
+                 "adjusting font size in Reader Menu clears active_preset to -1");
+
+        // 点 Row 3 右侧 [搜索] (x=610, row_y[2] = 1042) 进入本章搜索，输入 'A' 得到 12 条命中并点触控下页
+        send_tap(610, 1075);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_CHAPTER_SEARCH, "entered Chapter Search");
+        // 竖屏 kb_row_h=66, kb_total_h=362, kb_y=854; row 2 ('A'..'L') y = 854 + 2*72 = 998 -> y=1020, 'A' x=50
+        send_tap(50, 1020);
+        // 此时 12 条命中 (>5)，底部出现分页条 pager_y = 854 - 48 - 10 = 796，点右侧 [下页 ▶] (x=600, y=820)
+        uint32_t commits_before = s_commit_counter;
+        send_tap(600, 820);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_CHAPTER_SEARCH && s_commit_counter > commits_before,
+                 "Chapter Search multi-page touch [Next] button paginates >5 search hits");
+
+        pp_app_shutdown();
+    }
+
+    return true;
+}
+
 int main(void) {
     char tmp_tpl[] = "/tmp/picopure_test_XXXXXX";
     char *base = mkdtemp(tmp_tpl);
@@ -4740,6 +5402,8 @@ int main(void) {
 
 ok = ok && test_streamed_font_sleep_resume_and_fallback();
     ok = ok && test_comprehensive_bugfix_regressions();
+    ok = ok && test_wallpaper_streaming_and_lockscreen_resilience();
+    ok = ok && test_deep_audit_and_ux_fixes();
 
     char cleanup[320];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", base);

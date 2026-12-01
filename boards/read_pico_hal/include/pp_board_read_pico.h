@@ -46,6 +46,7 @@ bool pp_portal_impl_get_pin(char *out_pin, size_t cap);
 bool pp_msc_impl_start(void);
 void pp_msc_impl_stop(void);
 bool pp_msc_impl_active(void);
+bool pp_msc_impl_is_mounted(void);
 
 /// 本地 /sdcard/update.bin 离线安全升级内部实现。/ Internal offline OTA implementation.
 bool pp_ota_impl_apply(const char *bin_path, char *err_buf, size_t err_cap);

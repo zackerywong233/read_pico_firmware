@@ -78,9 +78,17 @@ static void render_vcom_pad(EpdiyHighlevelState *hl, const char *digits, bool co
     }
 
     if (confirm) {
-        draw_box(fb, 64, 520, 556, 140, 0x00); // Top button: Confirm Write
-        epd_fill_rect((EpdRect){ 260, 580, 164, 16 }, 0x00, fb);
-        draw_box(fb, 64, 720, 556, 140, 0x00); // Bottom button: Back
+        // 上方大按钮（黑底白框，确认写入） / Top inverted button: Confirm Write
+        epd_fill_rect((EpdRect){ 64, 520, 556, 140 }, 0x00, fb);
+        draw_box(fb, 72, 528, 540, 124, 0xFF);
+        // 居中白色对勾 / Centered white checkmark
+        epd_fill_rect((EpdRect){ 298, 592, 16, 32 }, 0xFF, fb);
+        epd_fill_rect((EpdRect){ 314, 608, 72, 16 }, 0xFF, fb);
+        epd_fill_rect((EpdRect){ 370, 560, 16, 64 }, 0xFF, fb);
+        // 下方大按钮（白底黑框，返回重输） / Bottom outline button: Back
+        draw_box(fb, 64, 720, 556, 140, 0x00);
+        epd_fill_rect((EpdRect){ 290, 782, 104, 16 }, 0x00, fb);
+        epd_fill_rect((EpdRect){ 290, 766, 16, 48 }, 0x00, fb);
     } else {
         const char keys[12] = { '1','2','3','4','5','6','7','8','9','-','0','.' };
         for (int i = 0; i < 12; ++i) {
@@ -98,8 +106,14 @@ static void render_vcom_pad(EpdiyHighlevelState *hl, const char *digits, bool co
 }
 
 int16_t pp_vcom_factory_gate(read_pico_handle_t *hw) {
-    if (!hw || !hw->touch_ready) return -1620;
+    if (!hw || !hw->touch_ready) {
+        ESP_LOGE(TAG, "Factory VCOM unset and touch controller unavailable; cannot calibrate");
+        return -1620;
+    }
     epd_set_rotation(EPD_ROT_INVERTED_PORTRAIT);
+    epd_poweron();
+    epd_clear();
+    epd_poweroff();
 
     char digits[4] = { 0 };
     bool confirm = false;
@@ -120,7 +134,7 @@ int16_t pp_vcom_factory_gate(read_pico_handle_t *hw) {
         }
 
         if (confirm) {
-            if (tp.y >= 520 && tp.y <= 660) {
+            if (tp.x >= 64 && tp.x <= 620 && tp.y >= 520 && tp.y <= 660) {
                 int mv = ((digits[0]-'0')*100 + (digits[1]-'0')*10 + (digits[2]-'0')) * 10;
                 if (read_pico_pmu_vcom_set(mv) == ESP_OK) {
                     int verify = 0;
@@ -130,7 +144,11 @@ int16_t pp_vcom_factory_gate(read_pico_handle_t *hw) {
                         return (int16_t)(-mv);
                     }
                 }
-            } else if (tp.y >= 720 && tp.y <= 860) {
+                ESP_LOGE(TAG, "PMU VCOM write/verify failed for -%d mV; returning to pad", mv);
+                confirm = false;
+                digits[0] = '\0';
+                render_vcom_pad(&hw->hl, digits, false);
+            } else if (tp.x >= 64 && tp.x <= 620 && tp.y >= 720 && tp.y <= 860) {
                 confirm = false;
                 digits[0] = '\0';
                 render_vcom_pad(&hw->hl, digits, false);
@@ -143,13 +161,15 @@ int16_t pp_vcom_factory_gate(read_pico_handle_t *hw) {
             int row = (tp.y - 320) / 200;
             int idx = row * 3 + col;
             size_t len = strlen(digits);
+            bool changed = false;
             if (idx == 9) {
-                if (len > 0) digits[len - 1] = '\0';
+                if (len > 0) { digits[len - 1] = '\0'; changed = true; }
             } else if (idx == 10 && len < 3) {
-                digits[len] = '0'; digits[len + 1] = '\0';
+                digits[len] = '0'; digits[len + 1] = '\0'; changed = true;
             } else if (idx >= 0 && idx <= 8 && len < 3) {
-                digits[len] = (char)('1' + idx); digits[len + 1] = '\0';
+                digits[len] = (char)('1' + idx); digits[len + 1] = '\0'; changed = true;
             }
+            if (!changed) continue;
             if (strlen(digits) == 3) {
                 int mv = ((digits[0]-'0')*100 + (digits[1]-'0')*10 + (digits[2]-'0')) * 10;
                 if (mv >= 500 && mv <= 2500) confirm = true;

@@ -230,3 +230,7 @@ void pp_msc_impl_stop(void) {
 bool pp_msc_impl_active(void) {
     return s_msc_on;
 }
+
+bool pp_msc_impl_is_mounted(void) {
+    return s_msc_on && tud_mounted();
+}

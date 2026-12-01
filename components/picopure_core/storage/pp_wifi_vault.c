@@ -133,7 +133,7 @@ void pp_sha256_init(pp_sha256_ctx_t *ctx) {
 }
 
 void pp_sha256_update(pp_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
-    if (!ctx || (!data && len > 0U)) return;
+    if (!ctx || len == 0U || !data) return;
     ctx->total_len += (uint64_t)len;
     size_t off = 0U;
     if (ctx->buf_len > 0U) {
@@ -362,7 +362,7 @@ bool pp_aes256_gcm_crypt(bool encrypt,
                          const uint8_t *in, size_t len,
                          uint8_t *out,
                          uint8_t tag[16]) {
-    if (!key || !iv || !tag || (len > 0U && (!in || !out))) return false;
+    if (!key || !iv || !tag || (aad_len > 0U && !aad) || (len > 0U && (!in || !out))) return false;
 
     uint8_t rk[240];
     aes256_key_expand(key, rk);
@@ -785,6 +785,7 @@ static void derive_device_key_v2(const uint8_t hw_uid[6], const uint8_t nonce[12
 }
 
 void pp_wifi_derive_device_key(const uint8_t hw_uid[6], uint8_t out_key[32]) {
+    if (!hw_uid || !out_key) return;
     static const uint8_t k_salt[] = "PicoPure-WiFiVault-v2-ReadPico-eFuse-Bind";
     pbkdf2_hmac_sha256_32(hw_uid, 6U, k_salt, sizeof(k_salt) - 1U, 2048U, out_key);
 }
@@ -904,21 +905,20 @@ bool pp_wifi_vault_save_file(const char *path,
         (void)remove(tmp_path);
         return false;
     }
-    (void)remove(path);
     if (rename(tmp_path, path) != 0) {
-        // rename 失败时不删掉唯一幸存的 .tmp 文件，避免凭证彻底丢失。
-        // Do not unlink the only surviving .tmp copy if rename fails.
-        return false;
+        (void)remove(path);
+        if (rename(tmp_path, path) != 0) {
+            // rename 失败时不删掉唯一幸存的 .tmp 文件，避免凭证彻底丢失。
+            // Do not unlink the only surviving .tmp copy if rename fails.
+            return false;
+        }
     }
     return true;
 }
 
-bool pp_wifi_vault_load_file(const char *path,
-                             const uint8_t hw_uid[6],
-                             pp_wifi_store_t *out_store) {
-    if (!path || !path[0] || !hw_uid || !out_store) return false;
-    pp_wifi_store_init(out_store);
-
+static bool load_vault_blob_path(const char *path,
+                                 const uint8_t hw_uid[6],
+                                 pp_wifi_store_t *out_store) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
 
@@ -930,4 +930,25 @@ bool pp_wifi_vault_load_file(const char *path,
     if (extra != EOF || n == 0U) return false;
 
     return pp_wifi_vault_open(blob, n, hw_uid, out_store);
+}
+
+bool pp_wifi_vault_load_file(const char *path,
+                             const uint8_t hw_uid[6],
+                             pp_wifi_store_t *out_store) {
+    if (!path || !path[0] || !hw_uid || !out_store) return false;
+    pp_wifi_store_init(out_store);
+
+    if (load_vault_blob_path(path, hw_uid, out_store)) {
+        return true;
+    }
+    // 若主文件在断电窗口丢失而经过 AES-GCM 验签的 .tmp 幸存，自动恢复并改名回位。
+    // Recover and promote verified .tmp vault if primary file was lost mid-write.
+    char tmp_path[280];
+    int wn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (wn > 0 && (size_t)wn < sizeof(tmp_path) &&
+        load_vault_blob_path(tmp_path, hw_uid, out_store)) {
+        (void)rename(tmp_path, path);
+        return true;
+    }
+    return false;
 }

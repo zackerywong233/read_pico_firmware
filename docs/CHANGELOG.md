@@ -1,5 +1,14 @@
 # 版本变更 / Changelog
 
+## v2.1.10 · 墨简 (PicoPure) · 2026-12-01
+
+- **新增**：新增流式低内存锁屏壁纸解码器，直接从磁盘流式解码 JPG / PNG / BMP（支持 >1.5 MB 大图、渐进式 JPEG 浏览器端自动转码、1 级子目录及损坏图自动跳过）；本章搜索新增多页触控翻页，壁纸/真实书封锁屏右上角电量改用白底黑框胶囊防深色图遮挡。
+  **Added**: add low-RAM streaming JPEG/PNG/BMP lockscreen wallpaper decoders (supporting >1.5 MB files, browser-side progressive JPEG transcoding, 1-level subfolders, and automatic skip on corrupt images); add touch pagination for multi-page chapter search and a white-pill battery badge for dark wallpaper/cover lockscreens.
+- **修复**：修复严重低电 (`<3300 mV`) 时电量误报 `100%` 击穿低电保护、浅睡按住 0.6–1.4 秒唤醒后二次锁屏、USB 供电回退浅睡卡在 `SOFT_SLEEP`、关机未先停无线传书/U 盘、高压耦合触控幽灵点击及无线传书前端内联 `onclick` DOM XSS；修复 RTF 翻页跨 16 KB 滑窗乱码、HTML `<script>` 内含 `<` 导致整章空白、横屏双栏全幅插图文字叠画、标点挤压折行右偏、Markdown `***粗斜体***` 误吞、原子落盘 `.tmp` 恢复、超 400 天统计截断、JSON 键名串台与内置书摘录回跳路径错误。
+  **Fixed**: fix `<3300 mV` low-battery jumping to `100%`, re-sleep after 0.6–1.4s wake holds, USB-powered `SOFT_SLEEP` fallback, missing Wi-Fi/MSC teardown on power-off, HV-coupled ghost taps, and portal inline `onclick` DOM XSS; fix RTF `\uc2` sliding-window corruption, `<script>` `<` blank chapters, 2-column full-bleed text overlap, punctuation squeeze line-end overhang, Markdown `***` false HR, atomic `.tmp` recovery, >400-day stats truncation, lexical JSON parsing, and built-in guide excerpt jump paths.
+- **优化**：同步网页对时修改的时区至持久化配置；补全 USB U 盘拔线自动退出、无线传书壁纸子目录预览与大文件上传前覆盖/配对码预检、省略号书名支持；优化设置页防误触电量退出、重置超时自动撤防、阅读菜单边界提示、阅读时长防回退与词典浮层方向键边界体验，宿主回归测试扩充至 854 项断言。
+  **Improved**: persist browser-synced timezones to config; add USB MSC unplug auto-exit, wallpaper subfolder browsing/preview, pre-upload conflict/PIN checks, and ellipsis filename support; refine Settings top-bar tap bounds, auto-disarming reset confirmation, Reader Menu boundary toasts, reading-time sync, and orientation-aware dictionary key bounds, backed by 854 host test assertions.
+
 ## v2.1.9 · 墨简 (PicoPure) · 2026-12-01
 
 - **新增**：无线传书管理台新增锁屏壁纸页签，支持手机相册上传、预览，并在浏览器端压缩超大图片及转换 WebP/HEIC 为 JPG；设备端校验图片格式和 1.5 MB 上限，壁纸增删后更新锁屏轮播计数。

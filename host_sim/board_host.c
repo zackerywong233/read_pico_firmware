@@ -613,6 +613,10 @@ void hal_pmu_set_timezone(int16_t tz_offset_min) {
     s_sim_tz_min = tz_offset_min;
 }
 
+int16_t hal_pmu_get_timezone(void) {
+    return s_sim_tz_min;
+}
+
 bool hal_pmu_set_charge_led(bool enabled) {
     s_sim_charge_led = enabled;
     return true;

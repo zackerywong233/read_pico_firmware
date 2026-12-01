@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -134,15 +135,48 @@ static void json_escape(const char *src, char *dst, size_t cap) {
     dst[o] = '\0';
 }
 
-static bool sanitize_sd_subpath(const char *rel, char *out_full, size_t cap) {
-    if (!rel || !rel[0] || strstr(rel, "..") != NULL) return false;
-    while (*rel == '/') rel++;
-    if (!rel[0]) {
-        snprintf(out_full, cap, "/sdcard/Books");
-        return true;
+// 按 '/' 分段严格检测 ".." 路径穿越段，同时放行合法省略号书名（如 "活着...txt"）。
+// Strictly check for ".." path segments without rejecting legitimate filenames containing "...".
+static bool has_dotdot_segment(const char *path) {
+    if (!path) return true;
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *seg = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - seg);
+        if (len == 2U && seg[0] == '.' && seg[1] == '.') return true;
     }
-    snprintf(out_full, cap, "/sdcard/%s", rel);
+    return false;
+}
+
+// 校验单级文件名合法性（禁止空名、隐藏点开头、FATFS 非法字符与控制字符，放行省略号）。
+// Validate single-segment filename against FATFS illegal chars while permitting ellipses ("...").
+static bool is_valid_fatfs_filename(const char *name) {
+    if (!name || !name[0] || name[0] == '.') return false;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        unsigned char c = *p;
+        if (c < 0x20U || c == '/' || c == '\\' || c == ':' || c == '*' ||
+            c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            return false;
+        }
+    }
     return true;
+}
+
+static bool sanitize_sd_subpath(const char *rel, char *out_full, size_t cap) {
+    if (!rel || !rel[0] || !out_full || cap < 16U) return false;
+    if (strchr(rel, '\\') != NULL || has_dotdot_segment(rel)) return false;
+    while (*rel == '/') rel++;
+    size_t len = strlen(rel);
+    while (len > 0U && rel[len - 1U] == '/') len--;
+    if (len == 0U) {
+        int n = snprintf(out_full, cap, "/sdcard/Books");
+        return n > 0 && (size_t)n < cap;
+    }
+    int n = snprintf(out_full, cap, "/sdcard/%.*s", (int)len, rel);
+    return n > 0 && (size_t)n < cap;
 }
 
 // 规范化相对路径（剥离首尾 '/'）并检测是否包含隐藏段或位于受保护系统目录内。
@@ -213,29 +247,90 @@ static int recv_small_body(httpd_req_t *req, char *buf, size_t cap) {
     return (int)got;
 }
 
+// 轻量 JSON 词法扫描器：仅在对象键位置精确匹配 key 并跳过字符串值，杜绝值内含键名串台。
+// Lexical JSON key locator: skips string literals and escapes, matching only object keys followed by ':'.
+static const char *find_json_value_start(const char *json, const char *key) {
+    if (!json || !key || !key[0]) return NULL;
+    size_t klen = strlen(key);
+    const char *p = json;
+    int depth = 0;
+    while (*p) {
+        if (*p == '{' || *p == '[') {
+            depth++;
+            p++;
+            continue;
+        }
+        if (*p == '}' || *p == ']') {
+            if (depth > 0) depth--;
+            p++;
+            continue;
+        }
+        if (*p == '"') {
+            const char *s0 = p + 1;
+            const char *q = s0;
+            while (*q && *q != '"') {
+                if (*q == '\\' && q[1]) q += 2;
+                else q++;
+            }
+            if (*q != '"') return NULL;
+            size_t slen = (size_t)(q - s0);
+            const char *after = q + 1;
+            while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n') after++;
+            if (*after == ':' && depth <= 1 && slen == klen && memcmp(s0, key, klen) == 0) {
+                after++;
+                while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n') after++;
+                return after;
+            }
+            p = q + 1;
+            continue;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 static void extract_json_field(const char *json, const char *key, char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
-    if (!json || !key) return;
-    char pat[48];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != '"') return;
+    const char *p = find_json_value_start(json, key);
+    if (!p || *p != '"') return;
     p++;
     size_t i = 0;
     while (*p && *p != '"' && i + 1 < cap) {
         if (*p == '\\' && p[1]) {
             p++;
-            if (*p == 'n')      out[i++] = '\n';
-            else if (*p == 'r') out[i++] = '\r';
-            else if (*p == 't') out[i++] = '\t';
-            else                out[i++] = *p;
-            p++;
+            if (*p == 'n')      { out[i++] = '\n'; p++; }
+            else if (*p == 'r') { out[i++] = '\r'; p++; }
+            else if (*p == 't') { out[i++] = '\t'; p++; }
+            else if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
+                int h0 = hex_nibble(p[1]), h1 = hex_nibble(p[2]),
+                    h2 = hex_nibble(p[3]), h3 = hex_nibble(p[4]);
+                if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                    uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    if (cp < 0x80U) {
+                        out[i++] = (char)cp;
+                    } else if (cp < 0x800U && i + 2 < cap) {
+                        out[i++] = (char)(0xC0U | (cp >> 6));
+                        out[i++] = (char)(0x80U | (cp & 0x3FU));
+                    } else if (i + 3 < cap) {
+                        out[i++] = (char)(0xE0U | (cp >> 12));
+                        out[i++] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+                        out[i++] = (char)(0x80U | (cp & 0x3FU));
+                    }
+                    p += 5;
+                } else {
+                    out[i++] = *p++;
+                }
+            } else {
+                out[i++] = *p++;
+            }
         } else {
             out[i++] = *p++;
         }
@@ -245,14 +340,8 @@ static void extract_json_field(const char *json, const char *key, char *out, siz
 
 static bool extract_json_i64(const char *json, const char *key, int64_t *out_val) {
     if (!json || !key || !out_val) return false;
-    char pat[48];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
+    const char *p = find_json_value_start(json, key);
     if (!p) return false;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return false;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
     if (*p != '-' && !isdigit((unsigned char)*p)) return false;
     char *endp = NULL;
     long long v = strtoll(p, &endp, 10);
@@ -280,11 +369,17 @@ static bool send_json_status(httpd_req_t *req, const char *status, const char *j
     return true;
 }
 
-// POST 提前报错路径统一关闭长连接（Connection: close + 返回 ESP_FAIL），防止未读载荷引发 Keep-Alive 粘包。
-// Close TCP connection on early POST error responses so unread request bodies cannot desync Keep-Alive.
+// POST 提前报错路径统一关闭长连接（Connection: close + 半关 FIN + 返回 ESP_FAIL），
+// 既防止未读载荷引发 Keep-Alive 粘包，又尽量避免 lwIP 立刻发送 TCP RST 吞掉 401/409/400 JSON。
+// Close TCP gracefully on early POST errors (half-close FIN before socket teardown) so browsers receive JSON errors.
 static esp_err_t send_json_error_close(httpd_req_t *req, const char *status, const char *json_body) {
     httpd_resp_set_hdr(req, "Connection", "close");
     send_json_status(req, status, json_body);
+    int fd = httpd_req_to_sockfd(req);
+    if (fd >= 0) {
+        (void)shutdown(fd, SHUT_WR);
+        vTaskDelay(pdMS_TO_TICKS(15));
+    }
     return ESP_FAIL;
 }
 
@@ -539,13 +634,35 @@ static esp_err_t handle_index(httpd_req_t *req) {
 
 static esp_err_t handle_api_list(httpd_req_t *req) {
     touch_activity(NULL);
-    char qbuf[512] = { 0 }, raw_dir[384] = "/Books", dec_dir[240] = "/Books";
-    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK) {
-        (void)httpd_query_key_value(qbuf, "dir", raw_dir, sizeof(raw_dir));
-        url_decode(raw_dir, dec_dir, sizeof(dec_dir));
+    char *qbuf = (char *)hal_psram_alloc(1536U);
+    char *raw_dir = (char *)hal_psram_alloc(1024U);
+    if (!qbuf || !raw_dir) {
+        if (qbuf) hal_psram_free(qbuf);
+        if (raw_dir) hal_psram_free(raw_dir);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No memory");
+        return ESP_FAIL;
     }
+    char dec_dir[320] = "/Books";
+    size_t qlen = httpd_req_get_url_query_len(req);
+    if (qlen > 0U) {
+        if (qlen >= 1536U || httpd_req_get_url_query_str(req, qbuf, 1536U) != ESP_OK) {
+            hal_psram_free(qbuf);
+            hal_psram_free(raw_dir);
+            return send_json_error_close(req, "400 Bad Request", "{\"error\":\"目录路径过长\"}");
+        }
+        esp_err_t qerr = httpd_query_key_value(qbuf, "dir", raw_dir, 1024U);
+        if (qerr == ESP_OK) {
+            url_decode(raw_dir, dec_dir, sizeof(dec_dir));
+        } else if (qerr == ESP_ERR_HTTPD_RESULT_TRUNC) {
+            hal_psram_free(qbuf);
+            hal_psram_free(raw_dir);
+            return send_json_error_close(req, "400 Bad Request", "{\"error\":\"目录路径过长\"}");
+        }
+    }
+    hal_psram_free(qbuf);
+    hal_psram_free(raw_dir);
 
-    char full_dir[320];
+    char full_dir[384];
     if (!sanitize_sd_subpath(dec_dir, full_dir, sizeof(full_dir))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid path");
         return ESP_FAIL;
@@ -555,58 +672,87 @@ static esp_err_t handle_api_list(httpd_req_t *req) {
     char hdr[144];
     snprintf(hdr, sizeof(hdr), "{\"free_mb\":%u,\"pin_required\":%s,\"items\":[",
              (unsigned)hal_storage_free_mb(), s_pin_required ? "true" : "false");
-    httpd_resp_sendstr_chunk(req, hdr);
+    if (httpd_resp_sendstr_chunk(req, hdr) != ESP_OK) return ESP_FAIL;
 
     DIR *d = opendir(full_dir);
     bool first = true;
+    esp_err_t send_err = ESP_OK;
     if (d) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL) {
-            if (ent->d_name[0] == '.') continue;
-            char item_p[384];
-            snprintf(item_p, sizeof(item_p), "%s/%s", full_dir, ent->d_name);
-            struct stat st;
-            if (stat(item_p, &st) != 0) continue;
+        char *item_p = (char *)hal_psram_alloc(660U);
+        char *safe_name = (char *)hal_psram_alloc(540U);
+        char *row = (char *)hal_psram_alloc(640U);
+        if (item_p && safe_name && row) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (s_stopping) { send_err = ESP_FAIL; break; }
+                if (ent->d_name[0] == '.') continue;
+                int pn = snprintf(item_p, 660U, "%s/%s", full_dir, ent->d_name);
+                if (pn <= 0 || pn >= 660) continue;
+                struct stat st;
+                if (stat(item_p, &st) != 0) continue;
 
-            char safe_name[192];
-            json_escape(ent->d_name, safe_name, sizeof(safe_name));
-
-            char row[280];
-            snprintf(row, sizeof(row), "%s{\"name\":\"%s\",\"is_dir\":%s,\"size\":%lu}",
-                     first ? "" : ",", safe_name, S_ISDIR(st.st_mode) ? "true" : "false",
-                     (unsigned long)st.st_size);
-            httpd_resp_sendstr_chunk(req, row);
-            first = false;
+                json_escape(ent->d_name, safe_name, 540U);
+                snprintf(row, 640U, "%s{\"name\":\"%s\",\"is_dir\":%s,\"size\":%lu}",
+                         first ? "" : ",", safe_name, S_ISDIR(st.st_mode) ? "true" : "false",
+                         (unsigned long)st.st_size);
+                send_err = httpd_resp_sendstr_chunk(req, row);
+                if (send_err != ESP_OK) break;
+                first = false;
+            }
         }
+        if (item_p) hal_psram_free(item_p);
+        if (safe_name) hal_psram_free(safe_name);
+        if (row) hal_psram_free(row);
         closedir(d);
     }
-    httpd_resp_sendstr_chunk(req, "]}");
-    httpd_resp_sendstr_chunk(req, NULL);
-    return ESP_OK;
+    if (send_err != ESP_OK) return ESP_FAIL;
+    if (httpd_resp_sendstr_chunk(req, "]}") != ESP_OK) return ESP_FAIL;
+    return httpd_resp_sendstr_chunk(req, NULL);
 }
 
 static esp_err_t handle_api_upload(httpd_req_t *req) {
     if (!check_portal_pin(req)) return ESP_FAIL;
 
-    char qbuf[768] = { 0 }, raw_dir[384] = "/Books", raw_name[384] = { 0 }, ov_str[8] = { 0 };
-    char dec_dir[240] = "/Books", dec_name[240] = { 0 };
-    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK) {
-        (void)httpd_query_key_value(qbuf, "dir", raw_dir, sizeof(raw_dir));
-        (void)httpd_query_key_value(qbuf, "name", raw_name, sizeof(raw_name));
-        (void)httpd_query_key_value(qbuf, "overwrite", ov_str, sizeof(ov_str));
-        url_decode(raw_dir, dec_dir, sizeof(dec_dir));
-        url_decode(raw_name, dec_name, sizeof(dec_name));
+    char *qbuf = (char *)hal_psram_alloc(2048U);
+    char *raw_dir = (char *)hal_psram_alloc(1024U);
+    char *raw_name = (char *)hal_psram_alloc(1024U);
+    if (!qbuf || !raw_dir || !raw_name) {
+        if (qbuf) hal_psram_free(qbuf);
+        if (raw_dir) hal_psram_free(raw_dir);
+        if (raw_name) hal_psram_free(raw_name);
+        return send_json_error_close(req, "500 Internal Server Error", "{\"error\":\"内存不足\"}");
     }
+    char ov_str[8] = { 0 };
+    char dec_dir[320] = "/Books", dec_name[260] = { 0 };
+    size_t qlen = httpd_req_get_url_query_len(req);
+    if (qlen == 0U || qlen >= 2048U || httpd_req_get_url_query_str(req, qbuf, 2048U) != ESP_OK) {
+        hal_psram_free(qbuf);
+        hal_psram_free(raw_dir);
+        hal_psram_free(raw_name);
+        return send_json_error_close(req, "400 Bad Request", "{\"error\":\"上传文件名或路径过长\"}");
+    }
+    esp_err_t derr = httpd_query_key_value(qbuf, "dir", raw_dir, 1024U);
+    esp_err_t nerr = httpd_query_key_value(qbuf, "name", raw_name, 1024U);
+    (void)httpd_query_key_value(qbuf, "overwrite", ov_str, sizeof(ov_str));
+    if (derr == ESP_ERR_HTTPD_RESULT_TRUNC || nerr != ESP_OK) {
+        hal_psram_free(qbuf);
+        hal_psram_free(raw_dir);
+        hal_psram_free(raw_name);
+        return send_json_error_close(req, "400 Bad Request", "{\"error\":\"上传文件名缺失或超过长度限制\"}");
+    }
+    if (derr == ESP_OK) url_decode(raw_dir, dec_dir, sizeof(dec_dir));
+    url_decode(raw_name, dec_name, sizeof(dec_name));
+    hal_psram_free(qbuf);
+    hal_psram_free(raw_dir);
+    hal_psram_free(raw_name);
     const bool allow_overwrite = (ov_str[0] == '1');
 
-    // 禁止上传隐藏文件或写入 /.picopure 与根受保护目录；未读完请求体即报错时关闭连接。
-    // Reject hidden filenames and writes into /.picopure or protected paths; close socket on unread-body error.
-    char base_dir[280];
-    if (!dec_name[0] || dec_name[0] == '.' || strchr(dec_name, '/') || strstr(dec_name, "..") ||
+    // 禁止上传隐藏文件、非法 FATFS 字符或写入 /.picopure 与根受保护目录；放行合法省略号书名。
+    // Reject hidden/illegal FATFS filenames and protected targets while allowing "..." in book titles.
+    char base_dir[384];
+    if (!is_valid_fatfs_filename(dec_name) ||
         is_protected_write_dir(dec_dir) || !sanitize_sd_subpath(dec_dir, base_dir, sizeof(base_dir))) {
-        httpd_resp_set_hdr(req, "Connection", "close");
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad upload target");
-        return ESP_FAIL;
+        return send_json_error_close(req, "400 Bad Request", "{\"error\":\"文件名或目标目录不合法\"}");
     }
 
     // 壁纸上传前置校验：提前拦截非法后缀或超过 1.5 MB 上限的文件，免去无效传输与目录创建。
@@ -623,9 +769,15 @@ static esp_err_t handle_api_upload(httpd_req_t *req) {
     }
 
     (void)mkdir(base_dir, 0777);
-    char final_path[528], part_path[536];
-    snprintf(final_path, sizeof(final_path), "%s/%s", base_dir, dec_name);
-    snprintf(part_path, sizeof(part_path), "%s.part", final_path);
+    char final_path[656], part_path[664];
+    int fn = snprintf(final_path, sizeof(final_path), "%s/%s", base_dir, dec_name);
+    if (fn <= 0 || (size_t)fn >= sizeof(final_path)) {
+        return send_json_error_close(req, "400 Bad Request", "{\"error\":\"上传路径过长\"}");
+    }
+    int pn = snprintf(part_path, sizeof(part_path), "%s.part", final_path);
+    if (pn <= 0 || (size_t)pn >= sizeof(part_path)) {
+        return send_json_error_close(req, "400 Bad Request", "{\"error\":\"上传路径过长\"}");
+    }
 
     // 同名文件冲突保护：未显式传入 overwrite=1 时拒绝静默覆盖并返回 409 并关闭连接以防残留请求体走私。
     // Overwrite conflict guard: return 409 and close connection (unread upload body) unless ?overwrite=1.
@@ -751,7 +903,7 @@ static esp_err_t handle_api_mkdir(httpd_req_t *req) {
     char dir[160], name[128], base[280], full[420];
     extract_json_field(body, "dir", dir, sizeof(dir));
     extract_json_field(body, "name", name, sizeof(name));
-    if (!name[0] || name[0] == '.' || strchr(name, '/') || strstr(name, "..") ||
+    if (!is_valid_fatfs_filename(name) ||
         is_protected_write_dir(dir) || !sanitize_sd_subpath(dir, base, sizeof(base))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid folder");
         return ESP_FAIL;
@@ -775,13 +927,13 @@ static esp_err_t handle_api_rename(httpd_req_t *req) {
         return ESP_FAIL;
     }
 
-    char rel_p[200], new_name[128], old_full[320], new_full[460];
+    char rel_p[256], new_name[192], old_full[384], new_full[580];
     extract_json_field(body, "path", rel_p, sizeof(rel_p));
     extract_json_field(body, "new_name", new_name, sizeof(new_name));
-    if (!new_name[0] || new_name[0] == '.' || strchr(new_name, '/') || strstr(new_name, "..") ||
+    if (!is_valid_fatfs_filename(new_name) ||
         is_protected_sd_subpath(rel_p) || !sanitize_sd_subpath(rel_p, old_full, sizeof(old_full))) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid rename");
-        return ESP_FAIL;
+        send_json_status(req, "400 Bad Request", "{\"error\":\"新名称包含非法字符或目标受保护\"}");
+        return ESP_OK;
     }
     const char *slash = strrchr(old_full, '/');
     if (!slash) {
@@ -795,10 +947,19 @@ static esp_err_t handle_api_rename(httpd_req_t *req) {
                          "{\"error\":\"壁纸文件名须保留 .jpg / .png / .bmp 后缀\"}");
         return ESP_OK;
     }
-    snprintf(new_full, sizeof(new_full), "%.*s/%s", (int)(slash - old_full), old_full, new_name);
+    int nn = snprintf(new_full, sizeof(new_full), "%.*s/%s", (int)(slash - old_full), old_full, new_name);
+    if (nn <= 0 || (size_t)nn >= sizeof(new_full)) {
+        send_json_status(req, "400 Bad Request", "{\"error\":\"目标路径过长\"}");
+        return ESP_OK;
+    }
+    struct stat dup_st;
+    if (strcmp(old_full, new_full) != 0 && stat(new_full, &dup_st) == 0) {
+        send_json_status(req, "409 Conflict", "{\"error\":\"同名文件或目录已存在\"}");
+        return ESP_OK;
+    }
     if (rename(old_full, new_full) != 0) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Rename failed");
-        return ESP_FAIL;
+        send_json_status(req, "500 Internal Server Error", "{\"error\":\"重命名失败\"}");
+        return ESP_OK;
     }
     touch_activity("✓ 已修改文件名称");
     httpd_resp_set_type(req, "application/json; charset=utf-8");
@@ -839,21 +1000,38 @@ static esp_err_t handle_api_delete(httpd_req_t *req) {
 
 static esp_err_t handle_api_wallpaper(httpd_req_t *req) {
     touch_activity(NULL);
-    char qbuf[512] = { 0 }, raw_name[384] = { 0 }, dec_name[240] = { 0 };
+    char qbuf[768] = { 0 }, raw_name[640] = { 0 }, dec_name[280] = { 0 };
     if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) != ESP_OK ||
         httpd_query_key_value(qbuf, "name", raw_name, sizeof(raw_name)) != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing wallpaper name");
         return ESP_FAIL;
     }
     url_decode(raw_name, dec_name, sizeof(dec_name));
-    if (!dec_name[0] || dec_name[0] == '.' || strchr(dec_name, '/') || strchr(dec_name, '\\') ||
-        strstr(dec_name, "..") || !pp_is_wallpaper_filename(dec_name)) {
+    const char *rel = dec_name;
+    while (*rel == '/') rel++;
+    // 允许 /wallpapers 下子目录相对路径，但严格禁止隐藏段、反斜杠与 ".." 路径穿越。
+    // Allow relative subfolder paths under /wallpapers while blocking dot-segments, backslashes, and "..".
+    bool bad_rel = (!rel[0] || rel[0] == '.' || strchr(rel, '\\') != NULL ||
+                    has_dotdot_segment(rel) || !pp_is_wallpaper_filename(rel));
+    if (!bad_rel) {
+        for (const char *p = rel; *p; ++p) {
+            if (*p == '/' && (p[1] == '.' || p[1] == '/' || p[1] == '\0')) {
+                bad_rel = true;
+                break;
+            }
+        }
+    }
+    if (bad_rel) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid wallpaper name");
         return ESP_FAIL;
     }
 
-    char full_p[320];
-    snprintf(full_p, sizeof(full_p), "/sdcard/wallpapers/%s", dec_name);
+    char full_p[384];
+    int pn = snprintf(full_p, sizeof(full_p), "/sdcard/wallpapers/%s", rel);
+    if (pn <= 0 || (size_t)pn >= sizeof(full_p)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Wallpaper path too long");
+        return ESP_FAIL;
+    }
     FILE *f = fopen(full_p, "rb");
     if (!f) {
         httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Wallpaper not found");

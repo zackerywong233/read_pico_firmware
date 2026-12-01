@@ -13,7 +13,7 @@
       <header class="topline">
         <a class="brand" href="./">
           小纸 Pico <span>墨简 (PicoPure)</span>
-          <em class="ver-pill" data-fw-version>v2.1.9</em>
+          <em class="ver-pill" data-fw-version>v2.1.10</em>
         </a>
         <nav class="top-links">
           <a class="source" href="https://github.com/zackerywong233/read_pico_firmware" target="_blank" rel="noreferrer">GitHub ↗</a>
@@ -43,13 +43,13 @@
         <details class="release-notes">
           <summary>
             <span class="release-mark" aria-hidden="true">↗</span>
-            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.1.9</small><strong>每一次更新，都有迹可循</strong></span>
+            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.1.10</small><strong>每一次更新，都有迹可循</strong></span>
             <span class="release-action">展开日志 <i aria-hidden="true">＋</i></span>
           </summary>
           <div class="release-note-body">
-            <section class="note-added"><div class="note-heading"><span>01</span><div><h2>新增</h2><small>新功能与新内容</small></div></div><ul><li>无线传书管理台增加锁屏壁纸页签，可从手机相册上传、预览图片；超大图片及 WebP/HEIC 会在浏览器端压缩转换为 JPG。</li><li>上传锁屏壁纸时校验格式与 1.5 MB 大小上限，并刷新轮播壁纸的缓存计数。</li></ul></section>
-            <section class="note-fixed"><div class="note-heading"><span>02</span><div><h2>修复</h2><small>解决已知问题</small></div></div><ul><li>修复 OTA 在硬件绑定或应用初始化失败时未正确回滚的问题。</li><li>修复连续切换休眠画面样式时局部刷新可能缺字或空白，以及触控长按查词后浮层误关闭的问题。</li><li>修复 FAST 扫描欠载恢复、SD 卡卸载同步及无线管理台请求清理等稳定性问题。</li></ul></section>
-            <section class="note-improved"><div class="note-heading"><span>03</span><div><h2>优化</h2><small>体验与稳定性打磨</small></div></div><ul><li>优化电源键在触控异常时的可用性、PMU 时钟刷新与 SY7636A 锁等待期间的触控响应。</li><li>加强无线传书受保护目录、多字节文件名与低电量 OTA 防护；启用 Flash coredump 以便诊断崩溃。</li><li>增加锁屏壁纸文件名、图片魔数和容量检查，并保护壁纸目录避免误删或改成不支持的格式。</li></ul></section>
+            <section class="note-added"><div class="note-heading"><span>01</span><div><h2>新增</h2><small>新功能与新内容</small></div></div><ul><li>新增流式低内存锁屏壁纸解码器，支持 >1.5 MB JPG/PNG/BMP、1 级子目录壁纸与坏图自动跳过，浏览器上传渐进式 JPEG 自动转码。</li><li>本章搜索结果超过一页时新增触控翻页条；摄影壁纸与真实书封锁屏右上角电量改用白底黑框胶囊，深色图下依然清晰可读。</li></ul></section>
+            <section class="note-fixed"><div class="note-heading"><span>02</span><div><h2>修复</h2><small>解决已知问题</small></div></div><ul><li>修复严重低电 (&lt;3300 mV) 电量误报 100%、浅睡按住电源键唤醒后二次锁屏、关机未停无线/U 盘及高压耦合幽灵点击等硬件隐患。</li><li>修复无线传书前端内联脚本注入风险、RTF 中文翻页滑窗乱码、HTML 脚本含 &lt; 整章空白、横屏双栏全幅插图文字叠画与标点挤压右溢问题。</li><li>修复断电窗口 .tmp 未恢复、超 400 天阅读统计截断、JSON 键名串台及内置上手手札摘录无法跳回原文的问题。</li></ul></section>
+            <section class="note-improved"><div class="note-heading"><span>03</span><div><h2>优化</h2><small>体验与稳定性打磨</small></div></div><ul><li>网页传书对时修改的时区自动持久化，重启不再退回东八区；USB U 盘模式拔线自动退出并释放高频锁。</li><li>支持含省略号的合法中文书名管理、壁纸子目录预览与大文件上传前覆盖/配对码预检。</li><li>优化设置页防误触电量退出、重置超时自动撤防、阅读菜单首末章提示、阅读时长防回退与词典浮层方向键边界体验。</li></ul></section>
           </div>
         </details>
 
@@ -144,7 +144,7 @@
 
           <div class="flash-trigger-bar">
             <button id="btn-start-flash" type="button" class="flash-cta-btn" disabled>开始全新安装</button>
-            <span class="flash-hint">目标版本：<code data-fw-version>v2.1.9</code></span>
+            <span class="flash-hint">目标版本：<code data-fw-version>v2.1.10</code></span>
           </div>
 
           <div id="progress-panel" class="progress-panel" hidden>

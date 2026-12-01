@@ -212,24 +212,29 @@ uint32_t pp_encoding_next_cp(pp_encoding_t enc, const uint8_t *buf, size_t len, 
         return c;
     }
     if ((c & 0xE0U) == 0xC0U && p + 1 < len && (buf[p + 1] & 0xC0U) == 0x80U) {
+        uint32_t cp = ((uint32_t)(c & 0x1FU) << 6) | (buf[p + 1] & 0x3FU);
         *io_pos = p + 2;
-        return ((uint32_t)(c & 0x1FU) << 6) | (buf[p + 1] & 0x3FU);
+        return (cp >= 0x80U) ? cp : 0xFFFDU;
     }
     if ((c & 0xF0U) == 0xE0U && p + 2 < len &&
         (buf[p + 1] & 0xC0U) == 0x80U && (buf[p + 2] & 0xC0U) == 0x80U) {
+        uint32_t cp = ((uint32_t)(c & 0x0FU) << 12) |
+                      ((uint32_t)(buf[p + 1] & 0x3FU) << 6) |
+                      (buf[p + 2] & 0x3FU);
         *io_pos = p + 3;
-        return ((uint32_t)(c & 0x0FU) << 12) |
-               ((uint32_t)(buf[p + 1] & 0x3FU) << 6) |
-               (buf[p + 2] & 0x3FU);
+        if (cp < 0x800U || (cp >= 0xD800U && cp <= 0xDFFFU)) return 0xFFFDU;
+        return cp;
     }
     if ((c & 0xF8U) == 0xF0U && p + 3 < len &&
         (buf[p + 1] & 0xC0U) == 0x80U && (buf[p + 2] & 0xC0U) == 0x80U &&
         (buf[p + 3] & 0xC0U) == 0x80U) {
+        uint32_t cp = ((uint32_t)(c & 0x07U) << 18) |
+                      ((uint32_t)(buf[p + 1] & 0x3FU) << 12) |
+                      ((uint32_t)(buf[p + 2] & 0x3FU) << 6) |
+                      (buf[p + 3] & 0x3FU);
         *io_pos = p + 4;
-        return ((uint32_t)(c & 0x07U) << 18) |
-               ((uint32_t)(buf[p + 1] & 0x3FU) << 12) |
-               ((uint32_t)(buf[p + 2] & 0x3FU) << 6) |
-               (buf[p + 3] & 0x3FU);
+        if (cp < 0x10000U || cp > 0x10FFFFU) return 0xFFFDU;
+        return cp;
     }
     *io_pos = p + 1;
     return 0xFFFDU;
