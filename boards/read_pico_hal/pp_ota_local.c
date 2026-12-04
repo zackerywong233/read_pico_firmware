@@ -26,10 +26,14 @@ bool pp_ota_impl_apply(const char *bin_path, char *err_buf, size_t err_cap) {
     if (err_buf && err_cap) err_buf[0] = '\0';
     if (!bin_path || !bin_path[0]) return false;
 
-    // 底层 OTA 低电护航：未充电且电量 <30%（含 0%）时禁止擦写闪存，防止升级半途掉电变砖。
-    // Hardware-level low-battery OTA gate: block flash writes below 30% SOC (incl. 0%) when unplugged.
+    // 底层 OTA 低电护航：无法读取电量或未充电且电量 <30%（含 0%）时禁止擦写闪存，防止升级半途掉电变砖。
+    // Hardware-level low-battery OTA gate (fail-closed): block flash writes if SOC is unreadable or <30% unplugged.
     hal_pmu_status_t pmu;
-    if (hal_pmu_get_status(&pmu) && !pmu.is_charging && pmu.battery_percent < 30U) {
+    if (!hal_pmu_get_status(&pmu)) {
+        if (err_buf) snprintf(err_buf, err_cap, "无法读取电量状态，请接通电源后重试");
+        return false;
+    }
+    if (!pmu.is_charging && pmu.battery_percent < 30U) {
         if (err_buf) snprintf(err_buf, err_cap, "电量低于 30%%，请先充电");
         return false;
     }
@@ -85,6 +89,7 @@ bool pp_ota_impl_apply(const char *bin_path, char *err_buf, size_t err_cap) {
     }
 
     size_t n;
+    size_t total_read = 0;
     while ((n = fread(buf, 1, chunk_sz, fp)) > 0) {
         err = esp_ota_write(ota_hdl, buf, n);
         if (err != ESP_OK) {
@@ -94,9 +99,16 @@ bool pp_ota_impl_apply(const char *bin_path, char *err_buf, size_t err_cap) {
             if (err_buf) snprintf(err_buf, err_cap, "%s", esp_err_to_name(err));
             return false;
         }
+        total_read += n;
     }
+    bool io_err = (ferror(fp) != 0) || (total_read != (size_t)fsz);
     fclose(fp);
     hal_psram_free(buf);
+    if (io_err) {
+        (void)esp_ota_abort(ota_hdl);
+        if (err_buf) snprintf(err_buf, err_cap, "固件读取中断，请检查存储卡");
+        return false;
+    }
 
     err = esp_ota_end(ota_hdl);
     if (err != ESP_OK) {

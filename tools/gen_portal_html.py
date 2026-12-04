@@ -178,14 +178,15 @@ async function verifyPin(){
   if(!/^\\d{6}$/.test(v)){showPinBar('请输入 6 位数字配对码');return;}
   const r=await fetch('/api/auth',{method:'POST',headers:{'X-Pico-Pin':v}});
   const d=await r.json().catch(()=>({}));
-  if(r.ok&&d.ok){pinCode=v;sessionStorage.setItem('pp_pin',v);document.getElementById('pinBar').style.display='none';}
+  if(r.ok&&d.ok){pinCode=v;sessionStorage.setItem('pp_pin',v);document.getElementById('pinBar').style.display='none';if(!clockSynced)syncTimeOnce();}
   else{showPinBar(d.error||'配对码校验失败');}
 }
 async function syncTimeOnce(){
+  if(pinRequired&&!pinCode)return;
   try{
     const now=Math.floor(Date.now()/1000);
     const tz=-new Date().getTimezoneOffset();
-    const r=await fetch('/api/time',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({unix_sec:now,tz_offset_min:tz})});
+    const r=await fetch('/api/time',{method:'POST',headers:authHdrs({'Content-Type':'application/json'}),body:JSON.stringify({unix_sec:now,tz_offset_min:tz})});
     if(r.ok){const d=await r.json().catch(()=>({}));if(d.ok)clockSynced=true;}
   }catch(e){}
 }
@@ -308,7 +309,7 @@ async function prepareWallpaper(f){
       const base=f.name.replace(/\\.[^.]+$/,'')||'wallpaper';
       const outName=base+'.jpg';
       const emit=q=>cv.toBlob(b=>{
-        if(b&&b.size>1450000&&q>0.7){emit(0.72);return;}
+        if(b&&b.size>1450000&&q>0.45){emit(+(q-0.16).toFixed(2));return;}
         res(b?{blob:b,name:outName}:{blob:f,name:f.name});
       },'image/jpeg',q);
       emit(0.88);
@@ -384,9 +385,10 @@ async function sendWebClip(){
 }
 function copyBookmarklet(){
   const endpoint=location.origin+'/api/webclip'+(pinCode?('?pin='+encodeURIComponent(pinCode)):'');
-  const code=`javascript:(function(){var t=window.getSelection().toString().trim()||document.body.innerText.trim();if(!t){alert('未提取到正文');return;}var f=document.createElement('form');f.method='POST';f.action='${endpoint}';f.target='_blank';[['title',document.title],['url',location.href],['text',t.slice(0,240000)]].forEach(function(kv){var i=document.createElement('input');i.type='hidden';i.name=kv[0];i.value=kv[1];f.appendChild(i);});document.body.appendChild(f);f.submit();f.remove();})();`;
-  if(navigator.clipboard){navigator.clipboard.writeText(code).then(()=>{document.getElementById('clipMsg').textContent='✓ 已复制书签代码，新建浏览器书签并粘贴为网址即可使用';});}
-  else{prompt('复制以下书签代码并粘贴为浏览器书签网址：',code);}
+  const code=`javascript:(function(){var t=window.getSelection().toString().trim()||document.body.innerText.trim();if(!t){alert('未提取到正文');return;}var enc=0,cut=0;for(var c of t){var b=encodeURIComponent(c).length;if(enc+b>240000)break;enc+=b;cut+=c.length;}var f=document.createElement('form');f.method='POST';f.action='${endpoint}';f.target='_blank';[['title',document.title],['url',location.href],['text',t.slice(0,cut)]].forEach(function(kv){var i=document.createElement('input');i.type='hidden';i.name=kv[0];i.value=kv[1];f.appendChild(i);});document.body.appendChild(f);f.submit();f.remove();})();`;
+  const fb=()=>prompt('复制以下书签代码并粘贴为浏览器书签网址：',code);
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(code).then(()=>{document.getElementById('clipMsg').textContent='✓ 已复制书签代码，新建浏览器书签并粘贴为网址即可使用';}).catch(fb);}
+  else{fb();}
 }
 async function uploadOta(){
   const inp=document.getElementById('otaFile'),msg=document.getElementById('otaMsg');
@@ -479,7 +481,7 @@ async function saveWifi(){
     document.getElementById('wifiMsg').textContent='保存失败，请检查配对码、名称/密码长度或存储状态';
   }
 }
-syncTimeOnce().finally(()=>loadList());
+loadList().finally(()=>syncTimeOnce());
 </script>
 </body>
 </html>

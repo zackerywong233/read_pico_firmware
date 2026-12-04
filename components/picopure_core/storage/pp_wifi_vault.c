@@ -947,7 +947,10 @@ bool pp_wifi_vault_load_file(const char *path,
     int wn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
     if (wn > 0 && (size_t)wn < sizeof(tmp_path) &&
         load_vault_blob_path(tmp_path, hw_uid, out_store)) {
-        (void)rename(tmp_path, path);
+        if (rename(tmp_path, path) != 0) {
+            (void)remove(path);
+            (void)rename(tmp_path, path);
+        }
         return true;
     }
     return false;

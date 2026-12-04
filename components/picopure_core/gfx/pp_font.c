@@ -440,12 +440,13 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
     long fsize = ftell(f);
     if (fsize < 64) { fclose(f); return false; }
 
-    // 在进入路径 A 或路径 B 之前先做 SFNT 表目录与边界预检，杜绝畸形字体把越界偏移送入 stb_truetype。
-    // Pre-validate SFNT directory and table bounds before Path A or B so corrupt fonts never enter stb_truetype.
+    // 在进入路径 A 或路径 B 之前先做 SFNT 表目录与最小合法表长预检，杜绝畸形字体把越界偏移送入 stb_truetype。
+    // Pre-validate SFNT directory and minimum table lengths before Path A or B so corrupt fonts never crash stb_truetype.
     sfnt_tbl_t head, maxp, hhea, cmap, hmtx, loca, glyf, cff;
     if (!find_sfnt_tables(f, (uint64_t)fsize, face_index, NULL,
                           &head, &maxp, &hhea, &cmap, &hmtx, &loca, &glyf, &cff, NULL) ||
-        !head.length || !maxp.length || !hhea.length || !cmap.length || !hmtx.length) {
+        head.length < 54U || maxp.length < 6U || hhea.length < 36U ||
+        cmap.length < 4U || hmtx.length < 4U) {
         fclose(f);
         return false;
     }
@@ -495,7 +496,7 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
 
     // 若为 OpenType CFF 且核心表+CFF 能放入池中，则直接组装内存 SFNT。
     // If OpenType CFF fits inside arena_slice, pack tables + CFF into RAM directly.
-    if (cff.length > 0 && glyf.length == 0) {
+    if (cff.length >= 4U && glyf.length == 0) {
         const uint64_t total_need = 12ULL + 6ULL * 16ULL +
             align4_u64(head.length) + align4_u64(maxp.length) +
             align4_u64(hhea.length) + align4_u64(cmap.length) +
@@ -950,30 +951,43 @@ bool pp_font_select_body(const char *fonts_dir, const char *file_name, uint8_t f
 
     if (!fonts_dir || !fonts_dir[0]) return true;
 
-    // 先探测是否存在外置 fallback.ttf：无兜底字体时将整块 font_stream_pool 全额交给主字体。
-    // Probe optional fallback.ttf first; when absent, dedicate 100% of font_stream_pool to primary font.
+    // 先探测是否存在外置 fallback.ttf / fallback.otf：
+    // - 选用内置字体或外置主字体加载失败时，将 100% font_stream_pool 分配给 fallback；
+    // - 无兜底字体时将整块 font_stream_pool 全额交给主字体。
+    // Probe fallback.ttf then fallback.otf; dedicate 100% of font_stream_pool to fallback when no
+    // external primary font is loaded, or 100% to primary when no fallback file exists.
     char fb_path[PP_MAX_PATH];
-    snprintf(fb_path, sizeof(fb_path), "%s/fallback.ttf", fonts_dir);
     bool has_fb = false;
+    snprintf(fb_path, sizeof(fb_path), "%s/fallback.ttf", fonts_dir);
     FILE *fb_chk = fopen(fb_path, "rb");
+    if (!fb_chk) {
+        snprintf(fb_path, sizeof(fb_path), "%s/fallback.otf", fonts_dir);
+        fb_chk = fopen(fb_path, "rb");
+    }
     if (fb_chk) {
         has_fb = true;
         fclose(fb_chk);
     }
 
-    size_t prim_cap = has_fb ? ((s_stream_cap * 13U) / 20U) : s_stream_cap;
-    size_t fb_cap   = s_stream_cap - prim_cap;
+    const bool want_primary = (file_name && file_name[0] && s_stream_pool);
+    size_t prim_cap = want_primary
+        ? (has_fb ? (((s_stream_cap * 13U) / 20U) & ~(size_t)3U) : s_stream_cap)
+        : 0U;
 
     bool primary_ok = true;
-    if (file_name && file_name[0] && s_stream_pool) {
+    if (want_primary) {
         char full[PP_MAX_PATH];
         snprintf(full, sizeof(full), "%s/%s", fonts_dir, file_name);
         primary_ok = load_slot_from_path(&s_slots[SLOT_PRIMARY], full, face_index,
                                          s_stream_pool, prim_cap, false);
+        if (!primary_ok) {
+            prim_cap = 0U;
+        }
     }
 
-    // 探测可选外置全字集兜底字库 /sdcard/Fonts/fallback.ttf。
-    // Load optional full-coverage CJK fallback font (/sdcard/Fonts/fallback.ttf) when present.
+    size_t fb_cap = s_stream_cap - prim_cap;
+    // 探测可选外置全字集兜底字库 /sdcard/Fonts/fallback.ttf(.otf)。
+    // Load optional full-coverage CJK fallback font (/sdcard/Fonts/fallback.ttf or fallback.otf).
     if (has_fb && s_stream_pool && fb_cap >= 128U * 1024U) {
         (void)load_slot_from_path(&s_slots[SLOT_FALLBACK], fb_path, 0,
                                   s_stream_pool + prim_cap, fb_cap, false);
@@ -1156,7 +1170,7 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
     stbtt_GetGlyphHMetrics(&slot->info, g_idx, &adv_raw, &lsb_raw);
     int adv_px = (int)lroundf((float)adv_raw * scale);
     if (codepoint == 0x3000U) adv_px = font_size_px;
-    else if (codepoint == ' ' && adv_px <= 0) adv_px = (font_size_px * 33 + 50) / 100;
+    else if (codepoint == ' ') adv_px = (font_size_px * 33 + 50) / 100;
     else if (adv_px <= 0) adv_px = (codepoint >= 0x2E80U) ? font_size_px : (font_size_px / 2);
     if (adv_px > 255) adv_px = 255;
 
@@ -1436,7 +1450,7 @@ int pp_font_draw_utf8(pp_canvas_t *c, pp_font_role_t role, uint8_t font_size_px,
         if (!cp) break;
         int adv = pp_font_measure_advance(role, font_size_px, cp);
 
-        if (needs_ellipsis && *p && cur_w + adv + ellipsis_w > limit && cur_w > 0) {
+        if (needs_ellipsis && cur_w + adv + ellipsis_w > limit && cur_w > 0) {
             pp_glyph_t eg;
             if (pp_font_get_glyph(role, font_size_px, weight_level, contrast_mode, 0x2026U, &eg)) {
                 blend_glyph_to_canvas(c, x + cur_w, baseline, &eg, fg_gray4);

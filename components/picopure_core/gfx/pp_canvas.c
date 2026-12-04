@@ -34,17 +34,20 @@ static void clip_and_mark(pp_canvas_t *c, int *x, int *y, int *w, int *h) {
     *y = y0;
     *w = x1 - x0;
     *h = y1 - y0;
-    hal_display_mark_dirty((uint16_t)x0, (uint16_t)y0, (uint16_t)*w, (uint16_t)*h);
+    if (c->track_dirty) {
+        hal_display_mark_dirty((uint16_t)x0, (uint16_t)y0, (uint16_t)*w, (uint16_t)*h);
+    }
 }
 
 bool pp_canvas_begin(pp_canvas_t *c) {
     if (!c) return false;
     uint8_t *fb = hal_display_begin_frame();
     if (!fb) return false;
-    c->fb     = fb;
-    c->width  = hal_display_width();
-    c->height = hal_display_height();
-    c->stride = (uint16_t)((c->width + 1U) / 2U);
+    c->fb          = fb;
+    c->width       = hal_display_width();
+    c->height      = hal_display_height();
+    c->stride      = (uint16_t)((c->width + 1U) / 2U);
+    c->track_dirty = true;
     return true;
 }
 
@@ -55,7 +58,9 @@ void pp_canvas_commit(epd_refresh_mode_t mode) {
 void pp_canvas_clear(pp_canvas_t *c) {
     if (!c || !c->fb) return;
     memset(c->fb, 0xFF, (size_t)c->stride * c->height);
-    hal_display_mark_dirty(0, 0, c->width, c->height);
+    if (c->track_dirty) {
+        hal_display_mark_dirty(0, 0, c->width, c->height);
+    }
 }
 
 void pp_canvas_fill_rect(pp_canvas_t *c, int x, int y, int w, int h, uint8_t gray4) {

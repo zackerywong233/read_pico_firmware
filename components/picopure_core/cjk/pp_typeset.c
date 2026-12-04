@@ -277,7 +277,8 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
 
             // 1. 水平分割线块 / Horizontal rule block
             if (blk->kind == PP_BLK_HR) {
-                if (cur_y + 28 > body_bottom && (out_page->glyph_count > 0 || out_page->image_count > 0)) {
+                if (cur_y + 28 > body_bottom &&
+                    (out_page->glyph_count > 0 || out_page->image_count > 0 || out_page->rule_count > 0)) {
                     break; // 推至下一栏或下一页 / Defer to next column/page
                 }
                 if (out_page->rule_count < PP_PAGE_MAX_RULES) {
@@ -404,7 +405,7 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
                     column_full = true;
                     break;
                 }
-                if (out_page->glyph_count + MAX_LINE_ITEMS > PP_PAGE_MAX_GLYPHS) {
+                if (out_page->glyph_count >= PP_PAGE_MAX_GLYPHS) {
                     column_full = true;
                     break;
                 }
@@ -583,7 +584,43 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
                             next_cp = blk->codepoints[scan];
                             backtrack_guard++;
                         }
+                        // D. 避头尾回退后复核英文单词完整与 ——/…… 原子对，避免 "fox。" 拆成 "fo / x。"。
+                        // D. Re-check ASCII word & atomic pair integrity after Kinsoku pops (e.g. "fox。").
+                        if (n_items > 1 && is_ascii_alnum(items[n_items - 1].cp) && is_ascii_alnum(next_cp)) {
+                            int k = n_items - 1;
+                            while (k > 0 && is_ascii_alnum(items[k - 1].cp)) k--;
+                            if (k > 0 && (n_items - k) <= 18) {
+                                for (int r = n_items - 1; r >= k; --r) {
+                                    used_w -= (items[r].pre_gap + items[r].adv);
+                                    if (r > 0 && items[r].trimmed_prev > 0) {
+                                        items[r - 1].adv = (int16_t)(items[r - 1].adv + items[r].trimmed_prev);
+                                        used_w += items[r].trimmed_prev;
+                                    }
+                                }
+                                scan = items[k].blk_cp_idx;
+                                n_items = k;
+                                next_cp = blk->codepoints[scan];
+                            }
+                        }
+                        if (n_items > 1 && is_atomic_pair(items[n_items - 1].cp, next_cp)) {
+                            n_items--;
+                            used_w -= (items[n_items].pre_gap + items[n_items].adv);
+                            if (n_items > 0 && items[n_items].trimmed_prev > 0) {
+                                items[n_items - 1].adv = (int16_t)(items[n_items - 1].adv + items[n_items].trimmed_prev);
+                                used_w += items[n_items].trimmed_prev;
+                            }
+                            scan = items[n_items].blk_cp_idx;
+                            next_cp = blk->codepoints[scan];
+                        }
                     }
+                }
+
+                // 若本行实际字数超出单页剩余字形槽（且本页已排入至少 1 字），完整留给下一页避免截断。
+                // Defer the whole line to the next page if it exceeds remaining page glyph capacity.
+                if (out_page->glyph_count + (uint16_t)n_items > PP_PAGE_MAX_GLYPHS &&
+                    out_page->glyph_count > 0) {
+                    column_full = true;
+                    break;
                 }
 
                 // 软折行时将剩余空白（<= 2.2em）均匀微调分摊到字间距，使右边缘如刀裁般齐整！
@@ -626,6 +663,7 @@ bool pp_typeset_layout_page(const pp_rich_block_t *blocks, size_t block_count,
                             .line_h       = (uint8_t)line_h,
                             .role         = (uint8_t)role,
                             .draw_dx      = items[i].draw_dx,
+                            .flags        = (uint8_t)((is_first_line && i == 0) ? PP_GLYPH_FLAG_PARA_START : 0U),
                         };
                     }
 
@@ -855,11 +893,10 @@ static bool is_sentence_stop_at(const pp_typeset_page_t *page, int idx) {
 
 static bool has_para_break_between(const pp_typeset_page_t *page, int a, int b) {
     if (a < 0 || b <= a || b >= (int)page->glyph_count) return false;
+    if ((page->glyphs[b].flags & PP_GLYPH_FLAG_PARA_START) != 0U) return true;
     int dy = (int)page->glyphs[b].y_top - (int)page->glyphs[a].y_top;
     int lh = (int)page->glyphs[a].line_h;
     if (dy > lh + 6) return true;
-    // 横屏换栏且下一字有缩进视为新自然段
-    if (dy < -lh && page->glyphs[b].x > page->glyphs[a].x + 200) return false;
     return false;
 }
 

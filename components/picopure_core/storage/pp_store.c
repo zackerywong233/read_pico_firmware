@@ -987,7 +987,7 @@ int pp_store_load_progress_summaries(pp_book_record_t *out_list, int max_count) 
     active_data_root(rd_dir, sizeof(rd_dir));
     snprintf(tsv_path, sizeof(tsv_path), "%s/progress.tsv", rd_dir);
 
-    FILE *f = fopen(tsv_path, "rb");
+    FILE *f = fopen_or_recover_tmp(tsv_path);
     if (!f) return 0;
 
     char line[1024];
@@ -1311,8 +1311,8 @@ bool pp_store_load_stats_overview(const hal_pmu_status_t *pmu_opt, pp_stats_over
         hal_psram_free(prows);
     }
 
-    // 3. 统计 excerpts.jsonl 总摘录条数（大行安全排空，防折行重复计数）
-    FILE *fe = fopen(exc_p, "rb");
+    // 3. 统计 excerpts.jsonl 总摘录条数（兼容断电 .tmp 恢复与大行安全排空）
+    FILE *fe = fopen_or_recover_tmp(exc_p);
     if (fe) {
         char *line = (char *)hal_psram_alloc(PP_EXCERPT_LINE_BUF_CAP);
         if (line) {
@@ -1462,9 +1462,9 @@ bool pp_store_save_excerpt(const pp_excerpt_t *excerpt, const hal_pmu_status_t *
     exc_save_scratch_t *sc = (exc_save_scratch_t *)hal_psram_alloc(sizeof(exc_save_scratch_t));
     if (!sc) return false;
 
-    // 幂等去重：支持 "id": "..." 可选空格并完整排空超长行，避免重复点按刷入双份摘录。
-    // Idempotent deduplication supporting optional whitespace after ':' and draining overlong lines.
-    FILE *chk = fopen(exc_path, "rb");
+    // 幂等去重：先经 fopen_or_recover_tmp 恢复可能遗留的 .tmp，防止追加新建空文件覆盖旧摘录！
+    // Recover any stranded .tmp before deduplicating & appending so power-loss never shadows prior excerpts.
+    FILE *chk = fopen_or_recover_tmp(exc_path);
     if (chk) {
         while (fgets(sc->line, sizeof(sc->line), chk)) {
             drain_rest_of_line(chk, sc->line);
@@ -1557,7 +1557,7 @@ bool pp_store_delete_excerpt(const char *excerpt_id) {
     snprintf(exc_path, sizeof(exc_path), "%s/excerpts.jsonl", rd_dir);
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", exc_path);
 
-    FILE *fr = fopen(exc_path, "rb");
+    FILE *fr = fopen_or_recover_tmp(exc_path);
     if (!fr) return false;
     char *line = (char *)hal_psram_alloc(PP_EXCERPT_LINE_BUF_CAP);
     if (!line) { fclose(fr); return false; }
@@ -1656,10 +1656,11 @@ bool pp_store_get_or_build_mini_cover(uint32_t book_crc32, const char *clean_tit
 
     memset(out_4bpp, 0xFF, PP_COVER_THUMB_BYTES);
     pp_canvas_t sub = {
-        .fb     = out_4bpp,
-        .width  = PP_COVER_THUMB_W,
-        .height = PP_COVER_THUMB_H,
-        .stride = (PP_COVER_THUMB_W + 1) / 2,
+        .fb          = out_4bpp,
+        .width       = PP_COVER_THUMB_W,
+        .height      = PP_COVER_THUMB_H,
+        .stride      = (PP_COVER_THUMB_W + 1) / 2,
+        .track_dirty = false,
     };
 
     pp_canvas_fill_rect(&sub, 0, 0, PP_COVER_THUMB_W, PP_COVER_THUMB_H, PP_GRAY_PAPER_TINT);

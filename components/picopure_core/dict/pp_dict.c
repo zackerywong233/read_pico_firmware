@@ -924,6 +924,22 @@ static void append_clean_text(char *dst, size_t cap, const char *src, size_t sle
             dst[dpos++] = c;
         }
     }
+    // 截断时修剪末尾残缺多字节 UTF-8 序列，避免词典长释义末尾出现乱码方块。
+    // Trim any incomplete trailing UTF-8 sequence when truncated so long definitions stay valid UTF-8.
+    if (dpos > 0U) {
+        size_t back = dpos;
+        while (back > 0U && ((uint8_t)dst[back - 1U] & 0xC0U) == 0x80U) back--;
+        if (back > 0U) {
+            uint8_t lead = (uint8_t)dst[back - 1U];
+            size_t need = 1U;
+            if ((lead & 0xE0U) == 0xC0U)      need = 2U;
+            else if ((lead & 0xF0U) == 0xE0U) need = 3U;
+            else if ((lead & 0xF8U) == 0xF0U) need = 4U;
+            if (dpos - (back - 1U) < need) {
+                dpos = back - 1U;
+            }
+        }
+    }
     while (dpos > 0 && (dst[dpos - 1] == ' ' || dst[dpos - 1] == '\n')) dpos--;
     dst[dpos] = '\0';
 }
@@ -1069,6 +1085,21 @@ static bool query_pdict(loaded_dict_t *d, const char *key, pp_dict_match_t *out)
             snprintf(out->headword,   sizeof(out->headword),   "%s", h_str);
             snprintf(out->phonetic,   sizeof(out->phonetic),   "%s", p_str);
             snprintf(out->definition, sizeof(out->definition), "%s", d_str);
+            {
+                size_t dl = strlen(out->definition);
+                if (dl > 0U) {
+                    size_t back = dl;
+                    while (back > 0U && ((uint8_t)out->definition[back - 1U] & 0xC0U) == 0x80U) back--;
+                    if (back > 0U) {
+                        uint8_t lead = (uint8_t)out->definition[back - 1U];
+                        size_t need = 1U;
+                        if ((lead & 0xE0U) == 0xC0U)      need = 2U;
+                        else if ((lead & 0xF0U) == 0xE0U) need = 3U;
+                        else if ((lead & 0xF8U) == 0xF0U) need = 4U;
+                        if (dl - (back - 1U) < need) out->definition[back - 1U] = '\0';
+                    }
+                }
+            }
             snprintf(out->dict_name,  sizeof(out->dict_name),  "%s", d->name);
             return true;
         }

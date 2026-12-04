@@ -70,6 +70,8 @@ typedef struct {
     char            figcaption[128];   ///< <figcaption> 绑定图注文本 / Bound figure caption
 } pp_rich_block_t;
 
+#define PP_GLYPH_FLAG_PARA_START 0x01U ///< 新段落首字标记（供自然段选句与双栏分段） / First glyph of a paragraph
+
 /// 已排版单页上的单字精确绘制与查词命中项 / Positioned glyph cell on a laid-out page
 typedef struct {
     uint32_t codepoint;
@@ -81,6 +83,7 @@ typedef struct {
     uint8_t  line_h;
     uint8_t  role;                     ///< pp_font_role_t
     int8_t   draw_dx;                  ///< 标点左留白挤压微调 / Optical left-bearing shift
+    uint8_t  flags;                    ///< PP_GLYPH_FLAG_* 位标志 / Placement metadata flags
 } pp_placed_glyph_t;
 
 /// 已排版单页上的插图布局框 / Positioned figure on a laid-out page

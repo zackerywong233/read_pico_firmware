@@ -29,6 +29,7 @@ typedef struct {
     uint16_t width;                ///< 逻辑宽度（684 或 1216） / Logical width
     uint16_t height;               ///< 逻辑高度（1216 或 684） / Logical height
     uint16_t stride;               ///< 每行字节数 = (width + 1) / 2 / Bytes per scanline
+    bool     track_dirty;          ///< true=同步汇报全局脏矩形（离屏缩略图置 false） / Report dirty rects to display HAL
 } pp_canvas_t;
 
 /// 开启单帧绘制事务并绑定当前旋转尺寸的画布。

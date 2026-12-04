@@ -38,10 +38,11 @@ static const char *TAG = "pp_msc";
 #define PP_SD_PIN_CMD GPIO_NUM_42
 #define PP_SD_PIN_D0  GPIO_NUM_44
 
-static sdmmc_card_t                 *s_msc_card = NULL;
-static tinyusb_msc_storage_handle_t  s_msc_hdl  = NULL;
-static usb_phy_handle_t              s_jtag_phy = NULL;
-static bool                          s_msc_on   = false;
+static sdmmc_card_t                 *s_msc_card     = NULL;
+static tinyusb_msc_storage_handle_t  s_msc_hdl      = NULL;
+static usb_phy_handle_t              s_jtag_phy     = NULL;
+static volatile bool                 s_msc_on       = false;
+static volatile bool                 s_msc_stopping = false;
 
 // 切换 USB PHY 归属时静默/恢复 USB-Serial-JTAG 日志输出，避免 PHY 移交 OTG 后日志写满 TX FIFO 阻塞界面。
 // Silence console logs while USB-OTG owns the shared internal PHY so USB-Serial-JTAG TX FIFO never stalls UI tasks.
@@ -178,12 +179,17 @@ bool pp_msc_impl_start(void) {
         return false;
     }
 
-    s_msc_on = true;
+    s_msc_stopping = false;
+    s_msc_on       = true;
     return true;
 }
 
 void pp_msc_impl_stop(void) {
     if (!s_msc_on) return;
+
+    // 0. 立即标记正在退出，禁止后台输入监测任务在卸载 TinyUSB 期间并发调用 tud_mounted() 或误发拔线事件。
+    // 0. Flag teardown immediately so input_monitor_task stops calling tud_mounted() and skips unplug detection.
+    s_msc_stopping = true;
 
     // 1. 先断开 USB D+ 上拉，通知电脑主机立即脱机并停止后续 SCSI 读写请求。
     // 1. Soft-disconnect USB D+ pull-up first so the host stops sending new SCSI requests.
@@ -219,7 +225,8 @@ void pp_msc_impl_stop(void) {
         s_msc_card = NULL;
     }
 
-    s_msc_on = false;
+    s_msc_on       = false;
+    s_msc_stopping = false;
 
     // 5. 将内部 USB PHY 切回 USB-Serial-JTAG 并恢复日志输出，确保退出 U 盘后无需硬重启即可再次连接串口/刷机。
     // 5. Re-attach internal USB PHY back to USB-Serial-JTAG and restore logs so serial/flashing works without reboot.
@@ -228,9 +235,9 @@ void pp_msc_impl_stop(void) {
 }
 
 bool pp_msc_impl_active(void) {
-    return s_msc_on;
+    return s_msc_on && !s_msc_stopping;
 }
 
 bool pp_msc_impl_is_mounted(void) {
-    return s_msc_on && tud_mounted();
+    return s_msc_on && !s_msc_stopping && tud_mounted();
 }

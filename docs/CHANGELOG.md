@@ -1,5 +1,10 @@
 # 版本变更 / Changelog
 
+## v2.1.12 · 墨简 (PicoPure) · 2026-12-04
+
+- **修复与加固**：修复冷启动与睡眠唤醒、按键/USB 拔线事件、无线传书与 OTA 清理、外置书籍格式解析、EPUB/插图内存边界及阅读状态恢复中的审查问题；刷机页加强芯片与 Flash 容量核验、异常连接清理，并在保留设置升级时完整保留镜像内部空白区，避免旧固件数据残留。宿主回归测试通过 902 项断言。
+  **Fixes and hardening**: address audit findings in cold boot and sleep wake, key/USB unplug events, Wi-Fi transfer and OTA cleanup, book format parsing, EPUB/image memory bounds, and reading-state recovery; strengthen flasher chip/flash-capacity checks and connection cleanup, and preserve interior image gaps during settings-preserving upgrades. Host regression suite passes 902 assertions.
+
 ## v2.1.11 · 墨简 (PicoPure) · 2026-12-01
 
 - **修复**：修复彻底关机或深睡断电后冷开机时，开屏「墨简」Logo 动画因首帧仅走差分 `MODE_DU` 跳过白底而与屏幕残留内容重叠不清的问题；首帧改为对整张居中卡片（`384×256`，与面板 32px 物理列对齐、四周 16px 白边）执行局部全像素 `MODE_GC16` 洗白并同步浮现方印，后续两帧继续走 8 帧短跟随 `DU` 叠出横线、副标与外框，且不消耗后续正文/书架首屏的完整清屏基准，宿主回归测试扩充至 858 项断言。

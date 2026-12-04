@@ -62,14 +62,14 @@ static void render_vcom_pad(EpdiyHighlevelState *hl, const char *digits, bool co
     uint8_t *fb = epd_hl_get_framebuffer(hl);
     epd_hl_set_all_white(hl);
 
-    // 显示当前输入毫伏值（如 162 -> -1.62)
-    int val = 0;
-    for (int i = 0; digits[i]; ++i) val = val * 10 + (digits[i] - '0');
-    int mv = val * 10;
-
+    // 按从左到右三位显示当前输入值（如 "1" -> "-1.--"，"16" -> "-1.6-"，"162" -> "-1.62"）。
+    // Display partial input left-aligned (e.g., "1" -> "-1.--", "16" -> "-1.6-", "162" -> "-1.62").
     char disp[16];
-    if (!digits[0]) snprintf(disp, sizeof(disp), "---");
-    else snprintf(disp, sizeof(disp), "-%d.%02d", mv / 1000, (mv % 1000) / 10);
+    size_t dlen = strlen(digits);
+    if (dlen == 0)      snprintf(disp, sizeof(disp), "-.--");
+    else if (dlen == 1) snprintf(disp, sizeof(disp), "-%c.--", digits[0]);
+    else if (dlen == 2) snprintf(disp, sizeof(disp), "-%c.%c-", digits[0], digits[1]);
+    else                snprintf(disp, sizeof(disp), "-%c.%c%c", digits[0], digits[1], digits[2]);
 
     int sx = 140;
     for (int i = 0; disp[i]; ++i) {
@@ -164,6 +164,8 @@ int16_t pp_vcom_factory_gate(read_pico_handle_t *hw) {
             bool changed = false;
             if (idx == 9) {
                 if (len > 0) { digits[len - 1] = '\0'; changed = true; }
+            } else if (idx == 11) {
+                if (len > 0) { digits[0] = '\0'; changed = true; }
             } else if (idx == 10 && len < 3) {
                 digits[len] = '0'; digits[len + 1] = '\0'; changed = true;
             } else if (idx >= 0 && idx <= 8 && len < 3) {

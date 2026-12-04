@@ -2396,8 +2396,8 @@ static bool test_firmware_audit_fixes(void) {
     T_ASSERT(!pp_image_probe_header(bad_bmp, sizeof(bad_bmp), &bw, &bh),
              "malformed BMP with INT32_MIN height is safely rejected");
 
-    // 2. 验证 PP_FW_VERSION 不再滞后于 v2.1.4
-    T_ASSERT(strcmp(PP_FW_VERSION, "v2.1.4") == 0, "PP_FW_VERSION updated to v2.1.4");
+    // 2. 验证 PP_FW_VERSION 与当前发布版本一致
+    T_ASSERT(strcmp(PP_FW_VERSION, "v2.1.12") == 0, "PP_FW_VERSION updated to v2.1.12");
 
     // 3. 验证 pp_store_save_progress_and_activity 单次写入不重复累加时长/会话
     char clean_sd[256], clean_lfs[256], books_dir[280], prog_dir[280];
@@ -5390,6 +5390,261 @@ static bool test_deep_audit_and_ux_fixes(void) {
     return true;
 }
 
+static bool test_full_firmware_audit_round2(void) {
+    printf("[25/25] Testing full-firmware audit fixes (RTF/XML/GBK/CLReq/store-.tmp/CBZ-taps/reading-time/Settings-overlay)...\n");
+
+    // 1. UTF-16 孤立代理项必须替换为 U+FFFD，绝不透传非法代理码点
+    {
+        const uint8_t lone_hi[4] = { 0x00, 0xD8, 0x41, 0x00 }; // U+D800 + 'A'
+        const uint8_t lone_lo[4] = { 0x00, 0xDC, 0x42, 0x00 }; // U+DC00 + 'B'
+        size_t pos = 0;
+        uint32_t c1 = pp_encoding_next_cp(PP_ENC_UTF16_LE, lone_hi, sizeof(lone_hi), &pos);
+        uint32_t c2 = pp_encoding_next_cp(PP_ENC_UTF16_LE, lone_hi, sizeof(lone_hi), &pos);
+        T_ASSERT(c1 == 0xFFFDU && c2 == 'A', "UTF-16LE unpaired high surrogate decodes to U+FFFD then 'A'");
+        pos = 0;
+        uint32_t c3 = pp_encoding_next_cp(PP_ENC_UTF16_LE, lone_lo, sizeof(lone_lo), &pos);
+        uint32_t c4 = pp_encoding_next_cp(PP_ENC_UTF16_LE, lone_lo, sizeof(lone_lo), &pos);
+        T_ASSERT(c3 == 0xFFFDU && c4 == 'B', "UTF-16LE unpaired low surrogate decodes to U+FFFD then 'B'");
+    }
+
+    pp_psram_arenas_t arenas;
+    T_ASSERT(pp_arenas_init(&arenas), "arenas init for audit round 2");
+    pp_image_bind_arena(arenas.image_decode_pool, arenas.image_decode_cap);
+    pp_book_bind_arenas(&arenas);
+    T_ASSERT(pp_encoding_init(hal_assets_root()), "encoding init for audit round 2");
+    T_ASSERT(pp_font_init(&arenas), "font init for audit round 2");
+
+    pp_config_t cfg;
+    pp_config_set_defaults(&cfg);
+    pp_typeset_page_t *page = (pp_typeset_page_t *)calloc(1, sizeof(pp_typeset_page_t));
+    T_ASSERT(page != NULL, "alloc page for audit round 2");
+
+    // 2. 自闭合 XML 标签 (<figcaption/>, <svg/>, <a/>, <h1/>) 不得卡死解析状态吞掉正文
+    {
+        char hpath[320];
+        snprintf(hpath, sizeof(hpath), "%s/selfclose_test.html", s_sdcard_root);
+        FILE *f = fopen(hpath, "wb");
+        T_ASSERT(f != NULL, "create selfclose_test.html");
+        fputs("<html><body><h1/><svg/><figcaption/><a href=\"#fn1\"/><p>自闭合之后的正文完整可见。</p></body></html>", f);
+        fclose(f);
+        pp_book_doc_t *doc = pp_book_open(hpath, &cfg, NULL);
+        T_ASSERT(doc != NULL, "open selfclose_test.html");
+        T_ASSERT(pp_book_layout_current(doc, 684, 1216, &cfg, page), "layout selfclose_test.html");
+        T_ASSERT(page->glyph_count >= 10, "self-closing figcaption/svg/a/h1 do not swallow body text");
+        pp_book_close(doc);
+    }
+
+    // 3. RTF 跳过组内转义 \{ \} \\ 不破坏 brace_depth，\uN 遇换行不漏跳替换符 '?'
+    {
+        char rpath[320];
+        snprintf(rpath, sizeof(rpath), "%s/rtf_skip_escape.rtf", s_sdcard_root);
+        FILE *f = fopen(rpath, "wb");
+        T_ASSERT(f != NULL, "create rtf_skip_escape.rtf");
+        fputs("{\\rtf1\\ansi\\uc1{\\*\\generator Foo \\{Bar\\} \\\\baz}\\u20013\r\n?\\u25991\r\n?\\par 正文正常}", f);
+        fclose(f);
+        pp_book_doc_t *doc = pp_book_open(rpath, &cfg, NULL);
+        T_ASSERT(doc != NULL, "open rtf_skip_escape.rtf");
+        T_ASSERT(pp_book_layout_current(doc, 684, 1216, &cfg, page), "layout rtf_skip_escape.rtf");
+        char extracted[128] = { 0 };
+        pp_typeset_extract_span_text(page, 0, page->glyph_count, extracted, sizeof(extracted));
+        T_ASSERT(strstr(extracted, "中文") != NULL && strstr(extracted, "正文正常") != NULL,
+                 "RTF skipped-group escaped braces preserve subsequent body text");
+        T_ASSERT(strchr(extracted, '?') == NULL,
+                 "RTF \\uN skips CR/LF before counting uc_skip fallback byte");
+        pp_book_close(doc);
+    }
+
+    // 4. GB18030 超 256B 长段落跳转对齐零乱码（无 U+FFFD）
+    {
+        char gpath[320];
+        snprintf(gpath, sizeof(gpath), "%s/gbk_long_para.txt", s_sdcard_root);
+        FILE *f = fopen(gpath, "wb");
+        T_ASSERT(f != NULL, "create gbk_long_para.txt");
+        // "中文" in GBK = 0xD6 0xD0 0xCE 0xC4 (4 bytes), repeat 200 times = 800 bytes without any <0x30 byte
+        const uint8_t zw[4] = { 0xD6, 0xD0, 0xCE, 0xC4 };
+        for (int i = 0; i < 200; ++i) fwrite(zw, 1, 4, f);
+        fclose(f);
+        pp_book_doc_t *doc = pp_book_open(gpath, &cfg, NULL);
+        T_ASSERT(doc != NULL, "open gbk_long_para.txt");
+        pp_jump_anchor_t undo;
+        T_ASSERT(pp_book_jump_percent(doc, 50, 684, 1216, &cfg, &undo, page), "jump 50% in >256B GBK paragraph");
+        bool has_fffd = false;
+        for (uint16_t i = 0; i < page->glyph_count; ++i) {
+            if (page->glyphs[i].codepoint == 0xFFFDU ||
+                (page->glyphs[i].codepoint != 0x4E2DU && page->glyphs[i].codepoint != 0x6587U)) {
+                has_fffd = true;
+                break;
+            }
+        }
+        T_ASSERT(page->glyph_count > 10 && !has_fffd,
+                 "GB18030 >256B paragraph jump aligns cleanly with zero mojibake");
+        pp_book_close(doc);
+    }
+
+    // 5. 中文误判章节名（前言不搭后语）与 Markdown 代码块内 # 注释不入目录
+    {
+        char mpath[320];
+        snprintf(mpath, sizeof(mpath), "%s/fence_and_chap.md", s_sdcard_root);
+        FILE *f = fopen(mpath, "wb");
+        T_ASSERT(f != NULL, "create fence_and_chap.md");
+        fputs("# 第一章 开始\n\n前言不搭后语，众人哄堂大笑。\n\n```sh\n# 这不是章节标题\necho hi\n```\n\n前言：真正的序言\n", f);
+        fclose(f);
+        pp_book_doc_t *doc = pp_book_open(mpath, &cfg, NULL);
+        T_ASSERT(doc != NULL, "open fence_and_chap.md");
+        T_ASSERT(pp_book_chapter_count(doc) == 2,
+                 "Markdown fenced # comment and false-positive '前言不搭后语' excluded from TOC");
+        pp_book_close(doc);
+    }
+
+    // 6. 排版段距为 0 时的精确分段标记 (PP_GLYPH_FLAG_PARA_START)
+    {
+        uint32_t p1[6] = { 0x7B2C, 0x4E00, 0x6BB5, 0x6B63, 0x6587, 0x3002 }; // 第一段正文。
+        uint32_t p2[6] = { 0x7B2C, 0x4E8C, 0x6BB5, 0x6B63, 0x6587, 0x3002 }; // 第二段正文。
+        pp_rich_block_t blks[2];
+        memset(blks, 0, sizeof(blks));
+        blks[0].kind = PP_BLK_PARAGRAPH; blks[0].codepoints = p1; blks[0].cp_count = 6;
+        blks[1].kind = PP_BLK_PARAGRAPH; blks[1].codepoints = p2; blks[1].cp_count = 6;
+        pp_config_t zcfg = cfg;
+        zcfg.style.para_spacing_x100 = 0;
+        T_ASSERT(pp_typeset_layout_page(blks, 2, 0, 0, 684, 1216, &zcfg, page), "layout zero para_spacing");
+        T_ASSERT(page->glyph_count == 12, "two paragraphs laid out");
+        T_ASSERT((page->glyphs[6].flags & PP_GLYPH_FLAG_PARA_START) != 0U,
+                 "second paragraph first glyph carries PP_GLYPH_FLAG_PARA_START");
+        int s0 = 0, e0 = 0;
+        T_ASSERT(pp_typeset_step_sentence(page, 0, 3, 0, &s0, &e0), "select whole first paragraph");
+        T_ASSERT(s0 == 0 && e0 == 6, "whole-paragraph selection stops at second paragraph even when para_spacing==0");
+    }
+
+    // 7. 掉电 .tmp 恢复：excerpts.jsonl.tmp 遗留时追加保存新摘录不丢旧摘录；progress.tsv.tmp 摘要可恢复
+    {
+        char exc_p[320], exc_tmp[328], prog_p[320], prog_tmp[328];
+        snprintf(exc_p, sizeof(exc_p), "%s/ReadingData/excerpts.jsonl", s_sdcard_root);
+        snprintf(exc_tmp, sizeof(exc_tmp), "%s.tmp", exc_p);
+        snprintf(prog_p, sizeof(prog_p), "%s/ReadingData/progress.tsv", s_sdcard_root);
+        snprintf(prog_tmp, sizeof(prog_tmp), "%s.tmp", prog_p);
+
+        pp_store_ensure_sd_dirs();
+        remove(exc_p);
+        remove(exc_tmp);
+        FILE *ft = fopen(exc_tmp, "wb");
+        T_ASSERT(ft != NULL, "create stranded excerpts.jsonl.tmp");
+        fputs("{\"v\":1,\"id\":\"ex_old1\",\"book_id\":\"12345678\",\"title\":\"旧书\",\"chapter\":\"第一章\",\"pct\":10,\"spine\":0,\"block\":0,\"offset\":0,\"len\":4,\"created_at\":\"2026-12-01\",\"text\":\"掉电幸存金句\",\"note\":\"\"}\n", ft);
+        fclose(ft);
+
+        pp_excerpt_t ne;
+        memset(&ne, 0, sizeof(ne));
+        ne.book_crc32 = 0x87654321U;
+        strncpy(ne.title, "新书", sizeof(ne.title) - 1);
+        strncpy(ne.text, "新保存金句", sizeof(ne.text) - 1);
+        T_ASSERT(pp_store_save_excerpt(&ne, NULL), "save new excerpt recovers stranded excerpts.jsonl.tmp");
+
+        pp_excerpt_t list[8];
+        int cnt = pp_store_load_excerpts(0, list, 8);
+        T_ASSERT(cnt == 2, "both recovered tmp excerpt and newly saved excerpt preserved");
+
+        remove(prog_p);
+        remove(prog_tmp);
+        FILE *fp = fopen(prog_tmp, "wb");
+        T_ASSERT(fp != NULL, "create stranded progress.tsv.tmp");
+        fputs("# ORD-1 progress.tsv\n12345678\tTXT\t1024\t42\treading\t300\t2\t0\t0\t120\t2026-12-01\tBooks/old.txt\t旧书\t第一章\n", fp);
+        fclose(fp);
+        pp_book_record_t recs[4];
+        int rcnt = pp_store_load_progress_summaries(recs, 4);
+        T_ASSERT(rcnt == 1 && recs[0].progress_pct == 42,
+                 "pp_store_load_progress_summaries recovers stranded progress.tsv.tmp");
+    }
+
+    free(page);
+    pp_font_shutdown();
+    pp_arenas_free(&arenas);
+
+    // 8. UI 状态机：CBZ 漫画页点击左右 25% 翻页、点中 50% 开阅读菜单、长按图片进灯箱；设置致谢蒙版防 Toast 穿透与 GL16 关闭
+    {
+        char books_dir[320], cbz_p[340];
+        snprintf(books_dir, sizeof(books_dir), "%s/Books", s_sdcard_root);
+        mkdir_p(books_dir);
+        snprintf(cbz_p, sizeof(cbz_p), "%s/comic_test.cbz", books_dir);
+
+        // 生成含 2 张最小合法 2x2 BMP 的 CBZ 漫画包
+        uint8_t bmp[66];
+        memset(bmp, 0, sizeof(bmp));
+        bmp[0] = 'B'; bmp[1] = 'M';
+        bmp[2] = 66; bmp[10] = 54; bmp[14] = 40;
+        bmp[18] = 2; bmp[22] = 2; bmp[26] = 1; bmp[28] = 24;
+        bmp[54] = 0x10; bmp[55] = 0x10; bmp[56] = 0x10;
+        bmp[57] = 0x80; bmp[58] = 0x80; bmp[59] = 0x80;
+        bmp[62] = 0x20; bmp[63] = 0x20; bmp[64] = 0x20;
+        const char *cbz_names[2] = { "01.bmp", "02.bmp" };
+        const uint8_t *cbz_data[2] = { bmp, bmp };
+        const size_t cbz_lens[2] = { sizeof(bmp), sizeof(bmp) };
+        T_ASSERT(write_stored_zip(cbz_p, cbz_names, cbz_data, cbz_lens, 2), "write 2-page comic_test.cbz");
+
+        pp_config_t ucfg;
+        pp_config_set_defaults(&ucfg);
+        ucfg.first_boot_done   = true;
+        ucfg.boot_anim_enabled = false;
+        ucfg.cbz_rtl_manga     = false;
+        pp_store_save_config(&ucfg);
+
+        pp_reading_anchor_t anc;
+        memset(&anc, 0, sizeof(anc));
+        snprintf(anc.book_path, sizeof(anc.book_path), "%s", cbz_p);
+        anc.book_crc32 = pp_store_book_crc32(cbz_p);
+        strncpy(anc.book_title, "comic_test", sizeof(anc.book_title) - 1);
+        strncpy(anc.format, "CBZ", sizeof(anc.format) - 1);
+        pp_store_save_progress(&anc);
+
+        s_mock_now_ms = 5000ULL;
+        pp_startup_opts_t opts = { .factory_vcom_mv = -1620, .safe_mode_recovery = false };
+        T_ASSERT(pp_app_init(&opts), "boot into comic_test.cbz");
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "resumed into CBZ reader");
+
+        // 点屏幕正中 (342, 600) 必须弹出阅读菜单而非误进灯箱！
+        send_tap(342, 600);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU,
+                 "center tap on CBZ comic opens Reader Menu instead of Lightbox");
+        // 关闭阅读菜单返回含灰阶漫画页时必须走 FULL_GC16 还原灰阶，不走 1-bit FAST_DU！
+        send_tap(342, 100);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER && s_last_refresh_mode == EPD_REFRESH_FULL_GC16,
+                 "dismissing Reader Menu over grayscale CBZ restores via FULL_GC16");
+
+        // 点右侧 25% (600, 600) 翻至第 2 页，再点右侧 25% 弹出全书已读完浮层（证明未被图片热区吞掉！）
+        send_tap(600, 600);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "right-25% tap turns CBZ page 1->2");
+        send_tap(600, 600);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_BOOK_FINISHED_POPOVER,
+                 "right-25% tap past last CBZ page triggers Book Finished popover (not swallowed by image hitbox)");
+        send_key(HAL_KEY_1, false);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "dismiss finished popover back to CBZ page 2");
+
+        // 长按漫画图 (342, 600) 进入看图灯箱
+        {
+            hal_input_event_t le = { .type = INPUT_EVT_TOUCH_LONG, .x = 342, .y = 600 };
+            pp_app_step_event(&le);
+        }
+        T_ASSERT(pp_app_current_view() == PP_VIEW_IMAGE_LIGHTBOX,
+                 "long-pressing CBZ comic page opens PP_VIEW_IMAGE_LIGHTBOX");
+        send_key(HAL_KEY_2, false);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "KEY2 exits Lightbox back to CBZ");
+
+        // 进入设置页 -> 触发开源致谢 -> 验证关闭致谢用 PARTIAL_GC16 而非 FAST_DU
+        send_tap(342, 600);
+        // Row 4 col 3 = 设置 (x=470, row_y[3]~1128)
+        send_tap(470, 1150);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "opened Settings from Reader Menu");
+        // 点右下角 [开源致谢] (x=600, y=1185)
+        send_tap(600, 1185);
+        // 再轻触关闭开源致谢：应走 PARTIAL_GC16 防止设置页 0xE 灰底行欠驱缺字
+        send_tap(342, 600);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS && s_last_refresh_mode == EPD_REFRESH_PARTIAL_GC16,
+                 "dismissing Credits overlay over Settings commits PARTIAL_GC16 (not FAST_DU)");
+
+        pp_app_shutdown();
+    }
+
+    return true;
+}
+
 int main(void) {
     char tmp_tpl[] = "/tmp/picopure_test_XXXXXX";
     char *base = mkdtemp(tmp_tpl);
@@ -5430,6 +5685,7 @@ ok = ok && test_streamed_font_sleep_resume_and_fallback();
     ok = ok && test_comprehensive_bugfix_regressions();
     ok = ok && test_wallpaper_streaming_and_lockscreen_resilience();
     ok = ok && test_deep_audit_and_ux_fixes();
+    ok = ok && test_full_firmware_audit_round2();
 
     char cleanup[320];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", base);

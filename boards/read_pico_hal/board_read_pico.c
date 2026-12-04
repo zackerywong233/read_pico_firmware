@@ -589,6 +589,23 @@ void hal_display_commit_wake_hint(void) {
 
     epd_set_rotation(EPD_ROT_LANDSCAPE);
     const bool cold_wake = !s_panel_cleared_since_boot;
+    // 冷启局部全像素 GC16 会按面板 32px 物理列对齐驱动，先将逻辑脏区沿物理 X 轴扩齐至 32px 边界再同步，
+    // 防止深色模式下未同步的 32px 对齐边带刷出残留白条。
+    // Cold full-area GC16 aligns physical X to 32px; expand dirty bounds along the physical-X axis first
+    // so synced pixels match the active dark-mode inversion across the full 32px-aligned band.
+    if (cold_wake) {
+        if (s_orient == EPD_ORIENT_0_PORTRAIT || s_orient == EPD_ORIENT_180_PORTRAIT_L) {
+            uint16_t max_h = hal_display_height();
+            s_dirty.y0 = (uint16_t)(s_dirty.y0 & ~31U);
+            uint16_t aligned_y1 = (uint16_t)((s_dirty.y1 + 31U) & ~31U);
+            s_dirty.y1 = (aligned_y1 > max_h) ? max_h : aligned_y1;
+        } else {
+            uint16_t max_w = hal_display_width();
+            s_dirty.x0 = (uint16_t)(s_dirty.x0 & ~31U);
+            uint16_t aligned_x1 = (uint16_t)((s_dirty.x1 + 31U) & ~31U);
+            s_dirty.x1 = (aligned_x1 > max_w) ? max_w : aligned_x1;
+        }
+    }
     epd_hl_waveform(&s_hw->hl, s_gray8_mode ? &E0470_GRAY8_WAVEFORM : &E0470_WAVEFORM);
     uint8_t *epd_fb = epd_hl_get_framebuffer(&s_hw->hl);
     EpdRect phys_area = sync_dirty_to_epdiy_fb(epd_fb);
@@ -720,21 +737,26 @@ static void IRAM_ATTR touch_int_isr_handler(void *arg) {
 static bool is_high_priority_evt(const hal_input_event_t *evt) {
     return evt && ((evt->type == INPUT_EVT_KEY_SHORT && evt->key_id == HAL_KEY_POWER) ||
                    evt->type == INPUT_EVT_KEY_LONG ||
-                   evt->type == INPUT_EVT_TOUCH_LONG);
+                   evt->type == INPUT_EVT_TOUCH_LONG ||
+                   evt->type == INPUT_EVT_USB_UNPLUGGED ||
+                   evt->type == INPUT_EVT_USB_PLUGGED);
 }
 
-static void push_input_event(const hal_input_event_t *evt) {
-    if (!s_input_queue || !evt) return;
+static bool push_input_event(const hal_input_event_t *evt) {
+    if (!s_input_queue || !evt) return false;
     hal_input_event_t existing = { 0 };
     if (xQueuePeek(s_input_queue, &existing, 0) == pdTRUE) {
-        // 保护队列中尚未消费的电源键/长按逃生事件不被普通轻触覆盖（电源键短按与长按均允许抢占）。
-        // Preserve pending Power-key or Long-press escape events against normal tap overwrite;
-        // both short and long Power-key presses may preempt queued events.
-        if (is_high_priority_evt(&existing) && evt->key_id != HAL_KEY_POWER) {
-            return;
+        // 保护队列中尚未消费的电源键/长按逃生/USB 拔线事件不被普通轻触覆盖（电源键与 USB 拔线允许抢占）。
+        // Preserve pending Power-key, Long-press, or USB-unplug events against normal tap overwrite;
+        // Power-key and USB-unplug events may preempt queued events.
+        if (is_high_priority_evt(&existing) &&
+            evt->key_id != HAL_KEY_POWER &&
+            evt->type != INPUT_EVT_USB_UNPLUGGED) {
+            return false;
         }
     }
     (void)xQueueOverwrite(s_input_queue, evt);
+    return true;
 }
 
 static void take_pmu_power_events_locked(bool *out_short, bool *out_long) {
@@ -813,10 +835,11 @@ static void input_monitor_task(void *arg) {
                 if (s_msc_unmount_since == 0) {
                     s_msc_unmount_since = now;
                 } else if (now >= s_msc_unmount_since && (now - s_msc_unmount_since) >= 600ULL) {
-                    s_msc_unplug_sent = true;
                     hal_input_event_t ue = { 0 };
                     ue.type = INPUT_EVT_USB_UNPLUGGED;
-                    push_input_event(&ue);
+                    if (push_input_event(&ue)) {
+                        s_msc_unplug_sent = true;
+                    }
                 }
             }
         } else {
@@ -838,10 +861,11 @@ static void input_monitor_task(void *arg) {
                 s_input_ack_paused = true;
                 continue;
             }
-            // 刚从浅睡唤醒 800ms 内屏蔽松手残留短按，避免长按唤醒松手瞬间再次锁屏。
-            // Ignore residual KEY_SHORT within 800ms after light-sleep wake to prevent instant re-sleep.
-            if (pwr_short && !pwr_long && now < s_pwr_wake_guard_ms) {
+            // 刚从浅睡唤醒 800ms 内屏蔽松手残留短按/长按，避免长按唤醒松手瞬间再次锁屏或关机。
+            // Ignore residual KEY_SHORT / KEY_LONG within 800ms after light-sleep wake to prevent instant re-sleep/poweroff.
+            if ((pwr_short || pwr_long) && now < s_pwr_wake_guard_ms) {
                 pwr_short = false;
+                pwr_long  = false;
             }
             if (pwr_long || pwr_short) {
                 hal_input_event_t pe = { 0 };
@@ -1382,9 +1406,15 @@ bool hal_pmu_set_charge_led(bool enabled) {
 static void wait_power_key_released(int timeout_ms) {
     int64_t t0 = esp_timer_get_time() / 1000;
     while ((esp_timer_get_time() / 1000 - t0) < timeout_ms) {
+        bool released = false;
+        board_i2c_lock();
         read_pico_pmu_drain_events();
-        read_pico_clear_ioe_int();
         if (read_pico_pmu_poll() == ESP_OK && (read_pico_pmu_get()->key_state & 0x01U) == 0) {
+            released = true;
+        }
+        board_i2c_unlock();
+        read_pico_clear_ioe_int();
+        if (released) {
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -1480,7 +1510,49 @@ void hal_pmu_enter_sleep_ex(hal_sleep_mode_t mode, uint32_t hybrid_timeout_sec) 
     int      reject_streak = 0;
 
     for (;;) {
+        // 进轻睡前必须先排空 CW32 FIFO 再清 FCA9555 IOE_INT，并在清完后复核 pending_events==0：
+        // 否则若 CW_INT 仍因未确认事件保持低电平，read_pico_clear_ioe_int() 会把低电平锁存为新基准，
+        // 导致后续按下实体电源键时 CW_INT 无跳变、FCA9555 永不触发唤醒！
+        // Drain CW32 FIFO before clearing FCA9555 IOE_INT and verify pending_events == 0 afterward:
+        // clearing IOE_INT while CW_INT is held low latches LOW as the new baseline, deadlocking future key wakeups.
+        if (s_hw->pmu_ready) {
+            bool pre_wake = false;
+            uint8_t pending_left = 0;
+            board_i2c_lock();
+            pre_wake = read_pico_pmu_take_key_wakeup();
+            if (!pre_wake && read_pico_pmu_poll() == ESP_OK) {
+                const pmu_snapshot_t *snap = read_pico_pmu_get();
+                if (snap) pending_left = snap->pending_events;
+            }
+            board_i2c_unlock();
+            if (pre_wake) {
+                break;
+            }
+            if (pending_left > 0) {
+                vTaskDelay(pdMS_TO_TICKS(15));
+                continue;
+            }
+        }
         read_pico_clear_ioe_int();
+        if (s_hw->pmu_ready) {
+            bool post_wake = false;
+            uint8_t post_pending = 0;
+            board_i2c_lock();
+            if (read_pico_pmu_poll() == ESP_OK) {
+                const pmu_snapshot_t *snap = read_pico_pmu_get();
+                if (snap) post_pending = snap->pending_events;
+            }
+            if (post_pending > 0) {
+                post_wake = read_pico_pmu_take_key_wakeup();
+            }
+            board_i2c_unlock();
+            if (post_wake) {
+                break;
+            }
+            if (post_pending > 0) {
+                continue;
+            }
+        }
 
         // 若处于两级阶梯休眠且到达深睡阈值，自动转入 CW32L010 零功耗断电。
         // In HYBRID mode, auto-transition to CW32L010 zero-power cutoff once the fast-wake window expires.
@@ -1506,7 +1578,11 @@ void hal_pmu_enter_sleep_ex(hal_sleep_mode_t mode, uint32_t hybrid_timeout_sec) 
         // Guard against stuck-low IOE_INT causing ESP_ERR_SLEEP_REJECT busy-spin; fall back to low-rate PMU poll.
         if (reject_streak >= 3) {
             vTaskDelay(pdMS_TO_TICKS(150));
-            if (read_pico_pmu_take_key_wakeup()) {
+            bool wake_hit = false;
+            board_i2c_lock();
+            wake_hit = read_pico_pmu_take_key_wakeup();
+            board_i2c_unlock();
+            if (wake_hit) {
                 break;
             }
             if (gpio_get_level((gpio_num_t)READ_PICO_IOE_INT_GPIO) != 0) {
@@ -1523,7 +1599,11 @@ void hal_pmu_enter_sleep_ex(hal_sleep_mode_t mode, uint32_t hybrid_timeout_sec) 
                      esp_err_to_name(slp_err),
                      gpio_get_level((gpio_num_t)READ_PICO_IOE_INT_GPIO),
                      reject_streak);
-            if (read_pico_pmu_take_key_wakeup()) {
+            bool wake_hit = false;
+            board_i2c_lock();
+            wake_hit = read_pico_pmu_take_key_wakeup();
+            board_i2c_unlock();
+            if (wake_hit) {
                 break;
             }
             vTaskDelay(pdMS_TO_TICKS(50));
@@ -1531,7 +1611,11 @@ void hal_pmu_enter_sleep_ex(hal_sleep_mode_t mode, uint32_t hybrid_timeout_sec) 
         }
 
         reject_streak = 0;
-        if (read_pico_pmu_take_key_wakeup()) {
+        bool wake_hit = false;
+        board_i2c_lock();
+        wake_hit = read_pico_pmu_take_key_wakeup();
+        board_i2c_unlock();
+        if (wake_hit) {
             break;
         }
     }

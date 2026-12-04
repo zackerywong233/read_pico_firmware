@@ -192,14 +192,18 @@ uint32_t pp_encoding_next_cp(pp_encoding_t enc, const uint8_t *buf, size_t len, 
             ? (uint16_t)(buf[p] | (buf[p + 1] << 8))
             : (uint16_t)((buf[p] << 8) | buf[p + 1]);
         p += 2;
-        if (w1 >= 0xD800U && w1 <= 0xDBFFU && p + 1 < len) {
-            uint16_t w2 = (enc == PP_ENC_UTF16_LE)
-                ? (uint16_t)(buf[p] | (buf[p + 1] << 8))
-                : (uint16_t)((buf[p] << 8) | buf[p + 1]);
-            if (w2 >= 0xDC00U && w2 <= 0xDFFFU) {
-                *io_pos = p + 2;
-                return 0x10000U + (((uint32_t)(w1 - 0xD800U) << 10) | (w2 - 0xDC00U));
+        if (w1 >= 0xD800U && w1 <= 0xDFFFU) {
+            if (w1 <= 0xDBFFU && p + 1 < len) {
+                uint16_t w2 = (enc == PP_ENC_UTF16_LE)
+                    ? (uint16_t)(buf[p] | (buf[p + 1] << 8))
+                    : (uint16_t)((buf[p] << 8) | buf[p + 1]);
+                if (w2 >= 0xDC00U && w2 <= 0xDFFFU) {
+                    *io_pos = p + 2;
+                    return 0x10000U + (((uint32_t)(w1 - 0xD800U) << 10) | (w2 - 0xDC00U));
+                }
             }
+            *io_pos = p;
+            return 0xFFFDU;
         }
         *io_pos = p;
         return w1;
