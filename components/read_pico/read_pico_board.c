@@ -22,6 +22,7 @@
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "fca9555.h"
 #include "read_pico_board.h"
@@ -106,13 +107,27 @@ static bool rails_on;
 // during idle rails slowly drives the image dark.
 static bool vcom_gated;
 static i2c_master_bus_handle_t s_i2c_bus;
+static SemaphoreHandle_t s_i2c_mtx;
 static sy7636a_handle_t s_sy;
 static fca9555_handle_t s_ioe;
+static int64_t s_tp_rst_release_us;
 
 static esp_err_t ioe_set(uint8_t mask, bool high);
 
 i2c_master_bus_handle_t read_pico_i2c_bus(void) {
     return s_i2c_bus;
+}
+
+void read_pico_i2c_lock(void) {
+    if (s_i2c_mtx != NULL) {
+        (void)xSemaphoreTakeRecursive(s_i2c_mtx, portMAX_DELAY);
+    }
+}
+
+void read_pico_i2c_unlock(void) {
+    if (s_i2c_mtx != NULL) {
+        (void)xSemaphoreGiveRecursive(s_i2c_mtx);
+    }
 }
 
 static void read_pico_i2c_deinit(void) {
@@ -127,6 +142,10 @@ static void read_pico_i2c_deinit(void) {
     if (s_i2c_bus != NULL) {
         i2c_del_master_bus(s_i2c_bus);
         s_i2c_bus = NULL;
+    }
+    if (s_i2c_mtx != NULL) {
+        vSemaphoreDelete(s_i2c_mtx);
+        s_i2c_mtx = NULL;
     }
 }
 
@@ -271,10 +290,10 @@ static esp_err_t fca9555_selftest(void) {
     uint8_t regs[IOE_REG_COUNT] = { 0 };
 
     ESP_LOGI(TAG, "FCA9555 self-test start, addr=0x%02X (A2=1 A1=0 A0=0)", FCA9555_ADDR_DEFAULT);
-    i2c_scan_bus();
 
     esp_err_t err = i2c_probe(FCA9555_ADDR_DEFAULT);
     if (err != ESP_OK) {
+        i2c_scan_bus();
         ESP_LOGE(TAG, "FCA9555 NACK at 0x%02X: %s", FCA9555_ADDR_DEFAULT, esp_err_to_name(err));
         for (uint8_t addr = 0x20; addr <= 0x27; ++addr) {
             if (addr == FCA9555_ADDR_DEFAULT) continue;
@@ -347,16 +366,22 @@ static esp_err_t fca9555_selftest(void) {
 }
 
 static esp_err_t ioe_commit(void) {
-    return fca9555_set_output(s_ioe, 0, ioe_output);
+    read_pico_i2c_lock();
+    esp_err_t err = fca9555_set_output(s_ioe, 0, ioe_output);
+    read_pico_i2c_unlock();
+    return err;
 }
 
 static esp_err_t ioe_set(uint8_t mask, bool high) {
+    read_pico_i2c_lock();
     if (high) {
         ioe_output |= mask;
     } else {
         ioe_output &= (uint8_t)~mask;
     }
-    return ioe_commit();
+    esp_err_t err = ioe_commit();
+    read_pico_i2c_unlock();
+    return err;
 }
 
 static esp_err_t board_sy_en(bool on) {
@@ -369,11 +394,16 @@ static esp_err_t board_sy_vcom_en(bool on) {
 
 static int board_sy_pgood(void) {
     uint8_t in0 = 0;
-    if (s_ioe == NULL || fca9555_read_input(s_ioe, 0, &in0) != ESP_OK) return 0;
+    if (s_ioe == NULL) return 0;
+    read_pico_i2c_lock();
+    esp_err_t err = fca9555_read_input(s_ioe, 0, &in0);
+    read_pico_i2c_unlock();
+    if (err != ESP_OK) return 0;
     return (in0 & IOE_SY_PGOOD) ? 1 : 0;
 }
 
 static void board_set_ctrl(epd_ctrl_state_t* state, const epd_ctrl_state_t* const mask) {
+    read_pico_i2c_lock();
     bool changed = false;
     bool vcom_rise = false;
     if (mask->ep_mode) {
@@ -396,12 +426,15 @@ static void board_set_ctrl(epd_ctrl_state_t* state, const epd_ctrl_state_t* cons
         // / Do not abort on a dead I2C; a self-test interrupt mid-refresh would
         // bounce the device back to home.
         esp_err_t err = ioe_commit();
+        read_pico_i2c_unlock();
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "ioe_commit %s", esp_err_to_name(err));
         } else if (vcom_rise) {
             esp_rom_delay_us(VCOM_SETTLE_US);
         }
+        return;
     }
+    read_pico_i2c_unlock();
 }
 
 // 面板源/栅驱动的逻辑电源接常开 SYS_VDD；IDF 默认把睡眠中的 GPIO 隔离成悬空，这里改为浅睡下拉。
@@ -420,6 +453,9 @@ static void sleep_pulldown_pins(void) {
 }
 
 static void board_init(uint32_t epd_row_width) {
+    if (s_i2c_mtx == NULL) {
+        s_i2c_mtx = xSemaphoreCreateRecursiveMutex();
+    }
     i2c_bus_recover();
 
     i2c_master_bus_config_t bus_cfg = {
@@ -457,13 +493,17 @@ static void board_init(uint32_t epd_row_width) {
     ESP_ERROR_CHECK(ioe_set(IOE_TP_RST, false));
     vTaskDelay(pdMS_TO_TICKS(10));
     ESP_ERROR_CHECK(ioe_set(IOE_TP_RST, true));
-    vTaskDelay(pdMS_TO_TICKS(50));
+    // 记录释放 TP_RST 的时间戳，把 CST836U 50ms 启动窗与后续波形/传感器/PMU 初始化并行重叠。
+    // Record TP_RST release timestamp so CST836U's 50ms boot window overlaps waveform/sensor/PMU init.
+    s_tp_rst_release_us = esp_timer_get_time();
 
     sy7636a_config_t sy = SY7636A_CONFIG_DEFAULT();
     sy.power.vcom_mv = 1290;
     sy.en_fn = board_sy_en;
     sy.vcom_en_fn = board_sy_vcom_en;
     sy.pgood_fn = board_sy_pgood;
+    sy.i2c_lock_fn = read_pico_i2c_lock;
+    sy.i2c_unlock_fn = read_pico_i2c_unlock;
     ESP_ERROR_CHECK(sy7636a_init(s_i2c_bus, &sy, &s_sy));
 
     const EpdDisplay_t* display = epd_get_display();
@@ -494,14 +534,6 @@ static void board_poweron(epd_ctrl_state_t* state) {
     board_set_ctrl(state, &ctrl_mask);
     rails_on = true;
     vcom_gated = true;
-
-    sy7636a_status_t st;
-    if (sy7636a_read(s_sy, &st) == ESP_OK) {
-        ESP_LOGI(
-            TAG, "SY7636A rails ready, VCOM=-%dmV, temperature=%dC",
-            st.vcom_mv, st.temperature_c
-        );
-    }
 }
 
 static void board_poweroff(epd_ctrl_state_t* state) {
@@ -533,9 +565,9 @@ static void board_measure_vcom(epd_ctrl_state_t* state) {
 
 static float board_temperature(void) {
     if (!rails_on || s_sy == NULL) return 25.0f;
-    sy7636a_status_t st;
-    if (sy7636a_read(s_sy, &st) != ESP_OK) return 25.0f;
-    return (float)st.temperature_c;
+    int8_t temp_c = 25;
+    if (sy7636a_read_temp(s_sy, &temp_c) != ESP_OK) return 25.0f;
+    return (float)temp_c;
 }
 
 static void board_set_vcom(int value) {
@@ -581,11 +613,13 @@ void read_pico_i2c_census_take(void) {
         if (s_i2c_bus == NULL) {
             s_census.dev[i].online = false;
         } else {
+            read_pico_i2c_lock();
             esp_err_t err = i2c_probe(s_census_map[i].addr);
             if (err == ESP_ERR_TIMEOUT) {
                 i2c_master_bus_reset(s_i2c_bus);
                 err = i2c_probe(s_census_map[i].addr);
             }
+            read_pico_i2c_unlock();
             s_census.dev[i].online = (err == ESP_OK);
         }
         if (s_census.dev[i].online) {
@@ -620,9 +654,11 @@ static esp_err_t fill_ioe_status(read_pico_status_t* status, bool refresh_cfg) {
     fca9555_map_t map = { 0 };
     esp_err_t err = ESP_ERR_INVALID_STATE;
     if (s_ioe) {
+        read_pico_i2c_lock();
         err = (refresh_cfg || !fca9555_dir_cached(s_ioe))
             ? fca9555_read_all(s_ioe, &map)
             : fca9555_read_io(s_ioe, &map);
+        read_pico_i2c_unlock();
     }
 
     if (err != ESP_OK) {
@@ -644,7 +680,11 @@ esp_err_t read_pico_get_status(read_pico_status_t* status) {
     // SY 页只要 PGOOD（IN0 bit5），不要连读 8 寄存器。
     // / The SY page only needs PGOOD (IN0 bit5); do not sequential-read 8 regs.
     uint8_t in0 = 0;
-    if (s_ioe) (void)fca9555_read_reg(s_ioe, 0, &in0);
+    if (s_ioe) {
+        read_pico_i2c_lock();
+        (void)fca9555_read_reg(s_ioe, 0, &in0);
+        read_pico_i2c_unlock();
+    }
     status->ioe_input = in0;
     status->ioe_output = (uint16_t)ioe_output | 0xFF00;
     status->ioe_invert = 0;
@@ -701,22 +741,33 @@ bool read_pico_rails_on(void) {
 }
 
 bool read_pico_sd_present(void) {
-    // 卡座 CD 信号低有效，连接到 FCA9555 P0.6。
-    // 读失败时不要把低有效 CD 判成“有卡”。
-    // / Slot CD is active-low on FCA9555 P0.6. A failed read must not look like "card present".
+    // 卡座 CD 信号低有效，连接到 FCA9555 P0.6；短暂 I2C 抖动重试 3 次避免误判拔卡。
+    // / Slot CD is active-low on FCA9555 P0.6; retry transient I2C errors before treating as absent.
+    if (s_ioe == NULL) return false;
     uint8_t in0 = 0xFF;
-    if (s_ioe == NULL || fca9555_read_reg(s_ioe, 0, &in0) != ESP_OK) return false;
-    return (in0 & IOE_SD_CD) == 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        read_pico_i2c_lock();
+        esp_err_t err = fca9555_read_reg(s_ioe, 0, &in0);
+        read_pico_i2c_unlock();
+        if (err == ESP_OK) {
+            return (in0 & IOE_SD_CD) == 0;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    return false;
 }
 
 void read_pico_clear_ioe_int(void) {
+    read_pico_i2c_lock();
     (void)fca9555_clear_int(s_ioe);
+    read_pico_i2c_unlock();
 }
 
 static bool s_mode_parked;
 
 esp_err_t read_pico_ioe_sleep(bool host_off) {
     if (s_ioe == NULL) return ESP_ERR_INVALID_STATE;
+    read_pico_i2c_lock();
     esp_err_t err = fca9555_set_output(s_ioe, 1, 0xFF);
     if (err == ESP_OK) err = fca9555_set_config(s_ioe, 1, IOE_CONFIG_PORT1_SLEEP);
     // 面板逻辑在常开 SYS_VDD 上，轨已断时 MODE 保持高会多耗电，一并拉低。
@@ -727,11 +778,13 @@ esp_err_t read_pico_ioe_sleep(bool host_off) {
     if (err == ESP_OK) err = ioe_commit();
     if (err == ESP_OK && host_off) err = fca9555_set_config(s_ioe, 0, IOE_CONFIG_PORT0_HOST_OFF);
     (void)fca9555_clear_int(s_ioe);
+    read_pico_i2c_unlock();
     return err;
 }
 
 esp_err_t read_pico_ioe_wake(void) {
     if (s_ioe == NULL) return ESP_ERR_INVALID_STATE;
+    read_pico_i2c_lock();
     if (s_mode_parked) {
         ioe_output |= IOE_MODE;
         (void)ioe_commit();
@@ -740,11 +793,21 @@ esp_err_t read_pico_ioe_wake(void) {
     esp_err_t err = fca9555_set_config(s_ioe, 0, IOE_CONFIG_PORT0);
     esp_err_t err1 = fca9555_set_config(s_ioe, 1, IOE_CONFIG_PORT1);
     (void)fca9555_clear_int(s_ioe);
+    read_pico_i2c_unlock();
     return err != ESP_OK ? err : err1;
 }
 
 esp_err_t read_pico_tp_rst(bool high) {
     return ioe_set(IOE_TP_RST, high);
+}
+
+void read_pico_touch_wait_ready(void) {
+    if (s_tp_rst_release_us <= 0) return;
+    int64_t elapsed_ms = (esp_timer_get_time() - s_tp_rst_release_us) / 1000;
+    if (elapsed_ms < 50) {
+        vTaskDelay(pdMS_TO_TICKS((uint32_t)(50 - elapsed_ms)));
+    }
+    s_tp_rst_release_us = 0;
 }
 
 esp_err_t read_pico_touch_reset(void) {
