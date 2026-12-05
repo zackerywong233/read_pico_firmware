@@ -149,6 +149,7 @@ void pp_sha256_init(pp_sha256_ctx_t *ctx) {
 
 void pp_sha256_update(pp_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
     if (!ctx || (!data && len > 0U)) return;
+    if (len == 0U) return;
     ctx->total_len += (uint64_t)len;
     size_t off = 0U;
     if (ctx->buf_len > 0U) {
