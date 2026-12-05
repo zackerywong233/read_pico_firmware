@@ -25,7 +25,11 @@
 
 #include "../vendor/tjpgd.h"
 
+// 紧贴 8MB PSRAM 弹性余量上限（4 MB，兼顾 BMP/PNG 转换峰值），防超大 PNG 溢出回退到片上 SRAM。
+// Bound stb_image heap to 4 MB (covers transient format conversion) to stay inside 8 MB PSRAM headroom.
 #define PP_STBI_HEAP_LIMIT (4U * 1024U * 1024U)
+#define PP_TJPGD_MAX_DIM   8192U
+#define PP_TJPGD_MAX_PX    32000000ULL
 static size_t s_stbi_used = 0;
 
 typedef union {
@@ -187,7 +191,7 @@ static size_t tjpgd_in_func(JDEC *jd, uint8_t *buff, size_t nbyte) {
 
 static int tjpgd_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
     tjpgd_ctx_t *ctx = (tjpgd_ctx_t *)jd->device;
-    const uint8_t *rgb = (const uint8_t *)bitmap;
+    const uint8_t *yplane = (const uint8_t *)bitmap;
     const int bw = (int)(rect->right - rect->left + 1);
     const int bh = (int)(rect->bottom - rect->top + 1);
 
@@ -213,8 +217,8 @@ static int tjpgd_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
     if (dx1 > ctx->dst_w) dx1 = ctx->dst_w;
     if (dy0 >= dy1 || dx0 >= dx1) return 1;
 
-    // 使用 64 位中间算术构造 16.16 定点步进，杜绝宽图 dx0 * crop_w << 16 溢出拉丝。
-    // Compute 16.16 fixed-point stepping via 64-bit arithmetic to prevent wide-image overflow streaking.
+    // 使用 64 位中间算术构造 16.16 定点步进，直读 JD_FORMAT=2 原生 Y 灰度平面。
+    // Compute 16.16 fixed-point stepping via 64-bit math directly from native JD_FORMAT=2 Y plane.
     const uint32_t step_x = (uint32_t)(((uint64_t)ctx->crop_w << 16) / ctx->dst_w);
     const uint32_t x_init = (uint32_t)((((uint64_t)dx0 * (uint64_t)ctx->crop_w) << 16) / ctx->dst_w);
 
@@ -222,7 +226,7 @@ static int tjpgd_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
         int sy = (int)ctx->crop_y + (int)(((uint64_t)dy * (uint64_t)ctx->crop_h) / ctx->dst_h) - (int)rect->top;
         if (sy < 0) sy = 0;
         if (sy >= bh) sy = bh - 1;
-        const uint8_t *srow = &rgb[(size_t)sy * (size_t)bw * 3U];
+        const uint8_t *srow = &yplane[(size_t)sy * (size_t)bw];
         uint8_t       *drow = &ctx->gray_dst[(size_t)dy * ctx->dst_w];
         uint32_t sx_fp = x_init;
         for (int dx = dx0; dx < dx1; ++dx) {
@@ -230,8 +234,7 @@ static int tjpgd_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
             sx_fp += step_x;
             if (sx < 0) sx = 0;
             if (sx >= bw) sx = bw - 1;
-            const uint8_t *p = &srow[(size_t)sx * 3U];
-            drow[dx] = (uint8_t)((77U * p[0] + 150U * p[1] + 29U * p[2]) >> 8);
+            drow[dx] = srow[sx];
         }
     }
     return 1;
@@ -426,17 +429,17 @@ static void dither_gray8_to_4bpp(const uint8_t *gray, uint16_t w, uint16_t h,
 
 static void clamp_fit_arena(uint16_t *io_w, uint16_t *io_h, size_t cap_4bpp) {
     if (!io_w || !io_h || cap_4bpp < 64) return;
-    while (*io_w > 8 && *io_h > 8) {
+    while (*io_w > 8 || *io_h > 8) {
         size_t stride = ((size_t)(*io_w) + 1U) / 2U;
         if (stride * (size_t)(*io_h) <= cap_4bpp) break;
-        // 按比例微缩至安全落入 4bpp 静态池，绝不因 2x 放大或半量池而解码失败返回空白。
-        // Proportionally scale down so the 4bpp output always fits inside the static arena.
-        uint32_t nw = ((uint32_t)(*io_w) * 9U) / 10U;
-        uint32_t nh = ((uint32_t)(*io_h) * 9U) / 10U;
-        if (nw == *io_w) nw--;
-        if (nh == *io_h) nh--;
-        *io_w = (uint16_t)(nw < 8 ? 8 : nw);
-        *io_h = (uint16_t)(nh < 8 ? 8 : nh);
+        // 按比例微缩至安全落入 4bpp 静态池，绝不因 2x 放大或极端宽高比而解码失败。
+        // Proportionally scale down so even extreme aspect ratios always fit inside the static 4bpp arena.
+        uint32_t nw = (*io_w > 8) ? (((uint32_t)(*io_w) * 9U) / 10U) : *io_w;
+        uint32_t nh = (*io_h > 8) ? (((uint32_t)(*io_h) * 9U) / 10U) : *io_h;
+        if (*io_w > 8 && nw >= *io_w) nw = *io_w - 1U;
+        if (*io_h > 8 && nh >= *io_h) nh = *io_h - 1U;
+        *io_w = (uint16_t)(nw < 8 && *io_w >= 8 ? 8 : (nw < 1 ? 1 : nw));
+        *io_h = (uint16_t)(nh < 8 && *io_h >= 8 ? 8 : (nh < 1 ? 1 : nh));
     }
 }
 
@@ -1626,7 +1629,9 @@ static bool decode_image_to_4bpp_impl(const uint8_t *encoded, size_t encoded_len
             JDEC jd;
             tjpgd_ctx_t ctx = { .src = encoded, .len = encoded_len, .pos = 0 };
             if (jd_prepare(&jd, tjpgd_in_func, work, (size_t)work_sz, &ctx) == JDR_OK &&
-                jd.width > 0 && jd.height > 0) {
+                jd.width > 0 && jd.height > 0 &&
+                jd.width <= PP_TJPGD_MAX_DIM && jd.height <= PP_TJPGD_MAX_DIM &&
+                (uint64_t)jd.width * (uint64_t)jd.height <= PP_TJPGD_MAX_PX) {
                 if (cover_crop) {
                     dst_w = max_w;
                     dst_h = max_h;
@@ -1836,7 +1841,7 @@ bool pp_image_decode_cover_file_4bpp(const char *file_path,
 }
 
 bool pp_image_overlay_png_file(pp_canvas_t *c, const char *png_path) {
-    if (!c || !png_path || !png_path[0]) return false;
+    if (!c || !c->fb || c->width == 0 || c->height == 0 || !png_path || !png_path[0]) return false;
     FILE *f = fopen(png_path, "rb");
     if (!f) return false;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
@@ -1855,10 +1860,11 @@ bool pp_image_overlay_png_file(pp_canvas_t *c, const char *png_path) {
     fclose(f);
 
     int sw = 0, sh = 0, comp = 0;
-    stbi_uc *rgba = stbi_load_from_memory(raw, (int)sz, &sw, &sh, &comp, 4);
+    // 2 通道灰+透明省 50% 内存 / 2-channel grey+alpha cuts overlay RAM in half.
+    stbi_uc *ga = stbi_load_from_memory(raw, (int)sz, &sw, &sh, &comp, 2);
     hal_psram_free(raw);
-    if (!rgba || sw <= 0 || sh <= 0) {
-        if (rgba) stbi_image_free(rgba);
+    if (!ga || sw <= 0 || sh <= 0) {
+        if (ga) stbi_image_free(ga);
         return false;
     }
 
@@ -1866,21 +1872,21 @@ bool pp_image_overlay_png_file(pp_canvas_t *c, const char *png_path) {
     compute_aspect_fit((uint16_t)sw, (uint16_t)sh, c->width, c->height, &dw, &dh);
     const int ox = ((int)c->width - (int)dw) / 2;
     const int oy = (int)c->height - (int)dh; // 贴底/居中自然融合 / Bottom-centered signature overlay
-    hal_display_mark_dirty((uint16_t)ox, (uint16_t)oy, dw, dh);
+    hal_display_mark_dirty((uint16_t)(ox < 0 ? 0 : ox), (uint16_t)(oy < 0 ? 0 : oy), dw, dh);
 
     for (uint16_t dy = 0; dy < dh; ++dy) {
         uint32_t sy = ((uint32_t)dy * (uint32_t)sh) / dh;
         for (uint16_t dx = 0; dx < dw; ++dx) {
             uint32_t sx = ((uint32_t)dx * (uint32_t)sw) / dw;
-            const uint8_t *p = &rgba[((size_t)sy * (size_t)sw + sx) * 4U];
-            uint32_t alpha = p[3];
+            const uint8_t *p = &ga[((size_t)sy * (size_t)sw + sx) * 2U];
+            uint32_t alpha = p[1];
             if (alpha < 16U) continue;
-            uint32_t fg4 = ((77U * p[0] + 150U * p[1] + 29U * p[2]) >> 12) & 0x0FU;
+            uint32_t fg4 = (p[0] >> 4) & 0x0FU;
             uint32_t bg4 = pp_canvas_get_pixel(c, ox + dx, oy + dy);
             uint32_t out4 = (fg4 * alpha + bg4 * (255U - alpha) + 127U) / 255U;
             pp_canvas_set_pixel(c, ox + dx, oy + dy, (uint8_t)out4);
         }
     }
-    stbi_image_free(rgba);
+    stbi_image_free(ga);
     return true;
 }

@@ -108,6 +108,9 @@ static sdmmc_card_t *init_raw_sdmmc_card(void) {
     esp_err_t err = sdmmc_card_init(&host, card);
     if (err != ESP_OK) {
         vTaskDelay(pdMS_TO_TICKS(150));
+        // 降频重试前清零 card 结构体，避免首次高速探测残留脏状态。
+        // Clear card struct before 20 MHz fallback retry to prevent stale state from failed 40 MHz init.
+        memset(card, 0, sizeof(*card));
         host.max_freq_khz = SDMMC_FREQ_DEFAULT;
         err = sdmmc_card_init(&host, card);
     }
@@ -126,13 +129,11 @@ bool pp_msc_impl_start(void) {
     read_pico_i2c_unlock();
     if (!sd_ok) return false;
 
-    // 1. 先同步卸载本地 FATFS 挂载，若后台探测仍在运行则等待完成，确保主机与 MCU 互斥访问扇区。
-    // 1. Sync & unmount local FATFS first (waiting if an async probe is in flight) for exclusive sector ownership.
+    // 1. 先同步卸载本地 FATFS 挂载（不持全局 I2C 锁以免阻塞触控），确保主机与 MCU 互斥访问扇区。
+    // 1. Sync & unmount local FATFS first (without holding the global I2C lock) for exclusive sector ownership.
     esp_err_t sync_err = ESP_ERR_NOT_FINISHED;
-    for (int attempt = 0; attempt < 40; ++attempt) {
-        read_pico_i2c_lock();
+    for (int attempt = 0; attempt < 200; ++attempt) {
         sync_err = read_pico_sd_sync();
-        read_pico_i2c_unlock();
         if (sync_err != ESP_ERR_NOT_FINISHED) break;
         vTaskDelay(pdMS_TO_TICKS(25));
     }

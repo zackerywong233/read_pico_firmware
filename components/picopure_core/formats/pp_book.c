@@ -18,6 +18,7 @@
 #include "pp_book.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,13 +82,13 @@ struct pp_book_doc {
     // 字节流窗口状态（TXT / MD / RTF）与内存窗口复用缓存
     pp_encoding_t    txt_enc;
     uint32_t         txt_bom_len;
-    int              rtf_uc_skip;      ///< RTF 头部声明的默认 \ucN 跳过字节数 / Default RTF \ucN skip count
     uint32_t         cur_byte_off;
     bool             stream_win_valid;
     uint32_t         stream_win_start;
     uint32_t         stream_win_end;
     bool             stream_win_unwrap;
     uint32_t         stream_win_pool_gen;
+    int              rtf_uc_skip;
 
     // ZIP / Spine 结构状态（EPUB / CBZ / FB2.ZIP）
     uint16_t         zip_count;
@@ -374,7 +375,9 @@ static bool epub_zip_find_eocd_window(FILE *fp, uint32_t file_size, size_t windo
         for (int i = (int)tail_sz - 22; i >= 0; --i) {
             if (le32(tail + i) == 0x06054B50U) {
                 uint16_t cmt_len = le16(tail + i + 20);
-                if ((size_t)i + 22U + cmt_len <= tail_sz) {
+                // 严格要求 EOCD 注释恰好结束于文件尾，杜绝伪签名误匹配。
+                // Require EOCD comment to terminate at exact EOF to prevent spoofed signature matches.
+                if ((size_t)i + 22U + cmt_len == tail_sz) {
                     *out_total  = le16(tail + i + 10);
                     *out_cd_sz  = le32(tail + i + 12);
                     *out_cd_off = le32(tail + i + 16);
@@ -424,11 +427,17 @@ static bool epub_zip_parse_cd(FILE *fp, uint32_t file_size,
     for (uint16_t i = 0; i < total && pos + 46 <= cd_sz; ++i) {
         if (le32(cd_buf + pos) != 0x02014B50U) break;
         uint16_t method = le16(cd_buf + pos + 10);
+        uint32_t csize  = le32(cd_buf + pos + 20);
+        uint32_t usize  = le32(cd_buf + pos + 24);
         uint16_t nlen   = le16(cd_buf + pos + 28);
         uint16_t elen   = le16(cd_buf + pos + 30);
         uint16_t clen   = le16(cd_buf + pos + 32);
+        uint32_t lhoff  = le32(cd_buf + pos + 42);
         if (pos + 46U + nlen + elen + clen > cd_sz) break;
-        if ((method == 0 || method == 8) && nlen > 0 && nlen < 512U) {
+        bool bounds_ok = (lhoff < file_size && file_size - lhoff >= 30U &&
+                          csize <= file_size - lhoff - 30U &&
+                          (method != 0 || csize == usize));
+        if ((method == 0 || method == 8) && nlen > 0 && nlen < 512U && bounds_ok) {
             valid_cnt++;
             names_bytes += (size_t)nlen + 1U;
         }
@@ -465,8 +474,10 @@ static bool epub_zip_parse_cd(FILE *fp, uint32_t file_size,
         uint32_t lhoff  = le32(cd_buf + pos + 42);
         if (pos + 46U + nlen + elen + clen > cd_sz) break;
 
-        if ((method == 0 || method == 8) && nlen > 0 && nlen < 512U &&
-            lhoff < 0x7FFFFFFFU && (uint64_t)lhoff + 30ULL <= (uint64_t)file_size) {
+        bool bounds_ok = (lhoff < file_size && file_size - lhoff >= 30U &&
+                          csize <= file_size - lhoff - 30U &&
+                          (method != 0 || csize == usize));
+        if ((method == 0 || method == 8) && nlen > 0 && nlen < 512U && bounds_ok) {
             epub_zip_entry_t *dst = &ents[actual++];
             dst->local_hdr_off = lhoff;
             dst->comp_size     = csize;
@@ -527,15 +538,17 @@ static bool epub_zip_extract_to(FILE *fp, const epub_zip_entry_t *ent,
                                 uint8_t *dst, size_t dst_cap, size_t *out_len) {
     if (!fp || !ent || !dst || ent->uncomp_size > dst_cap) return false;
     if ((ent->method != 0 && ent->method != 8) || ent->comp_size > 6U * 1024U * 1024U) return false;
+    if (ent->method == 0 && ent->comp_size != ent->uncomp_size) return false;
+    if ((uint64_t)ent->local_hdr_off > (uint64_t)LONG_MAX) return false;
     uint8_t lhdr[30];
     if (fseek(fp, (long)ent->local_hdr_off, SEEK_SET) != 0 || fread(lhdr, 1, 30, fp) != 30) return false;
     if (le32(lhdr) != 0x04034B50U) return false;
     uint64_t data_off64 = (uint64_t)ent->local_hdr_off + 30ULL + le16(lhdr + 26) + le16(lhdr + 28);
-    if (data_off64 > 0x7FFFFFFFULL) return false;
-    uint32_t data_off = (uint32_t)data_off64;
+    if (data_off64 > (uint64_t)LONG_MAX) return false;
+    long data_off = (long)data_off64;
 
     if (ent->method == 0) {
-        if (fseek(fp, (long)data_off, SEEK_SET) != 0 ||
+        if (fseek(fp, data_off, SEEK_SET) != 0 ||
             fread(dst, 1, ent->uncomp_size, fp) != ent->uncomp_size) return false;
         if (out_len) *out_len = ent->uncomp_size;
         return true;
@@ -544,7 +557,7 @@ static bool epub_zip_extract_to(FILE *fp, const epub_zip_entry_t *ent,
     uint8_t *comp = (uint8_t *)hal_psram_alloc(ent->comp_size ? ent->comp_size : 1U);
     if (!comp) return false;
     size_t actual = 0;
-    bool ok = (fseek(fp, (long)data_off, SEEK_SET) == 0 &&
+    bool ok = (fseek(fp, data_off, SEEK_SET) == 0 &&
                fread(comp, 1, ent->comp_size, fp) == ent->comp_size &&
                raw_inflate_buf(comp, ent->comp_size, dst, ent->uncomp_size, &actual));
     hal_psram_free(comp);
@@ -648,20 +661,9 @@ static void resolve_epub_rel_path(const char *base_file, const char *href, char 
 /* ---- XML / HTML 属性、实体与 Base64 辅助 / Markup & Base64 Helpers ---- */
 
 static bool xml_extract_attr(const char *tag, const char *attr_name, char *out, size_t cap) {
-    if (!out || cap == 0) return false;
     out[0] = '\0';
-    if (!tag || !attr_name || !attr_name[0]) return false;
     const size_t nlen = strlen(attr_name);
-    char in_quote = 0;
-    for (const char *p = tag; *p && *p != '>'; ++p) {
-        if (in_quote) {
-            if (*p == in_quote) in_quote = 0;
-            continue;
-        }
-        if (*p == '"' || *p == '\'') {
-            in_quote = *p;
-            continue;
-        }
+    for (const char *p = tag; *p; ++p) {
         if (strncasecmp(p, attr_name, nlen) != 0) continue;
         bool left_ok = (p == tag) || isspace((unsigned char)p[-1]) || p[-1] == ':';
         const char *eq = p + nlen;
@@ -671,17 +673,8 @@ static bool xml_extract_attr(const char *tag, const char *attr_name, char *out, 
             while (*eq == ' ' || *eq == '\t') eq++;
             char quote = (*eq == '"' || *eq == '\'') ? *eq++ : 0;
             size_t i = 0;
-            while (*eq &&
-                   ((quote && *eq != quote) ||
-                    (!quote && !isspace((unsigned char)*eq) && *eq != '>' && *eq != '/')) &&
+            while (*eq && ((quote && *eq != quote) || (!quote && !isspace((unsigned char)*eq) && *eq != '>')) &&
                    i + 1 < cap) {
-                if (*eq == '&') {
-                    if (strncmp(eq, "&amp;", 5) == 0)       { out[i++] = '&'; eq += 5; continue; }
-                    if (strncmp(eq, "&lt;", 4) == 0)        { out[i++] = '<'; eq += 4; continue; }
-                    if (strncmp(eq, "&gt;", 4) == 0)        { out[i++] = '>'; eq += 4; continue; }
-                    if (strncmp(eq, "&quot;", 6) == 0)      { out[i++] = '"'; eq += 6; continue; }
-                    if (strncmp(eq, "&apos;", 6) == 0)      { out[i++] = '\''; eq += 6; continue; }
-                }
                 out[i++] = *eq++;
             }
             out[i] = '\0';
@@ -756,43 +749,17 @@ static uint32_t decode_html_entity(const char **p, const char *end) {
     return '&';
 }
 
-static bool extract_xml_tag_text_bounded(const char *xml, const char *limit,
-                                         const char *open_pat, const char *close_pat,
-                                         char *out, size_t cap) {
+static bool extract_xml_tag_text(const char *xml, const char *open_pat, const char *close_pat,
+                                 char *out, size_t cap) {
     if (!out || cap == 0) return false;
     out[0] = '\0';
     if (!xml || !open_pat || !close_pat) return false;
-    size_t olen = strlen(open_pat);
-    size_t clen = strlen(close_pat);
-    if (olen == 0 || clen == 0) return false;
-
-    const char *p = xml;
-    const char *s = NULL;
-    while (*p && (!limit || p < limit)) {
-        if (strncasecmp(p, open_pat, olen) == 0) {
-            char next_c = p[olen];
-            if (next_c == '>' || next_c == '/' || isspace((unsigned char)next_c)) {
-                const char *gt = strchr(p + olen, '>');
-                if (!gt || (limit && gt >= limit)) return false;
-                if (gt > p && *(gt - 1) == '/') {
-                    p = gt + 1; // 跳过自闭合空标签 / Skip self-closing empty tag
-                    continue;
-                }
-                s = gt + 1;
-                break;
-            }
-        }
-        p++;
-    }
+    const char *s = strstr(xml, open_pat);
     if (!s) return false;
-
-    const char *e = NULL;
-    for (const char *q = s; *q && (!limit || q + clen <= limit); ++q) {
-        if (strncasecmp(q, close_pat, clen) == 0) {
-            e = q;
-            break;
-        }
-    }
+    s = strchr(s, '>');
+    if (!s) return false;
+    s++;
+    const char *e = strstr(s, close_pat);
     if (!e || e <= s) return false;
     size_t pos = 0;
     while (s < e && pos + 4 < cap) {
@@ -818,11 +785,6 @@ static bool extract_xml_tag_text_bounded(const char *xml, const char *limit,
     while (out[lead] && isspace((unsigned char)out[lead])) lead++;
     if (lead > 0) memmove(out, out + lead, pos - lead + 1);
     return out[0] != '\0';
-}
-
-static bool extract_xml_tag_text(const char *xml, const char *open_pat, const char *close_pat,
-                                 char *out, size_t cap) {
-    return extract_xml_tag_text_bounded(xml, NULL, open_pat, close_pat, out, cap);
 }
 
 static size_t base64_decode_buf(const char *src, size_t slen, uint8_t *dst, size_t dcap) {
@@ -855,13 +817,14 @@ static bool epub_probe_zip_image_dims(pp_book_doc_t *doc, uint16_t zip_idx,
                                       uint16_t *out_w, uint16_t *out_h) {
     if (zip_idx >= doc->zip_count) return false;
     const epub_zip_entry_t *ent = &doc->zip_entries[zip_idx];
+    if ((uint64_t)ent->local_hdr_off > (uint64_t)LONG_MAX) return false;
     uint8_t lhdr[30];
     if (fseek(doc->fp, (long)ent->local_hdr_off, SEEK_SET) != 0 ||
         fread(lhdr, 1, 30, doc->fp) != 30) return false;
     if (le32(lhdr) != 0x04034B50U) return false;
     uint64_t data_off64 = (uint64_t)ent->local_hdr_off + 30ULL + le16(lhdr + 26) + le16(lhdr + 28);
-    if (data_off64 > 0x7FFFFFFFULL) return false;
-    uint32_t data_off = (uint32_t)data_off64;
+    if (data_off64 > (uint64_t)LONG_MAX) return false;
+    long data_off = (long)data_off64;
 
     // 扫描前 8KB 以穿透 JPEG EXIF/ICC APP 头定位真实 SOF 尺寸。
     // Probe up to 8 KB so JPEGs with EXIF/ICC APP segments still report true SOF dimensions.
@@ -875,7 +838,7 @@ static bool epub_probe_zip_image_dims(pp_book_doc_t *doc, uint16_t zip_idx,
 
     if (ent->method == 0) {
         size_t rd = ent->uncomp_size < probe_cap ? ent->uncomp_size : probe_cap;
-        bool ok = (fseek(doc->fp, (long)data_off, SEEK_SET) == 0 &&
+        bool ok = (fseek(doc->fp, data_off, SEEK_SET) == 0 &&
                    fread(hdr_sample, 1, rd, doc->fp) == rd &&
                    pp_image_probe_header(hdr_sample, rd, out_w, out_h));
         hal_psram_free(hdr_sample);
@@ -894,7 +857,7 @@ static bool epub_probe_zip_image_dims(pp_book_doc_t *doc, uint16_t zip_idx,
         return true;
     }
     size_t to_read = ent->comp_size < comp_prefix_cap ? ent->comp_size : comp_prefix_cap;
-    if (fseek(doc->fp, (long)data_off, SEEK_SET) != 0 ||
+    if (fseek(doc->fp, data_off, SEEK_SET) != 0 ||
         fread(comp_prefix, 1, to_read, doc->fp) != to_read) {
         hal_psram_free(comp_prefix);
         hal_psram_free(hdr_sample);
@@ -938,24 +901,16 @@ static bool epub_probe_zip_image_dims(pp_book_doc_t *doc, uint16_t zip_idx,
     return true;
 }
 
-static int find_footnote_id(const pp_book_doc_t *doc, const char *target_id) {
-    if (!doc || !target_id || !target_id[0]) return -1;
+static int find_or_register_footnote_id(pp_book_doc_t *doc, const char *target_id) {
+    if (!target_id || !target_id[0]) return -1;
     const char *hash = strchr(target_id, '#');
     const char *clean_id = hash ? (hash + 1) : target_id;
     if (!clean_id[0]) return -1;
+
     for (uint8_t i = 0; i < doc->footnote_count; ++i) {
         if (strcmp(doc->footnotes[i].id, clean_id) == 0) return (int)i;
     }
-    return -1;
-}
-
-static int find_or_register_footnote_id(pp_book_doc_t *doc, const char *target_id) {
-    int existing = find_footnote_id(doc, target_id);
-    if (existing >= 0) return existing;
-    if (!doc || !target_id || !target_id[0]) return -1;
-    const char *hash = strchr(target_id, '#');
-    const char *clean_id = hash ? (hash + 1) : target_id;
-    if (!clean_id[0] || doc->footnote_count >= PP_BOOK_MAX_FOOTNOTES) return -1;
+    if (doc->footnote_count >= PP_BOOK_MAX_FOOTNOTES) return -1;
     uint8_t idx = doc->footnote_count++;
     memset(&doc->footnotes[idx], 0, sizeof(doc->footnotes[idx]));
     strncpy(doc->footnotes[idx].id, clean_id, sizeof(doc->footnotes[idx].id) - 1);
@@ -1043,7 +998,6 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
     size_t    fn_used  = 0;
 
     int  skip_depth    = 0;
-    int  quote_depth   = 0;
     bool in_svg        = false;
     bool in_figcaption = false;
     int32_t cap_owner_idx = -1;
@@ -1063,18 +1017,7 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
                 continue;
             }
             const char *gt = strchr(p, '>');
-            // 孤立 '<' 或纯文本中的数学比较（如 x < 5）当作普通字符输出，绝不截断整章。
-            // Treat unclosed '<' or plain-text comparisons (e.g. x < 5) as literal '<' instead of truncating.
-            bool looks_like_tag = (gt != NULL) &&
-                                  (p[1] == '/' || p[1] == '!' || p[1] == '?' || isalpha((unsigned char)p[1])) &&
-                                  (!preserve_plain_newlines || (size_t)(gt - p) < 256U);
-            if (!looks_like_tag) {
-                if (skip_depth == 0 && !in_figcaption) {
-                    cp_arena[cp_used++] = '<';
-                }
-                p++;
-                continue;
-            }
+            if (!gt) break;
             // 基于原始标签末端检测自闭合 '/>'，避免超长标签截断后漏判。
             // Check self-closing '/>' on the original tag slice before truncating into tag[].
             bool raw_self_close = (gt > p + 1 && *(gt - 1) == '/');
@@ -1094,10 +1037,9 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
                 low_name[k] = (char)tolower((unsigned char)tname[k]);
             }
 
-            // <script> / <style> 按 HTML5 raw-text 语义直接跳到配对结束标签，防止内部 '<' 卡死 skip_depth。
-            // Skip <script>/<style> as HTML5 raw text so embedded '<' operators never stick skip_depth.
-            if (!closing && !raw_self_close &&
-                (strcmp(low_name, "script") == 0 || strcmp(low_name, "style") == 0)) {
+            // 跳过 script/style 的 HTML5 raw-text 区域，避免内部比较符号被误判为标签。
+            // Skip script/style as HTML5 raw text so embedded comparison operators cannot be parsed as tags.
+            if (!closing && !raw_self_close && (strcmp(low_name, "script") == 0 || strcmp(low_name, "style") == 0)) {
                 const char *after_end = find_closing_raw_tag_ci(p, low_name);
                 if (!after_end) break;
                 p = after_end;
@@ -1107,8 +1049,8 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
             if (strcmp(low_name, "head") == 0 || strcmp(low_name, "style") == 0 ||
                 strcmp(low_name, "script") == 0 || strcmp(low_name, "aside") == 0 ||
                 strcmp(low_name, "description") == 0 || strcmp(low_name, "binary") == 0) {
-                // 使用嵌套深度计数，避免 <head><aside>...</aside><title>...</title></head> 提前退出跳过态。
-                // Track nested skip depth so closing an inner skipped tag does not exit <head> prematurely.
+                // 使用嵌套深度计数，避免 <head><style>...</style><title>...</title></head> 提前退出跳过态。
+                // Track nested skip depth so closing an inner <style> does not exit <head> prematurely.
                 if (!raw_self_close) {
                     if (!closing) skip_depth++;
                     else if (skip_depth > 0) skip_depth--;
@@ -1121,28 +1063,20 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
             if (strcmp(low_name, "figcaption") == 0) { if (!raw_self_close) in_figcaption = !closing; continue; }
 
             if (!closing && (strcmp(low_name, "img") == 0 || strcmp(low_name, "image") == 0)) {
-                if (active_fn_id >= 0) {
-                    uint32_t cur_rel = (uint32_t)(cp_used - blk_cp_start);
-                    if (cur_rel > active_fn_cp0 && (cur_rel - active_fn_cp0) < 24U && fn_used < fn_cap) {
-                        fn_arena[fn_used++] = (pp_inline_fn_t){
-                            .char_index  = active_fn_cp0,
-                            .char_len    = (uint8_t)(cur_rel - active_fn_cp0),
-                            .footnote_id = (uint8_t)active_fn_id,
-                        };
-                    }
-                    active_fn_id = -1;
-                }
                 if (cp_used > blk_cp_start) {
                     pp_rich_block_t *b = doc_push_block(doc);
                     if (b) {
+                        size_t fnc = fn_used - blk_fn_start;
+                        if (fnc > 255U) fnc = 255U;
                         b->kind         = cur_kind;
                         b->codepoints   = cp_arena + blk_cp_start;
                         b->cp_count     = (uint32_t)(cp_used - blk_cp_start);
                         b->fn_refs      = fn_arena + blk_fn_start;
-                        b->fn_ref_count = (uint8_t)(fn_used - blk_fn_start);
+                        b->fn_ref_count = (uint8_t)fnc;
                     }
                     blk_cp_start = cp_used;
                     blk_fn_start = fn_used;
+                    active_fn_id = -1;
                 }
 
                 char src[256] = { 0 };
@@ -1200,17 +1134,17 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
                     xml_extract_attr(tag, "class", cls, sizeof(cls));
                     if (strstr(etype, "note") || strstr(cls, "footnote") ||
                         strstr(cls, "duokan-footnote") || strchr(href, '#') != NULL) {
-                        int fid = find_footnote_id(doc, href);
+                        int fid = find_or_register_footnote_id(doc, href);
                         if (fid >= 0 && doc->footnotes[fid].text[0]) {
                             active_fn_id  = fid;
                             active_fn_cp0 = (uint16_t)(cp_used - blk_cp_start);
                         }
                     }
                 } else if (active_fn_id >= 0) {
-                    uint32_t cur_rel = (uint32_t)(cp_used - blk_cp_start);
-                    if (cur_rel > active_fn_cp0) {
-                        uint32_t len = cur_rel - active_fn_cp0;
-                        if (len > 0U && len < 24U && fn_used < fn_cap) {
+                    size_t blk_rel = cp_used - blk_cp_start;
+                    if (blk_rel > active_fn_cp0) {
+                        size_t len = blk_rel - active_fn_cp0;
+                        if (len > 0 && len < 24U && fn_used < fn_cap && (fn_used - blk_fn_start) < 255U) {
                             fn_arena[fn_used++] = (pp_inline_fn_t){
                                 .char_index  = active_fn_cp0,
                                 .char_len    = (uint8_t)len,
@@ -1230,28 +1164,20 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
             if (!closing && (strcmp(low_name, "hr") == 0 ||
                              strcmp(low_name, "empty-line") == 0 ||
                              strcmp(low_name, "mbp:pagebreak") == 0)) {
-                if (active_fn_id >= 0) {
-                    uint32_t cur_rel = (uint32_t)(cp_used - blk_cp_start);
-                    if (cur_rel > active_fn_cp0 && (cur_rel - active_fn_cp0) < 24U && fn_used < fn_cap) {
-                        fn_arena[fn_used++] = (pp_inline_fn_t){
-                            .char_index  = active_fn_cp0,
-                            .char_len    = (uint8_t)(cur_rel - active_fn_cp0),
-                            .footnote_id = (uint8_t)active_fn_id,
-                        };
-                    }
-                    active_fn_id = -1;
-                }
                 if (cp_used > blk_cp_start) {
                     pp_rich_block_t *b = doc_push_block(doc);
                     if (b) {
+                        size_t fnc = fn_used - blk_fn_start;
+                        if (fnc > 255U) fnc = 255U;
                         b->kind         = cur_kind;
                         b->codepoints   = cp_arena + blk_cp_start;
                         b->cp_count     = (uint32_t)(cp_used - blk_cp_start);
                         b->fn_refs      = fn_arena + blk_fn_start;
-                        b->fn_ref_count = (uint8_t)(fn_used - blk_fn_start);
+                        b->fn_ref_count = (uint8_t)fnc;
                     }
                     blk_cp_start = cp_used;
                     blk_fn_start = fn_used;
+                    active_fn_id = -1;
                 }
                 pp_rich_block_t *hb = doc_push_block(doc);
                 if (hb) {
@@ -1272,43 +1198,27 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
                                    strcmp(low_name, "text-author") == 0);
 
             if (is_heading_tag || is_quote_tag || is_para_tag) {
-                if (active_fn_id >= 0) {
-                    uint32_t cur_rel = (uint32_t)(cp_used - blk_cp_start);
-                    if (cur_rel > active_fn_cp0 && (cur_rel - active_fn_cp0) < 24U && fn_used < fn_cap) {
-                        fn_arena[fn_used++] = (pp_inline_fn_t){
-                            .char_index  = active_fn_cp0,
-                            .char_len    = (uint8_t)(cur_rel - active_fn_cp0),
-                            .footnote_id = (uint8_t)active_fn_id,
-                        };
-                    }
-                    active_fn_id = -1;
-                }
                 if (cp_used > blk_cp_start) {
                     pp_rich_block_t *b = doc_push_block(doc);
                     if (b) {
+                        size_t fnc = fn_used - blk_fn_start;
+                        if (fnc > 255U) fnc = 255U;
                         b->kind         = cur_kind;
                         b->codepoints   = cp_arena + blk_cp_start;
                         b->cp_count     = (uint32_t)(cp_used - blk_cp_start);
                         b->fn_refs      = fn_arena + blk_fn_start;
-                        b->fn_ref_count = (uint8_t)(fn_used - blk_fn_start);
+                        b->fn_ref_count = (uint8_t)fnc;
                     }
                     blk_cp_start = cp_used;
                     blk_fn_start = fn_used;
+                    active_fn_id = -1;
                 }
-                if (!raw_self_close) {
-                    if (!closing) {
-                        if (is_quote_tag) {
-                            quote_depth++;
-                            cur_kind = PP_BLK_QUOTE;
-                        } else if (is_heading_tag) {
-                            cur_kind = PP_BLK_HEADING;
-                        } else if (cur_kind == PP_BLK_HEADING) {
-                            cur_kind = (quote_depth > 0) ? PP_BLK_QUOTE : PP_BLK_PARAGRAPH;
-                        }
-                    } else {
-                        if (is_quote_tag && quote_depth > 0) quote_depth--;
-                        cur_kind = (quote_depth > 0) ? PP_BLK_QUOTE : PP_BLK_PARAGRAPH;
-                    }
+                if (!closing) {
+                    if (is_heading_tag) cur_kind = PP_BLK_HEADING;
+                    else if (is_quote_tag) cur_kind = PP_BLK_QUOTE;
+                    else if (cur_kind == PP_BLK_HEADING) cur_kind = PP_BLK_PARAGRAPH;
+                } else {
+                    cur_kind = PP_BLK_PARAGRAPH;
                 }
             }
             continue;
@@ -1354,16 +1264,20 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
         if (cp == '\r') continue;
         if (cp == '\n') {
             if (preserve_plain_newlines) {
-                active_fn_id = -1;
                 if (cp_used > blk_cp_start) {
                     pp_rich_block_t *b = doc_push_block(doc);
                     if (b) {
-                        b->kind       = cur_kind;
-                        b->codepoints = cp_arena + blk_cp_start;
-                        b->cp_count   = (uint32_t)(cp_used - blk_cp_start);
+                        size_t fnc = fn_used - blk_fn_start;
+                        if (fnc > 255U) fnc = 255U;
+                        b->kind         = cur_kind;
+                        b->codepoints   = cp_arena + blk_cp_start;
+                        b->cp_count     = (uint32_t)(cp_used - blk_cp_start);
+                        b->fn_refs      = fn_arena + blk_fn_start;
+                        b->fn_ref_count = (uint8_t)fnc;
                     }
                     blk_cp_start = cp_used;
                     blk_fn_start = fn_used;
+                    active_fn_id = -1;
                 }
                 continue;
             }
@@ -1383,11 +1297,13 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
     if (cp_used > blk_cp_start) {
         pp_rich_block_t *b = doc_push_block(doc);
         if (b) {
+            size_t fnc = fn_used - blk_fn_start;
+            if (fnc > 255U) fnc = 255U;
             b->kind         = cur_kind;
             b->codepoints   = cp_arena + blk_cp_start;
             b->cp_count     = (uint32_t)(cp_used - blk_cp_start);
             b->fn_refs      = fn_arena + blk_fn_start;
-            b->fn_ref_count = (uint8_t)(fn_used - blk_fn_start);
+            b->fn_ref_count = (uint8_t)fnc;
         }
     }
 
@@ -1424,20 +1340,8 @@ static bool epub_load_opf_xml(FILE *fp, const epub_zip_entry_t *ents, const char
     if (!epub_zip_extract_to(fp, &ents[c_idx], work_buf, work_cap - 1, &clen)) return false;
     work_buf[clen] = '\0';
 
-    const char *rf = (const char *)work_buf;
-    char raw_opf[PP_MAX_PATH] = { 0 };
-    bool got_opf = false;
-    while ((rf = strstr(rf, "<rootfile")) != NULL) {
-        if (rf[9] == ' ' || rf[9] == '\t' || rf[9] == '\r' || rf[9] == '\n') {
-            if (xml_extract_attr(rf, "full-path", raw_opf, sizeof(raw_opf)) && raw_opf[0]) {
-                got_opf = true;
-                break;
-            }
-        }
-        rf += 9;
-    }
-    if (!got_opf) return false;
-    resolve_epub_rel_path("", raw_opf, out_opf_path, opf_path_cap);
+    const char *rf = strstr((const char *)work_buf, "rootfile");
+    if (!rf || !xml_extract_attr(rf, "full-path", out_opf_path, opf_path_cap)) return false;
 
     int opf_zidx = epub_zip_find(ents, names, zcount, out_opf_path);
     if (opf_zidx < 0) return false;
@@ -1585,7 +1489,6 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
         if (opf_heap) hal_psram_free(opf_buf);
         return false;
     }
-    memset(items, 0, max_items * sizeof(opf_item_t));
     size_t n_items = 0;
     char ncx_href[192] = { 0 };
     char nav_href[192] = { 0 };
@@ -1629,7 +1532,6 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
                 items[n_items].zip_idx  = (zidx >= 0 && zidx < 32767) ? (int16_t)zidx : -1;
                 items[n_items].is_image = is_img;
                 strncpy(items[n_items].id, id, sizeof(items[n_items].id) - 1);
-                items[n_items].id[sizeof(items[n_items].id) - 1] = '\0';
                 n_items++;
 
                 if (contains_ci(media, "dtbncx")) {
@@ -1725,25 +1627,11 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
                                                           work, wcap, &nlen, &nheap) : NULL;
         if (nbuf) {
             const char *np = (const char *)nbuf;
-            while (*np && doc->chapter_count < PP_BOOK_MAX_CHAPTERS) {
-                const char *p_plain = strstr(np, "<navPoint");
-                const char *p_ns    = strstr(np, "<ncx:navPoint");
-                if (!p_plain && !p_ns) break;
-                bool use_ns = (p_ns && (!p_plain || p_ns < p_plain));
-                np = use_ns ? p_ns : p_plain;
-                size_t step_len = use_ns ? 13U : 9U;
-
-                const char *n1 = strstr(np + step_len, "<navPoint");
-                const char *n2 = strstr(np + step_len, "<ncx:navPoint");
-                const char *next_np = (n1 && n2) ? (n1 < n2 ? n1 : n2) : (n1 ? n1 : n2);
-
+            while ((np = strstr(np, "<navPoint")) != NULL && doc->chapter_count < PP_BOOK_MAX_CHAPTERS) {
                 char label[PP_MAX_NAME] = { 0 };
-                if (!extract_xml_tag_text_bounded(np, next_np, "<text", "</text>", label, sizeof(label))) {
-                    extract_xml_tag_text_bounded(np, next_np, "<ncx:text", "</ncx:text>", label, sizeof(label));
-                }
-                const char *c1 = strstr(np, "<content");
-                const char *c2 = strstr(np, "<ncx:content");
-                const char *c_tag = (c1 && c2) ? (c1 < c2 ? c1 : c2) : (c1 ? c1 : c2);
+                extract_xml_tag_text(np, "<text", "</text>", label, sizeof(label));
+                const char *c_tag = strstr(np, "<content");
+                const char *next_np = strstr(np + 9, "<navPoint");
                 if (c_tag && (!next_np || c_tag < next_np)) {
                     const char *ce = strchr(c_tag, '>');
                     if (ce) {
@@ -1775,14 +1663,14 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
                         }
                     }
                 }
-                np += step_len;
+                np += 9;
             }
             if (nheap) hal_psram_free(nbuf);
         }
     }
 
-    // EPUB 3 nav.xhtml 目录兜底（优先匹配 epub:type="toc" 且严格止于 </nav>，避免混入 landmarks/page-list）
-    // EPUB 3 nav.xhtml TOC fallback: prefer epub:type="toc" and bound strictly at </nav>.
+    // EPUB 3 nav.xhtml 目录兜底（部分纯 EPUB 3 书籍不带 toc.ncx）
+    // EPUB 3 nav.xhtml TOC fallback for EPUB 3 packages without toc.ncx.
     if (doc->chapter_count == 0 && nav_href[0]) {
         char nav_full[PP_MAX_PATH];
         resolve_epub_rel_path(opf_path, nav_href, nav_full, sizeof(nav_full));
@@ -1792,38 +1680,13 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
         uint8_t *nbuf = (nz >= 0) ? epub_extract_text_buf(doc->fp, &doc->zip_entries[nz],
                                                           work, wcap, &nlen, &nheap) : NULL;
         if (nbuf) {
-            const char *toc_start = NULL;
-            const char *first_nav = NULL;
-            const char *scan = (const char *)nbuf;
-            while ((scan = strstr(scan, "<nav")) != NULL) {
-                if (scan[4] != '>' && !isspace((unsigned char)scan[4])) { scan += 4; continue; }
-                if (!first_nav) first_nav = scan;
-                const char *gt = strchr(scan, '>');
-                if (!gt) break;
-                char ntag[256];
-                size_t nl = (size_t)(gt - scan + 1);
-                if (nl >= sizeof(ntag)) nl = sizeof(ntag) - 1;
-                memcpy(ntag, scan, nl);
-                ntag[nl] = '\0';
-                char ntype[64] = { 0 };
-                if ((xml_extract_attr(ntag, "epub:type", ntype, sizeof(ntype)) ||
-                     xml_extract_attr(ntag, "type", ntype, sizeof(ntype)) ||
-                     xml_extract_attr(ntag, "role", ntype, sizeof(ntype))) &&
-                    contains_ci(ntype, "toc")) {
-                    toc_start = scan;
-                    break;
-                }
-                scan = gt + 1;
-            }
-            const char *np = toc_start ? toc_start : (first_nav ? first_nav : (const char *)nbuf);
-            const char *nav_end = strstr(np, "</nav>");
-            while ((np = strstr(np, "<a")) != NULL &&
-                   (!nav_end || np < nav_end) &&
-                   doc->chapter_count < PP_BOOK_MAX_CHAPTERS) {
+            const char *np = strstr((const char *)nbuf, "<nav");
+            if (!np) np = (const char *)nbuf;
+            while ((np = strstr(np, "<a")) != NULL && doc->chapter_count < PP_BOOK_MAX_CHAPTERS) {
                 if (np[2] != ' ' && np[2] != '\t' && np[2] != '\r' && np[2] != '\n') { np += 2; continue; }
                 const char *gt = strchr(np, '>');
                 const char *ae = gt ? strstr(gt + 1, "</a>") : NULL;
-                if (!gt || !ae || (nav_end && ae > nav_end)) break;
+                if (!gt || !ae) break;
                 size_t tl = (size_t)(gt - np + 1);
                 char tag[384];
                 if (tl >= sizeof(tag)) tl = sizeof(tag) - 1;
@@ -1834,17 +1697,10 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
                     char target[PP_MAX_PATH];
                     resolve_epub_rel_path(nav_full, href, target, sizeof(target));
                     int tz = epub_zip_find(doc->zip_entries, doc->zip_names, doc->zip_count, target);
-                    int sp = -1;
-                    if (tz >= 0 && zip_to_spine) {
-                        sp = zip_to_spine[tz];
-                    } else if (tz >= 0) {
-                        for (uint16_t s = 0; s < doc->spine_count; ++s) {
-                            if ((int)doc->spine_zip_idx[s] == tz) { sp = (int)s; break; }
-                        }
-                    }
+                    int sp = (tz >= 0 && zip_to_spine) ? zip_to_spine[tz] : -1;
                     if (sp >= 0) {
                         char label[PP_MAX_NAME] = { 0 };
-                        extract_xml_tag_text_bounded(np, ae + 4, "<a", "</a>", label, sizeof(label));
+                        extract_xml_tag_text(np, "<a", "</a>", label, sizeof(label));
                         pp_chapter_entry_t *ce_out = &doc->chapters[doc->chapter_count++];
                         snprintf(ce_out->title, sizeof(ce_out->title), "%s", label[0] ? label : "章节");
                         ce_out->offset_or_spine = (uint32_t)sp;
@@ -1893,10 +1749,7 @@ static bool epub_load_spine(pp_book_doc_t *doc, uint16_t spine_idx) {
 
 static bool is_comic_image_name(const char *name) {
     if (!name || name[0] == '.' || strstr(name, "__MACOSX") != NULL) return false;
-    const char *slash = strrchr(name, '/');
-    const char *base  = slash ? (slash + 1) : name;
-    if (!base[0] || base[0] == '.') return false;
-    const char *ext = strrchr(base, '.');
+    const char *ext = strrchr(name, '.');
     if (!ext) return false;
     return strcasecmp(ext, ".jpg") == 0 || strcasecmp(ext, ".jpeg") == 0 ||
            strcasecmp(ext, ".png") == 0 || strcasecmp(ext, ".gif") == 0 ||
@@ -1906,9 +1759,28 @@ static bool is_comic_image_name(const char *name) {
 static int nat_strcasecmp(const char *a, const char *b) {
     while (*a && *b) {
         if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
-            unsigned long long va = strtoull(a, (char **)&a, 10);
-            unsigned long long vb = strtoull(b, (char **)&b, 10);
-            if (va != vb) return (va < vb) ? -1 : 1;
+            // 按数字串长度与字典序比较，避免 32 位平台 strtoul 截断溢出破坏自然序。
+            // Compare digit runs by significant length then lexicographically to avoid 32-bit strtoul overflow.
+            const char *a0 = a, *b0 = b;
+            while (*a == '0') a++;
+            while (*b == '0') b++;
+            const char *ae = a, *be = b;
+            while (isdigit((unsigned char)*ae)) ae++;
+            while (isdigit((unsigned char)*be)) be++;
+            size_t la = (size_t)(ae - a);
+            size_t lb = (size_t)(be - b);
+            if (la != lb) return (la < lb) ? -1 : 1;
+            if (la > 0) {
+                int cmp = memcmp(a, b, la);
+                if (cmp != 0) return cmp;
+            }
+            // 等值时保留前导零较少者在前以保证严格弱序。
+            // Tie-break equal numeric values by total digit run length for strict weak ordering.
+            size_t ra = (size_t)(ae - a0);
+            size_t rb = (size_t)(be - b0);
+            if (ra != rb) return (ra < rb) ? -1 : 1;
+            a = ae;
+            b = be;
         } else {
             int ca = tolower((unsigned char)*a++);
             int cb = tolower((unsigned char)*b++);
@@ -1975,36 +1847,21 @@ static bool cbz_load_spine(pp_book_doc_t *doc, uint16_t spine_idx) {
 
 /* ---- 3. FictionBook 2.0 (.fb2 / .fb2.zip) 流式引擎 ---- */
 
-// 加载完整 FB2 XML：优先复用静态 epub_inflate_pool，大于 384KB 时弹性借用临时 PSRAM（上限 3MB）。
-// Load full FB2 XML into static inflate pool when it fits, else bounded temporary PSRAM (up to 3MB).
-static uint8_t *fb2_load_full_xml_buf(pp_book_doc_t *doc, size_t *out_len, bool *out_heap) {
-    *out_heap = false;
-    uint8_t *pool = s_arenas->epub_inflate_pool;
-    size_t   pcap = s_arenas->epub_inflate_cap;
+static bool fb2_load_full_xml_into_pool(pp_book_doc_t *doc, size_t *out_len) {
+    uint8_t *buf = s_arenas->epub_inflate_pool;
+    size_t cap = s_arenas->epub_inflate_cap - 1;
     if (doc->fb2_is_zipped) {
-        return epub_extract_text_buf(doc->fp, &doc->zip_entries[doc->fb2_zip_entry],
-                                     pool, pcap, out_len, out_heap);
-    }
-    const size_t max_fb2 = 3U * 1024U * 1024U;
-    size_t rd = (doc->file_size < max_fb2) ? (size_t)doc->file_size : max_fb2;
-    uint8_t *dst = pool;
-    if (rd + 1U > pcap) {
-        dst = (uint8_t *)hal_psram_alloc(rd + 1U);
-        if (!dst) {
-            dst = pool;
-            rd  = pcap - 1U;
-        } else {
-            *out_heap = true;
+        if (!epub_zip_extract_to(doc->fp, &doc->zip_entries[doc->fb2_zip_entry], buf, cap, out_len)) {
+            return false;
         }
+        buf[*out_len] = '\0';
+        return true;
     }
-    if (fseek(doc->fp, 0, SEEK_SET) != 0 || fread(dst, 1, rd, doc->fp) != rd) {
-        if (*out_heap) hal_psram_free(dst);
-        *out_heap = false;
-        return NULL;
-    }
-    dst[rd] = '\0';
+    size_t rd = doc->file_size < cap ? doc->file_size : cap;
+    if (fseek(doc->fp, 0, SEEK_SET) != 0 || fread(buf, 1, rd, doc->fp) != rd) return false;
+    buf[rd] = '\0';
     *out_len = rd;
-    return dst;
+    return true;
 }
 
 static bool fb2_mount_structure(pp_book_doc_t *doc) {
@@ -2030,10 +1887,8 @@ static bool fb2_mount_structure(pp_book_doc_t *doc) {
     }
 
     size_t xlen = 0;
-    bool xheap = false;
-    uint8_t *xml_buf = fb2_load_full_xml_buf(doc, &xlen, &xheap);
-    if (!xml_buf) return false;
-    const char *xml = (const char *)xml_buf;
+    if (!fb2_load_full_xml_into_pool(doc, &xlen)) return false;
+    const char *xml = (const char *)s_arenas->epub_inflate_pool;
 
     char fn[32] = { 0 }, ln[32] = { 0 };
     extract_xml_tag_text(xml, "<first-name", "</first-name>", fn, sizeof(fn));
@@ -2148,35 +2003,14 @@ static bool fb2_mount_structure(pp_book_doc_t *doc) {
         }
     }
 
-    // 切分主 <body> 下的顶级 <section> 作为按章流式 Spine（跳过 <body name="notes">）
-    // Locate primary <body> (skipping <body name="notes">) and slice top-level <section> entries.
-    const char *main_body = NULL;
-    const char *bscan = xml;
-    while ((bscan = strstr(bscan, "<body")) != NULL) {
-        char next_c = bscan[5];
-        if (next_c != '>' && !isspace((unsigned char)next_c)) { bscan += 5; continue; }
-        const char *gt = strchr(bscan, '>');
-        if (!gt) break;
-        char btag[128];
-        size_t bl = (size_t)(gt - bscan + 1);
-        if (bl >= sizeof(btag)) bl = sizeof(btag) - 1;
-        memcpy(btag, bscan, bl);
-        btag[bl] = '\0';
-        char bname[32] = { 0 };
-        if (xml_extract_attr(btag, "name", bname, sizeof(bname)) && strcasecmp(bname, "notes") == 0) {
-            bscan = gt + 1;
-            continue;
-        }
-        main_body = bscan;
-        break;
-    }
+    // 切分主 <body> 下的顶级 <section> 作为按章流式 Spine
+    const char *main_body = strstr(xml, "<body");
     const char *main_end  = main_body ? strstr(main_body, "</body>") : NULL;
     if (!main_body || !main_end) {
         doc->sec_spans[0] = (slice_span_t){ 0, (uint32_t)xlen };
         doc->spine_count  = 1;
         strncpy(doc->chapters[0].title, doc->title, sizeof(doc->chapters[0].title) - 1);
         doc->chapter_count = 1;
-        if (xheap) hal_psram_free(xml_buf);
         return true;
     }
 
@@ -2234,51 +2068,33 @@ static bool fb2_mount_structure(pp_book_doc_t *doc) {
         doc->chapters[i].pct_mark = (uint8_t)(((uint32_t)doc->chapters[i].offset_or_spine * 100U) /
                                               doc->spine_count);
     }
-    if (xheap) hal_psram_free(xml_buf);
     return true;
 }
 
 static bool fb2_load_spine(pp_book_doc_t *doc, uint16_t spine_idx) {
+    uint8_t *pool = s_arenas->epub_inflate_pool;
+    size_t cap = s_arenas->epub_inflate_cap - 1U;
     slice_span_t sp = doc->sec_spans[spine_idx];
-    // 未压缩 .fb2 直接按章节偏移切片读取，无需每次翻章全量重载整个文件。
-    // For uncompressed .fb2, read only the active <section> slice directly from doc->fp.
     if (!doc->fb2_is_zipped) {
+        // 非压缩 .fb2 直接按切片偏移 fseek+fread，避免每切一章重复读入整本 XML。
+        // Uncompressed .fb2 reads only the target section slice directly instead of reloading the whole file.
         if (sp.off >= doc->file_size) return false;
-        size_t len = (sp.off + sp.len <= doc->file_size) ? sp.len : (doc->file_size - sp.off);
-        uint8_t *pool = s_arenas->epub_inflate_pool;
-        size_t   pcap = s_arenas->epub_inflate_cap;
-        bool heap = false;
-        uint8_t *buf = pool;
-        if (len + 1U > pcap) {
-            if (len > 3U * 1024U * 1024U) len = 3U * 1024U * 1024U;
-            buf = (uint8_t *)hal_psram_alloc(len + 1U);
-            if (!buf) return false;
-            heap = true;
-        }
-        bool rd_ok = (fseek(doc->fp, (long)sp.off, SEEK_SET) == 0 && fread(buf, 1, len, doc->fp) == len);
-        if (!rd_ok) {
-            if (heap) hal_psram_free(buf);
+        size_t avail = (size_t)(doc->file_size - sp.off);
+        size_t len = sp.len < avail ? sp.len : avail;
+        if (len > cap) len = cap;
+        if (fseek(doc->fp, (long)sp.off, SEEK_SET) != 0 || fread(pool, 1, len, doc->fp) != len) {
             return false;
         }
-        buf[len] = '\0';
-        bool ok = parse_markup_into_blocks(doc, (const char *)buf, NULL, false);
-        if (heap) hal_psram_free(buf);
-        return ok;
+        pool[len] = '\0';
+        return parse_markup_into_blocks(doc, (const char *)pool, NULL, false);
     }
     size_t xlen = 0;
-    bool xheap = false;
-    uint8_t *xml_buf = fb2_load_full_xml_buf(doc, &xlen, &xheap);
-    if (!xml_buf) return false;
-    if (sp.off >= xlen) {
-        if (xheap) hal_psram_free(xml_buf);
-        return false;
-    }
+    if (!fb2_load_full_xml_into_pool(doc, &xlen)) return false;
+    if (sp.off >= xlen) return false;
     size_t len = (sp.off + sp.len <= xlen) ? sp.len : (xlen - sp.off);
-    memmove(xml_buf, xml_buf + sp.off, len);
-    xml_buf[len] = '\0';
-    bool ok = parse_markup_into_blocks(doc, (const char *)xml_buf, NULL, false);
-    if (xheap) hal_psram_free(xml_buf);
-    return ok;
+    memmove(pool, pool + sp.off, len);
+    pool[len] = '\0';
+    return parse_markup_into_blocks(doc, (const char *)pool, NULL, false);
 }
 
 /* ---- 4. PalmDOC / Mobipocket (.mobi / .azw / .prc 无 DRM) 流式引擎 ---- */
@@ -2349,6 +2165,10 @@ static bool mobi_parse_header_internal(FILE *fp, uint32_t file_size,
         uint8_t ent[8];
         if (fread(ent, 1, 8, fp) != 8) { hal_psram_free(offs); return false; }
         offs[i] = be32(ent);
+        if (offs[i] > file_size || (i > 0 && offs[i] < offs[i - 1])) {
+            hal_psram_free(offs);
+            return false;
+        }
     }
     offs[nrecs] = file_size;
     if (offs[0] >= offs[1] || offs[1] > file_size) { hal_psram_free(offs); return false; }
@@ -2462,9 +2282,12 @@ static bool mobi_load_spine(pp_book_doc_t *doc, uint16_t spine_idx) {
             fread(comp_rec, 1, clen, doc->fp) != clen) break;
         clen = mobi_trim_trailing_extra(comp_rec, clen, doc->mobi_extra_flags);
         if (doc->mobi_compression == 1) {
-            if (clen > half_cap - raw_used) clen = half_cap - raw_used;
-            memcpy(raw_out + raw_used, comp_rec, clen);
-            raw_used += clen;
+            size_t avail = (raw_used < half_cap) ? (half_cap - raw_used) : 0U;
+            size_t cp_len = clen < avail ? clen : avail;
+            if (cp_len > 0) {
+                memcpy(raw_out + raw_used, comp_rec, cp_len);
+                raw_used += cp_len;
+            }
         } else {
             raw_used += palmdoc_lz77_decompress(comp_rec, clen, raw_out + raw_used, half_cap - raw_used);
         }
@@ -2520,26 +2343,7 @@ static uint32_t align_offset_to_encoding(pp_book_doc_t *doc, uint32_t target) {
             size_t got = fread(probe, 1, sizeof(probe), doc->fp);
             size_t skip = 0;
             while (skip < got && skip < 3U && (probe[skip] & 0xC0U) == 0x80U) skip++;
-            if (skip > 0U) {
-                if (target + (uint32_t)skip < doc->file_size) {
-                    target += (uint32_t)skip;
-                } else {
-                    // 落在文件末尾最后一个多字节 UTF-8 字符的续字节上时回退至其首字节。
-                    // Step backward to the lead byte when target falls inside the final UTF-8 char at EOF.
-                    uint32_t back = (target - doc->txt_bom_len > 3U) ? (target - 3U) : doc->txt_bom_len;
-                    uint8_t bbuf[4] = { 0 };
-                    size_t blen = (size_t)(target - back);
-                    if (blen > 0 && fseek(doc->fp, (long)back, SEEK_SET) == 0 &&
-                        fread(bbuf, 1, blen, doc->fp) == blen) {
-                        for (size_t k = blen; k > 0; --k) {
-                            if ((bbuf[k - 1] & 0xC0U) != 0x80U) {
-                                target = back + (uint32_t)(k - 1);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            if (target + (uint32_t)skip < doc->file_size) target += (uint32_t)skip;
         }
         return target;
     }
@@ -2564,49 +2368,36 @@ static uint32_t align_offset_to_encoding(pp_book_doc_t *doc, uint32_t target) {
     }
 
     if (doc->txt_enc == PP_ENC_GB18030 && target > doc->txt_bom_len) {
-        // 迭代向前搜索直到找到安全单字节锚点（<0x30 绝不是 GB18030 续字节）或抵达 txt_bom_len，
-        // 杜绝超 256B 长中文段落在未对齐字节起解导致 50% 概率整段乱码。
-        // Iteratively scan backward for a guaranteed <0x30 sync byte (or txt_bom_len) before forward-decoding
-        // so long >256B CJK paragraphs never misalign onto a GBK trail byte.
-        uint32_t sync_off = doc->txt_bom_len;
-        uint32_t scan_end = target;
-        uint8_t sbuf[512];
-        bool found_sync = false;
-        while (scan_end > doc->txt_bom_len && !found_sync) {
-            uint32_t scan_start = (scan_end - doc->txt_bom_len > sizeof(sbuf))
-                ? (scan_end - (uint32_t)sizeof(sbuf))
-                : doc->txt_bom_len;
-            size_t len = (size_t)(scan_end - scan_start);
-            if (fseek(doc->fp, (long)scan_start, SEEK_SET) != 0 || fread(sbuf, 1, len, doc->fp) != len) {
-                break;
-            }
-            for (size_t i = len; i > 0; --i) {
-                if (sbuf[i - 1] < 0x30U) {
-                    sync_off = scan_start + (uint32_t)i;
-                    found_sync = true;
-                    break;
+        // 回退至前一小段中的安全同步字节（<0x30 绝不是 GB18030 续字节）再前向解码重同步。
+        // Resync GB18030 from a guaranteed single-byte anchor (<0x30) within a 256B lookback window.
+        uint32_t base = (target - doc->txt_bom_len > 256U) ? (target - 256U) : doc->txt_bom_len;
+        size_t to_rd = (size_t)(doc->file_size - base);
+        if (to_rd > 264U) to_rd = 264U;
+        uint8_t win[264];
+        if (fseek(doc->fp, (long)base, SEEK_SET) == 0) {
+            size_t got = fread(win, 1, to_rd, doc->fp);
+            size_t rel_target = (size_t)(target - base);
+            if (rel_target < got) {
+                size_t sync = 0;
+                if (base > doc->txt_bom_len) {
+                    for (size_t i = rel_target; i > 0; --i) {
+                        if (win[i - 1] < 0x30U) {
+                            sync = i;
+                            break;
+                        }
+                    }
+                }
+                size_t pos = sync;
+                while (pos < rel_target && pos < got) {
+                    size_t before = pos;
+                    (void)pp_encoding_next_cp(PP_ENC_GB18030, win, got, &pos);
+                    if (pos <= before) pos = before + 1U;
+                }
+                if (base + (uint32_t)pos < doc->file_size) {
+                    target = base + (uint32_t)pos;
                 }
             }
-            scan_end = scan_start;
         }
-        uint32_t cur = sync_off;
-        while (cur < target && cur < doc->file_size) {
-            size_t to_rd = (size_t)(doc->file_size - cur);
-            if (to_rd > sizeof(sbuf)) to_rd = sizeof(sbuf);
-            if (fseek(doc->fp, (long)cur, SEEK_SET) != 0) break;
-            size_t got = fread(sbuf, 1, to_rd, doc->fp);
-            if (got == 0) break;
-            size_t safe_end = (cur + (uint32_t)got < doc->file_size && got > 4U) ? (got - 4U) : got;
-            size_t pos = 0;
-            while (pos < safe_end && cur + (uint32_t)pos < target) {
-                size_t before = pos;
-                (void)pp_encoding_next_cp(PP_ENC_GB18030, sbuf, got, &pos);
-                if (pos <= before) pos = before + 1U;
-            }
-            if (pos == 0) break;
-            cur += (uint32_t)pos;
-        }
-        if (cur < doc->file_size) target = cur;
         return target;
     }
     return target;
@@ -2816,25 +2607,33 @@ static void stream_scan_chapters(pp_book_doc_t *doc) {
         }
     }
 
-    const uint32_t scan_limit = doc->file_size > 4U * 1024U * 1024U ? 4U * 1024U * 1024U : doc->file_size;
+    const uint32_t scan_limit = doc->file_size > 16U * 1024U * 1024U ? 16U * 1024U * 1024U : doc->file_size;
     uint8_t *chunk = s_arenas ? s_arenas->epub_inflate_pool : NULL;
     const size_t chunk_cap = 32768U;
     if (!chunk || s_arenas->epub_inflate_cap < chunk_cap) return;
 
     uint32_t file_pos = doc->txt_bom_len;
+    if (fseek(doc->fp, (long)file_pos, SEEK_SET) != 0) return;
     bool at_line_start = true;
-    bool in_md_fence   = false;
+    bool in_md_fence = false;
     uint32_t line_byte_off = file_pos;
     uint32_t line_cps[64];
     size_t line_len = 0;
+    size_t carry = 0;
+    uint32_t read_cursor = file_pos;
 
-    while (file_pos < scan_limit && doc->chapter_count < PP_BOOK_MAX_CHAPTERS) {
-        size_t to_rd = (scan_limit - file_pos) > chunk_cap ? chunk_cap : (scan_limit - file_pos);
-        if (fseek(doc->fp, (long)file_pos, SEEK_SET) != 0) break;
-        size_t got = fread(chunk, 1, to_rd, doc->fp);
+    while ((read_cursor < scan_limit || carry > 0) && doc->chapter_count < PP_BOOK_MAX_CHAPTERS) {
+        size_t space = chunk_cap - carry;
+        size_t rem   = (read_cursor < scan_limit) ? (size_t)(scan_limit - read_cursor) : 0U;
+        size_t to_rd = rem > space ? space : rem;
+        size_t got_new = (to_rd > 0) ? fread(chunk + carry, 1, to_rd, doc->fp) : 0U;
+        read_cursor += (uint32_t)got_new;
+        size_t got = carry + got_new;
         if (got == 0) break;
 
-        size_t safe_end = (file_pos + got < scan_limit && got > 8) ? (got - 4) : got;
+        uint32_t buf_base_off = read_cursor - (uint32_t)got;
+        bool at_eof = (read_cursor >= scan_limit || got_new == 0);
+        size_t safe_end = (!at_eof && got > 8U) ? (got - 4U) : got;
         size_t pos = 0;
         while (pos < safe_end) {
             size_t before = pos;
@@ -2843,45 +2642,49 @@ static void stream_scan_chapters(pp_book_doc_t *doc) {
             if (cp == '\n') {
                 size_t trim_i = 0;
                 while (trim_i < line_len && (line_cps[trim_i] == ' ' || line_cps[trim_i] == '\t')) trim_i++;
-                if (doc->fmt == PP_FMT_MD && trim_i + 2 < line_len &&
-                    line_cps[trim_i] == '`' && line_cps[trim_i + 1] == '`' && line_cps[trim_i + 2] == '`') {
+                bool fence_line = doc->fmt == PP_FMT_MD && trim_i + 2 < line_len &&
+                    line_cps[trim_i] == '`' && line_cps[trim_i + 1] == '`' && line_cps[trim_i + 2] == '`';
+                size_t title_k = 0;
+                bool is_chap = false;
+                if (fence_line) {
                     in_md_fence = !in_md_fence;
-                } else if (!in_md_fence) {
-                    size_t title_k = 0;
-                    bool is_chap = false;
-                    if (doc->fmt == PP_FMT_MD && match_md_heading(line_cps, line_len, &title_k)) {
-                        is_chap = true;
-                    } else if (line_len > 0 && line_len <= 40 && match_chinese_chapter_heading(line_cps, line_len)) {
-                        while (title_k < line_len && (line_cps[title_k] == ' ' || line_cps[title_k] == 0x3000U)) title_k++;
-                        is_chap = true;
+                } else if (!in_md_fence && doc->fmt == PP_FMT_MD && match_md_heading(line_cps, line_len, &title_k)) {
+                    is_chap = true;
+                } else if (!in_md_fence && line_len > 0 && line_len <= 40 && match_chinese_chapter_heading(line_cps, line_len)) {
+                    while (title_k < line_len && (line_cps[title_k] == ' ' || line_cps[title_k] == 0x3000U)) title_k++;
+                    is_chap = true;
+                }
+                if (is_chap) {
+                    pp_chapter_entry_t *ce = &doc->chapters[doc->chapter_count++];
+                    size_t up = 0;
+                    for (size_t k = title_k; k < line_len && up + 5 < sizeof(ce->title); ++k) {
+                        char tmp[4];
+                        size_t n = pp_utf8_encode(line_cps[k], tmp);
+                        memcpy(ce->title + up, tmp, n);
+                        up += n;
                     }
-                    if (is_chap) {
-                        pp_chapter_entry_t *ce = &doc->chapters[doc->chapter_count++];
-                        size_t up = 0;
-                        for (size_t k = title_k; k < line_len && up + 5 < sizeof(ce->title); ++k) {
-                            char tmp[4];
-                            size_t n = pp_utf8_encode(line_cps[k], tmp);
-                            memcpy(ce->title + up, tmp, n);
-                            up += n;
-                        }
-                        ce->title[up] = '\0';
-                        ce->offset_or_spine = line_byte_off;
-                        ce->pct_mark = doc->file_size > 0
-                            ? (uint8_t)(((uint64_t)line_byte_off * 100ULL) / doc->file_size) : 0;
-                        if (doc->chapter_count >= PP_BOOK_MAX_CHAPTERS) break;
-                    }
+                    ce->title[up] = '\0';
+                    ce->offset_or_spine = line_byte_off;
+                    ce->pct_mark = doc->file_size > 0
+                        ? (uint8_t)(((uint64_t)line_byte_off * 100ULL) / doc->file_size) : 0;
+                    if (doc->chapter_count >= PP_BOOK_MAX_CHAPTERS) break;
                 }
                 line_len = 0;
                 at_line_start = true;
                 continue;
             }
             if (at_line_start) {
-                line_byte_off = file_pos + (uint32_t)before;
+                line_byte_off = buf_base_off + (uint32_t)before;
                 at_line_start = false;
             }
             if (line_len < 60) line_cps[line_len++] = cp;
         }
-        file_pos += (uint32_t)pos;
+        carry = (pos < got) ? (got - pos) : 0U;
+        if (carry > 0 && !at_eof) {
+            memmove(chunk, chunk + pos, carry);
+        } else {
+            carry = 0;
+        }
     }
 
     if (doc->chapter_count == 0) {
@@ -3018,14 +2821,17 @@ static bool txt_load_window_blocks(pp_book_doc_t *doc, uint32_t start_byte, bool
 static size_t strip_md_inline(uint32_t *cps, uint32_t *offs, size_t len) {
     size_t w = 0;
     for (size_t i = 0; i < len; ) {
-        // 图片 ![alt](url) -> [图: alt]
+        // 图片 ![alt](url) -> [图: alt]（前瞻限制 256 码点，避免未闭合括号退化为 O(N^2)）
+        // Image ![alt](url) with 256-codepoint lookahead cap to avoid O(N^2) on unclosed brackets.
         if (cps[i] == '!' && i + 1 < len && cps[i + 1] == '[') {
+            size_t rb_lim = (i + 2 + 256U < len) ? (i + 2 + 256U) : len;
             size_t rb = i + 2;
-            while (rb < len && cps[rb] != ']') rb++;
-            if (rb + 1 < len && cps[rb + 1] == '(') {
+            while (rb < rb_lim && cps[rb] != ']') rb++;
+            if (rb < rb_lim && rb + 1 < len && cps[rb + 1] == '(') {
+                size_t rp_lim = (rb + 2 + 256U < len) ? (rb + 2 + 256U) : len;
                 size_t rp = rb + 2;
-                while (rp < len && cps[rp] != ')') rp++;
-                if (rp < len) {
+                while (rp < rp_lim && cps[rp] != ')') rp++;
+                if (rp < rp_lim) {
                     cps[w] = 0x3010U; offs[w++] = offs[i]; // 【
                     for (size_t k = i + 2; k < rb; ++k) { cps[w] = cps[k]; offs[w++] = offs[k]; }
                     cps[w] = 0x3011U; offs[w++] = offs[rp]; // 】
@@ -3036,12 +2842,14 @@ static size_t strip_md_inline(uint32_t *cps, uint32_t *offs, size_t len) {
         }
         // 链接 [text](url) -> text
         if (cps[i] == '[') {
+            size_t rb_lim = (i + 1 + 256U < len) ? (i + 1 + 256U) : len;
             size_t rb = i + 1;
-            while (rb < len && cps[rb] != ']') rb++;
-            if (rb + 1 < len && cps[rb + 1] == '(') {
+            while (rb < rb_lim && cps[rb] != ']') rb++;
+            if (rb < rb_lim && rb + 1 < len && cps[rb + 1] == '(') {
+                size_t rp_lim = (rb + 2 + 256U < len) ? (rb + 2 + 256U) : len;
                 size_t rp = rb + 2;
-                while (rp < len && cps[rp] != ')') rp++;
-                if (rp < len) {
+                while (rp < rp_lim && cps[rp] != ')') rp++;
+                if (rp < rp_lim) {
                     for (size_t k = i + 1; k < rb; ++k) { cps[w] = cps[k]; offs[w++] = offs[k]; }
                     i = rp + 1;
                     continue;
@@ -3188,35 +2996,34 @@ static bool rtf_match_kw(const uint8_t *raw, size_t p, size_t got, const char *k
 static bool rtf_load_window_blocks(pp_book_doc_t *doc, uint32_t start_byte) {
     if (!doc || !s_arenas || start_byte >= doc->file_size) return false;
     if (!ensure_doc_fp(doc)) return false;
-    const size_t raw_cap = 16384U;
+    size_t raw_cap = 16384U;
+    if (raw_cap > s_arenas->epub_inflate_cap) raw_cap = s_arenas->epub_inflate_cap;
     uint8_t *raw = s_arenas->epub_inflate_pool;
 
+    size_t half_u32 = s_arenas->chapter_text_cap / (2U * sizeof(uint32_t));
+    if (half_u32 < 256U || raw_cap < 256U) return false;
     uint32_t *cp_buf  = (uint32_t *)s_arenas->chapter_text_pool;
-    uint32_t *off_buf = cp_buf + 8192U;
-    const size_t max_cps = 8000U;
+    uint32_t *off_buf = cp_buf + half_u32;
+    size_t max_cps = 8000U;
+    if (max_cps > half_u32 - 32U) max_cps = half_u32 - 32U;
 
-    // 外层迭代循环跨 16KB 分块保留 brace_depth / skip_depth / uc_skip（初值来自头部预扫的 rtf_uc_skip），
-    // 并在非 EOF 分块末尾预留 32B 安全边界防止转义控制字被跨块截断。
-    // Preserve brace_depth/skip_depth/uc_skip (seeded from header rtf_uc_skip) and keep a 32B boundary guard.
+    // 外层迭代循环跨 16KB 分块保留 brace_depth / skip_depth / uc_skip，并限制单次最多扫描 512KB 防止超大 \pict 卡死。
+    // Outer loop preserves brace_depth/skip_depth/uc_skip across chunks with a 512 KB per-call scan cap.
     int brace_depth = 0, skip_depth = -1;
     int uc_skip = (doc->rtf_uc_skip >= 0 && doc->rtf_uc_skip <= 4) ? doc->rtf_uc_skip : 1;
     uint32_t cur_start = start_byte;
+    uint32_t scan_budget = 512U * 1024U;
     uint32_t final_win_end = start_byte;
     doc->block_count = 0;
 
-    while (cur_start < doc->file_size) {
+    while (cur_start < doc->file_size && (cur_start - start_byte) < scan_budget) {
         size_t to_rd = (doc->file_size - cur_start) > raw_cap ? raw_cap : (doc->file_size - cur_start);
         if (fseek(doc->fp, (long)cur_start, SEEK_SET) != 0) return false;
         size_t got = fread(raw, 1, to_rd, doc->fp);
         if (got == 0) break;
-        const bool is_eof_chunk = (cur_start + (uint32_t)got >= doc->file_size);
-        const size_t safe_end   = (!is_eof_chunk && got > 32U) ? (got - 32U) : got;
 
         size_t n_cps = 0, p = 0;
         while (p < got && n_cps + 4 < max_cps) {
-            if (!is_eof_chunk && p >= safe_end && p > 0U && (raw[p] == '\\' || raw[p] == '{')) {
-                break; // 留给下一块从完整控制字/分组起点解析 / Defer token spanning chunk boundary
-            }
             size_t b0 = p;
             uint8_t c = raw[p++];
             if (c == '{') {
@@ -3279,6 +3086,17 @@ static bool rtf_load_window_blocks(pp_book_doc_t *doc, uint32_t start_byte) {
                     }
                     continue;
                 }
+                // 非字母单字符控制符（如 \~ \_ \- \*）消费 1 字节，避免无进展或错位解析。
+                // Consume 1-byte non-alpha RTF control symbols (\~, \_, \-, \*) cleanly.
+                if (!isalpha((unsigned char)nc)) {
+                    if (nc == '~') {
+                        cp_buf[n_cps] = 0x00A0U; off_buf[n_cps++] = cur_start + (uint32_t)b0;
+                    } else if (nc == '_') {
+                        cp_buf[n_cps] = '-'; off_buf[n_cps++] = cur_start + (uint32_t)b0;
+                    }
+                    p++;
+                    continue;
+                }
                 // 完整消费超长控制字字母，并对数值参数上限钳位防止有符号 int 溢出 UB。
                 // Consume arbitrarily long control words and clamp numeric params against signed int overflow.
                 char word[24] = { 0 };
@@ -3309,6 +3127,7 @@ static bool rtf_load_window_blocks(pp_book_doc_t *doc, uint32_t start_byte) {
                     cp_buf[n_cps] = ' '; off_buf[n_cps++] = cur_start + (uint32_t)b0;
                 } else if (strcmp(word, "uc") == 0 && has_num && val64 >= 0 && val64 <= 4) {
                     uc_skip = (int)val64;
+                    doc->rtf_uc_skip = uc_skip;
                 } else if (strcmp(word, "u") == 0 && has_num) {
                     int64_t raw_cp = (val64 < 0) ? (val64 + 65536LL) : val64;
                     uint32_t ucp = 0xFFFDU;
@@ -3573,6 +3392,7 @@ pp_book_doc_t *pp_book_open(const char *path, const pp_config_t *cfg,
     pp_book_doc_t *doc = (pp_book_doc_t *)hal_psram_alloc(sizeof(pp_book_doc_t));
     if (!doc) { fclose(fp); return NULL; }
     memset(doc, 0, sizeof(*doc));
+    doc->rtf_uc_skip = 1;
     doc->fp                = fp;
     doc->file_size         = (uint32_t)fsz;
     doc->cover_zip_idx     = -1;
@@ -3633,25 +3453,6 @@ pp_book_doc_t *pp_book_open(const char *path, const pp_config_t *cfg,
         if (fseek(doc->fp, 0, SEEK_SET) == 0) slen = fread(sample, 1, sample_cap, doc->fp);
         size_t bom = 0;
         doc->txt_enc     = (doc->fmt == PP_FMT_RTF) ? PP_ENC_UTF8 : pp_encoding_detect(sample, slen, &bom);
-        doc->rtf_uc_skip = 1;
-        if (doc->fmt == PP_FMT_RTF && slen > 4U) {
-            // 预扫 RTF 头部顶层 \ucN（如 Word/WPS 中文 RTF 常见 \uc2），防止翻页滑窗重载丢失跳过计数。
-            // Pre-scan RTF header for default \ucN (e.g. \uc2 in CJK RTF) so sliding-window reloads keep it.
-            int depth = 0;
-            for (size_t i = 0; i + 3 < slen; ++i) {
-                if (sample[i] == '\\' && (sample[i + 1] == '\\' || sample[i + 1] == '{' || sample[i + 1] == '}')) {
-                    i++;
-                    continue;
-                }
-                if (sample[i] == '{') { depth++; continue; }
-                if (sample[i] == '}') { if (depth > 0) depth--; continue; }
-                if (depth <= 1 && sample[i] == '\\' && sample[i + 1] == 'u' && sample[i + 2] == 'c' &&
-                    isdigit((unsigned char)sample[i + 3])) {
-                    int v = sample[i + 3] - '0';
-                    if (v >= 0 && v <= 4) doc->rtf_uc_skip = v;
-                }
-            }
-        }
         hal_psram_free(sample);
         doc->txt_bom_len = (uint32_t)bom;
         if (doc->fmt == PP_FMT_MD) {
@@ -3767,46 +3568,6 @@ static bool ensure_stream_window_at(pp_book_doc_t *doc, uint32_t byte_off, const
                                     uint16_t *out_blk, uint32_t *out_cp) {
     if (locate_in_cached_stream_window(doc, byte_off, cfg, out_blk, out_cp)) {
         return true;
-    }
-    // TXT / MD 滑窗重载若恰好落在段落中间，向前搜索至本段段首换行符再装窗，
-    // 保证定位落在该段的 c_idx > 0，彻底消除每 ~26KB 页首多出 2em 伪缩进的问题。
-    // When reloading a TXT/MD window mid-paragraph, back up to the preceding newline so
-    // locate_in_cached_stream_window lands at c_idx > 0 (preventing spurious 2em indents).
-    if ((doc->fmt == PP_FMT_TXT || doc->fmt == PP_FMT_MD) &&
-        byte_off > doc->txt_bom_len && ensure_doc_fp(doc)) {
-        uint32_t lb = (byte_off - doc->txt_bom_len > 2048U) ? (byte_off - 2048U) : doc->txt_bom_len;
-        if (doc->txt_enc == PP_ENC_UTF16_LE || doc->txt_enc == PP_ENC_UTF16_BE) {
-            if (((lb - doc->txt_bom_len) & 1U) != 0) lb++;
-        }
-        size_t len = (byte_off > lb) ? (size_t)(byte_off - lb) : 0U;
-        if (len > 0 && len <= 2048U && fseek(doc->fp, (long)lb, SEEK_SET) == 0) {
-            uint8_t *pbuf = (uint8_t *)hal_psram_alloc(len);
-            if (pbuf) {
-                uint32_t para_start = byte_off;
-                if (fread(pbuf, 1, len, doc->fp) == len) {
-                    if (doc->txt_enc == PP_ENC_UTF16_LE || doc->txt_enc == PP_ENC_UTF16_BE) {
-                        for (size_t i = (len & ~1U); i >= 2; i -= 2) {
-                            uint16_t u = (doc->txt_enc == PP_ENC_UTF16_LE)
-                                ? le16(pbuf + i - 2) : be16(pbuf + i - 2);
-                            if (u == 0x000AU) { para_start = lb + (uint32_t)i; break; }
-                        }
-                    } else {
-                        for (size_t i = len; i > 0; --i) {
-                            if (pbuf[i - 1] == '\n') { para_start = lb + (uint32_t)i; break; }
-                        }
-                    }
-                    if (para_start == byte_off && lb == doc->txt_bom_len) {
-                        para_start = doc->txt_bom_len;
-                    }
-                }
-                hal_psram_free(pbuf);
-                if (para_start < byte_off && load_stream_window(doc, para_start, cfg)) {
-                    if (locate_in_cached_stream_window(doc, byte_off, cfg, out_blk, out_cp)) {
-                        return true;
-                    }
-                }
-            }
-        }
     }
     if (!load_stream_window(doc, byte_off, cfg)) return false;
     if (out_blk) *out_blk = 0;
@@ -4022,19 +3783,22 @@ bool pp_book_next_page(pp_book_doc_t *doc, uint16_t canvas_w, uint16_t canvas_h,
     }
 
     if (doc->loaded_spine + 1U < doc->spine_count) {
-        for (uint16_t ns = (uint16_t)(old_spine + 1U); ns < doc->spine_count; ++ns) {
-            if (!book_load_spine_section(doc, ns)) continue;
-            doc->cur_block_idx   = 0;
-            doc->cur_cp_in_block = 0;
-            if (pp_book_layout_current(doc, canvas_w, canvas_h, cfg, out_page)) {
-                push_history_item(doc, old_spine, old_blk, old_cp, old_byte_off);
-                return true;
-            }
+        if (!book_load_spine_section(doc, (uint16_t)(old_spine + 1U))) {
+            if (doc->loaded_spine != old_spine) (void)book_load_spine_section(doc, old_spine);
+            doc->cur_block_idx   = old_blk;
+            doc->cur_cp_in_block = old_cp;
+            return false;
         }
-        if (doc->loaded_spine != old_spine) (void)book_load_spine_section(doc, old_spine);
-        doc->cur_block_idx   = old_blk;
-        doc->cur_cp_in_block = old_cp;
-        return false;
+        doc->cur_block_idx   = 0;
+        doc->cur_cp_in_block = 0;
+        if (!pp_book_layout_current(doc, canvas_w, canvas_h, cfg, out_page)) {
+            (void)book_load_spine_section(doc, old_spine);
+            doc->cur_block_idx   = old_blk;
+            doc->cur_cp_in_block = old_cp;
+            return false;
+        }
+        push_history_item(doc, old_spine, old_blk, old_cp, old_byte_off);
+        return true;
     }
     return false;
 }
@@ -4058,63 +3822,59 @@ bool pp_book_prev_page(pp_book_doc_t *doc, uint16_t canvas_w, uint16_t canvas_h,
 
     if (is_byte_stream_fmt(doc->fmt)) {
         if (doc->cur_byte_off <= doc->txt_bom_len) return false;
-        pp_typeset_page_t *trial = (pp_typeset_page_t *)hal_psram_alloc(sizeof(pp_typeset_page_t));
-        if (!trial) return false;
-
-        uint32_t lookback = (doc->fmt == PP_FMT_RTF) ? 16384U : 8192U;
-        uint32_t best_prev = doc->txt_bom_len;
-        for (int widen = 0; widen < 3; ++widen) {
-            uint32_t back = (doc->cur_byte_off - doc->txt_bom_len > lookback)
-                ? (doc->cur_byte_off - lookback) : doc->txt_bom_len;
-            if (back > doc->txt_bom_len && doc->fmt != PP_FMT_RTF) {
-                back = align_offset_to_encoding(doc, back);
-                if (back >= doc->cur_byte_off) back = doc->txt_bom_len;
-            }
-            if (back > doc->txt_bom_len && doc->fmt != PP_FMT_RTF &&
-                ensure_doc_fp(doc) && fseek(doc->fp, (long)back, SEEK_SET) == 0) {
-                uint8_t scan_nl[256];
-                size_t n = fread(scan_nl, 1, sizeof(scan_nl), doc->fp);
-                if (doc->txt_enc == PP_ENC_UTF16_LE || doc->txt_enc == PP_ENC_UTF16_BE) {
-                    for (size_t i = 0; i + 1 < n; i += 2) {
-                        uint16_t u = (doc->txt_enc == PP_ENC_UTF16_LE) ? le16(scan_nl + i) : be16(scan_nl + i);
-                        if (u == 0x000AU && back + (uint32_t)(i + 2) < doc->cur_byte_off) {
-                            back += (uint32_t)(i + 2);
-                            break;
-                        }
-                    }
-                } else {
-                    for (size_t i = 0; i < n; ++i) {
-                        if (scan_nl[i] == '\n' && back + (uint32_t)(i + 1) < doc->cur_byte_off) {
-                            back += (uint32_t)(i + 1);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            uint32_t probe = back;
-            best_prev = back;
-            int steps = 0;
-            for (int guard = 0; guard < 128 && probe < doc->cur_byte_off; ++guard) {
-                best_prev = probe;
-                uint16_t sb = 0;
-                uint32_t sc = 0;
-                if (!ensure_stream_window_at(doc, probe, cfg, &sb, &sc)) break;
-                if (!pp_typeset_layout_page(doc->blocks, doc->block_count, sb, sc,
-                                            canvas_w, canvas_h, cfg, trial)) break;
-                if (!trial->has_more && doc->stream_win_end < doc->file_size && (sb > 0 || sc > 0)) {
-                    if (!load_stream_window(doc, probe, cfg)) break;
-                    if (!pp_typeset_layout_page(doc->blocks, doc->block_count, 0, 0,
-                                                canvas_w, canvas_h, cfg, trial)) break;
-                }
-                if (trial->next_offset >= doc->cur_byte_off || trial->next_offset <= probe) break;
-                probe = trial->next_offset;
-                steps++;
-            }
-            if (steps > 0 || back <= doc->txt_bom_len) break;
-            lookback *= 2U;
+        const uint32_t lookback = (doc->fmt == PP_FMT_RTF) ? 16384U : 8192U;
+        uint32_t back = (doc->cur_byte_off - doc->txt_bom_len > lookback)
+            ? (doc->cur_byte_off - lookback) : doc->txt_bom_len;
+        if (back > doc->txt_bom_len) {
+            back = align_offset_to_encoding(doc, back);
+            if (back >= doc->cur_byte_off) back = doc->txt_bom_len;
         }
-        hal_psram_free(trial);
+        if (back > doc->txt_bom_len && ensure_doc_fp(doc) && fseek(doc->fp, (long)back, SEEK_SET) == 0) {
+            uint8_t scan_nl[256];
+            size_t n = fread(scan_nl, 1, sizeof(scan_nl), doc->fp);
+            if (doc->txt_enc == PP_ENC_UTF16_LE || doc->txt_enc == PP_ENC_UTF16_BE) {
+                // UTF-16 按 2 字节码元扫描 0x000A，防止落到奇数偏移导致整书乱码。
+                // Scan 2-byte UTF-16 code units for 0x000A so offset stays 2-byte aligned.
+                for (size_t i = 0; i + 1 < n; i += 2) {
+                    uint16_t u = (doc->txt_enc == PP_ENC_UTF16_LE) ? le16(scan_nl + i) : be16(scan_nl + i);
+                    if (u == 0x000AU && back + (uint32_t)(i + 2) < doc->cur_byte_off) {
+                        back += (uint32_t)(i + 2);
+                        break;
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    if (scan_nl[i] == '\n' && back + (uint32_t)(i + 1) < doc->cur_byte_off) {
+                        back += (uint32_t)(i + 1);
+                        break;
+                    }
+                }
+            }
+        }
+
+        uint32_t probe = back, best_prev = back;
+        // 复用 prefetch_page 作为试排暂存缓冲，避免每次回翻重复分配 48KB PSRAM。
+        // Reuse prefetch_page as scratch buffer to avoid 48 KB alloc/free on every prev-page walk.
+        bool own_trial = false;
+        pp_typeset_page_t *trial = doc->prefetch_page;
+        if (trial) {
+            doc->prefetch_valid = false;
+        } else {
+            trial = (pp_typeset_page_t *)hal_psram_alloc(sizeof(pp_typeset_page_t));
+            own_trial = true;
+        }
+        if (!trial) return false;
+        for (int guard = 0; guard < 64 && probe < doc->cur_byte_off; ++guard) {
+            best_prev = probe;
+            uint16_t sb = 0;
+            uint32_t sc = 0;
+            if (!ensure_stream_window_at(doc, probe, cfg, &sb, &sc)) break;
+            if (!pp_typeset_layout_page(doc->blocks, doc->block_count, sb, sc,
+                                        canvas_w, canvas_h, cfg, trial)) break;
+            if (trial->next_offset >= doc->cur_byte_off || trial->next_offset <= probe) break;
+            probe = trial->next_offset;
+        }
+        if (own_trial) hal_psram_free(trial);
         doc->cur_byte_off = best_prev;
         return pp_book_layout_current(doc, canvas_w, canvas_h, cfg, out_page);
     }
@@ -4133,9 +3893,16 @@ bool pp_book_prev_page(pp_book_doc_t *doc, uint16_t canvas_w, uint16_t canvas_h,
 
     uint16_t b = 0, prev_b = 0;
     uint32_t c = 0, prev_c = 0;
-    pp_typeset_page_t *trial = (pp_typeset_page_t *)hal_psram_alloc(sizeof(pp_typeset_page_t));
+    bool own_trial = false;
+    pp_typeset_page_t *trial = doc->prefetch_page;
+    if (trial) {
+        doc->prefetch_valid = false;
+    } else {
+        trial = (pp_typeset_page_t *)hal_psram_alloc(sizeof(pp_typeset_page_t));
+        own_trial = true;
+    }
     if (!trial) return false;
-    for (int guard = 0; guard < 4096; ++guard) {
+    for (int guard = 0; guard < 2048; ++guard) {
         prev_b = b;
         prev_c = c;
         if (!pp_typeset_layout_page(doc->blocks, doc->block_count, b, c,
@@ -4146,14 +3913,10 @@ bool pp_book_prev_page(pp_book_doc_t *doc, uint16_t canvas_w, uint16_t canvas_h,
              (trial->next_block_idx == stop_blk && trial->next_cp_in_block >= stop_cp))) {
             break;
         }
-        if (trial->next_block_idx < b ||
-            (trial->next_block_idx == b && trial->next_cp_in_block <= c)) {
-            break;
-        }
         b = trial->next_block_idx;
         c = trial->next_cp_in_block;
     }
-    hal_psram_free(trial);
+    if (own_trial) hal_psram_free(trial);
     doc->cur_block_idx   = prev_b;
     doc->cur_cp_in_block = prev_c;
     return pp_book_layout_current(doc, canvas_w, canvas_h, cfg, out_page);
@@ -4198,15 +3961,15 @@ bool pp_book_jump_to_anchor(pp_book_doc_t *doc, uint32_t spine_idx,
     doc->hist_top = 0;
 
     if (is_byte_stream_fmt(doc->fmt)) {
-        if (offset >= doc->file_size) return false;
-        if (offset < doc->txt_bom_len) offset = doc->txt_bom_len;
-        doc->cur_byte_off = offset;
+        if (offset < doc->file_size) {
+            doc->cur_byte_off = (offset >= doc->txt_bom_len) ? offset : doc->txt_bom_len;
+        }
     } else {
         if (spine_idx >= doc->spine_count) return false;
         if (!book_load_spine_section(doc, (uint16_t)spine_idx)) return false;
+        if (doc->block_count == 0) return false;
         doc->cur_block_idx   = (block_idx < doc->block_count) ? block_idx : 0;
-        doc->cur_cp_in_block = (doc->block_count > 0 && offset < doc->blocks[doc->cur_block_idx].cp_count)
-            ? offset : 0;
+        doc->cur_cp_in_block = (offset < doc->blocks[doc->cur_block_idx].cp_count) ? offset : 0;
     }
     return pp_book_layout_current(doc, canvas_w, canvas_h, cfg, out_page);
 }
@@ -4275,6 +4038,33 @@ static uint32_t fold_ascii_lower(uint32_t cp) {
     return (cp >= 'A' && cp <= 'Z') ? (cp + 32U) : cp;
 }
 
+static size_t encode_utf8_cp(uint32_t cp, char *dst, size_t cap) {
+    if (cp < 0x80U) {
+        if (cap < 1U) return 0;
+        dst[0] = (char)cp;
+        return 1U;
+    } else if (cp < 0x800U) {
+        if (cap < 2U) return 0;
+        dst[0] = (char)(0xC0U | (cp >> 6));
+        dst[1] = (char)(0x80U | (cp & 0x3FU));
+        return 2U;
+    } else if (cp < 0x10000U) {
+        if (cap < 3U) return 0;
+        dst[0] = (char)(0xE0U | (cp >> 12));
+        dst[1] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+        dst[2] = (char)(0x80U | (cp & 0x3FU));
+        return 3U;
+    } else if (cp <= 0x10FFFFU) {
+        if (cap < 4U) return 0;
+        dst[0] = (char)(0xF0U | (cp >> 18));
+        dst[1] = (char)(0x80U | ((cp >> 12) & 0x3FU));
+        dst[2] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+        dst[3] = (char)(0x80U | (cp & 0x3FU));
+        return 4U;
+    }
+    return 0;
+}
+
 int pp_book_search_chapter(const pp_book_doc_t *doc, const char *query_utf8,
                            pp_search_hit_t *out_hits, int max_hits) {
     if (!doc || !query_utf8 || !query_utf8[0] || !out_hits || max_hits <= 0) return 0;
@@ -4340,12 +4130,7 @@ int pp_book_search_chapter(const pp_book_doc_t *doc, const char *query_utf8,
             for (size_t k = s0; k < s1 && out_n + 5U < sizeof(h->snippet); ++k) {
                 uint32_t cp = blk->codepoints[k];
                 if (cp == '\n' || cp == '\r' || cp == '\t') cp = ' ';
-                char u8[4];
-                size_t un = pp_utf8_encode(cp, u8);
-                if (out_n + un < sizeof(h->snippet)) {
-                    memcpy(h->snippet + out_n, u8, un);
-                    out_n += un;
-                }
+                out_n += encode_utf8_cp(cp, h->snippet + out_n, sizeof(h->snippet) - 1U - out_n);
             }
             h->snippet[out_n] = '\0';
             ci += q_len - 1U; // 避免重叠重复命中 / Avoid overlapping duplicate hits
@@ -4362,14 +4147,15 @@ bool pp_book_restore_jump(pp_book_doc_t *doc, const pp_jump_anchor_t *undo,
     if (is_byte_stream_fmt(doc->fmt)) {
         uint32_t off = undo->byte_offset;
         if (off < doc->txt_bom_len) off = doc->txt_bom_len;
-        if (off >= doc->file_size && doc->file_size > doc->txt_bom_len) off = doc->txt_bom_len;
+        if (doc->file_size > 0 && off >= doc->file_size) off = doc->txt_bom_len;
         doc->cur_byte_off = off;
     } else {
         if (undo->spine_index >= doc->spine_count) return false;
         if (!book_load_spine_section(doc, (uint16_t)undo->spine_index)) return false;
+        if (doc->block_count == 0) return false;
         doc->cur_block_idx   = (undo->block_index < doc->block_count) ? undo->block_index : 0;
-        doc->cur_cp_in_block = (doc->block_count > 0 && undo->byte_offset < doc->blocks[doc->cur_block_idx].cp_count)
-            ? undo->byte_offset : 0;
+        doc->cur_cp_in_block = (undo->byte_offset < doc->blocks[doc->cur_block_idx].cp_count)
+                                   ? undo->byte_offset : 0;
     }
     return pp_book_layout_current(doc, canvas_w, canvas_h, cfg, out_page);
 }
@@ -4390,15 +4176,9 @@ int pp_book_current_chapter_index(const pp_book_doc_t *doc) {
     if (!doc || doc->chapter_count == 0) return 0;
     uint32_t cur = is_byte_stream_fmt(doc->fmt) ? doc->cur_byte_off : doc->loaded_spine;
     int best = 0;
-    uint32_t best_off = 0;
-    bool have_best = false;
     for (int i = 0; i < doc->chapter_count; ++i) {
-        uint32_t off = doc->chapters[i].offset_or_spine;
-        if (off <= cur && (!have_best || off >= best_off)) {
-            best = i;
-            best_off = off;
-            have_best = true;
-        }
+        if (doc->chapters[i].offset_or_spine <= cur) best = i;
+        else break;
     }
     return best;
 }
@@ -4459,22 +4239,13 @@ static bool book_fetch_image_impl(pp_book_doc_t *doc, uint16_t zip_entry_idx,
         uint8_t bi = (uint8_t)(zip_entry_idx & 0x7FFFU);
         if (bi >= doc->fb2_bin_count) return false;
         size_t xlen = 0;
-        bool xheap = false;
-        uint8_t *xml_buf = fb2_load_full_xml_buf(doc, &xlen, &xheap);
-        if (!xml_buf) return false;
+        if (!fb2_load_full_xml_into_pool(doc, &xlen)) return false;
         const fb2_binary_t *bin = &doc->fb2_bins[bi];
-        if ((uint64_t)bin->b64_off + (uint64_t)bin->b64_len > (uint64_t)xlen) {
-            if (xheap) hal_psram_free(xml_buf);
-            return false;
-        }
+        if (bin->b64_off + bin->b64_len > xlen) return false;
         uint8_t *dec = (uint8_t *)hal_psram_alloc((bin->b64_len * 3U) / 4U + 16U);
-        if (!dec) {
-            if (xheap) hal_psram_free(xml_buf);
-            return false;
-        }
-        size_t dlen = base64_decode_buf((const char *)xml_buf + bin->b64_off,
+        if (!dec) return false;
+        size_t dlen = base64_decode_buf((const char *)s_arenas->epub_inflate_pool + bin->b64_off,
                                         bin->b64_len, dec, (bin->b64_len * 3U) / 4U + 8U);
-        if (xheap) hal_psram_free(xml_buf);
         bool ok = (dlen > 16) && (cover_crop
                                       ? pp_image_decode_cover_4bpp(dec, dlen, target_w, target_h, binary_only, out_img)
                                       : pp_image_decode_to_4bpp(dec, dlen, target_w, target_h, binary_only, out_img));

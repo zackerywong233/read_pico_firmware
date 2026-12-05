@@ -64,6 +64,8 @@ static epd_refresh_mode_t s_last_refresh_mode = EPD_REFRESH_FAST_DU;
 static uint32_t           s_commit_counter    = 0;
 static uint32_t           s_wake_hint_counter = 0;
 static uint32_t           s_boot_anim_counter = 0;
+static uint32_t           s_boot_anim_poweroff_cnt = 0;
+static bool               s_boot_anim_last_poweroff = false;
 static bool               s_mock_dark_mode    = false;
 static bool               s_mock_gray8_mode   = false;
 static hal_sleep_mode_t   s_last_sleep_mode   = HAL_SLEEP_MODE_DEEP;
@@ -184,7 +186,9 @@ void hal_display_commit_wake_hint(void) {
 static uint16_t s_boot_anim_x0[4], s_boot_anim_y0[4], s_boot_anim_x1[4], s_boot_anim_y1[4];
 static uint8_t  s_boot_anim_corner_g = 0U;
 
-void hal_display_commit_boot_anim_frame(void) {
+void hal_display_commit_boot_anim_frame(bool finish_poweroff) {
+    if (finish_poweroff) s_boot_anim_poweroff_cnt++;
+    s_boot_anim_last_poweroff = finish_poweroff;
     if (!s_mock_dirty) return;
     if (s_boot_anim_counter < 4U) {
         s_boot_anim_x0[s_boot_anim_counter] = s_dirty_x0;
@@ -1833,10 +1837,14 @@ static bool test_wake_eof_battery_large_epub_and_cover(void) {
     s_wake_hint_counter = 0;
     s_wake_led_on_cnt   = 0;
     s_wake_led_active   = false;
+    s_boot_anim_counter = 0;
+    s_boot_anim_poweroff_cnt = 0;
+    s_boot_anim_last_poweroff = false;
 
     pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
     T_ASSERT(pp_app_init(&opts), "pp_app_init succeeds with large EPUB");
-    T_ASSERT(s_wake_hint_counter >= 1, "cold boot fires fast DU wake hint badge before SD mount");
+    T_ASSERT(s_boot_anim_counter == 3U && s_wake_hint_counter == 0U,
+             "cold boot plays the three-frame ink animation instead of a redundant wake hint");
     T_ASSERT(s_wake_led_on_cnt >= 1 && !s_wake_led_active,
              "cold boot turns on PMU wake LED and releases it once first frame commits");
     T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "boots to Library when SD has books");
@@ -2838,11 +2846,13 @@ static bool test_sleep_wake_and_phase2_upgrades(void) {
     pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
     T_ASSERT(pp_app_init(&opts), "pp_app_init succeeds for phase 1 & 2 test");
     T_ASSERT(s_boot_anim_counter == 3U, "cold boot emits 3-frame boot ink transition when boot_anim_enabled=true");
-    // 验证帧 1 洗白卡片完整覆盖帧 2/3 区域、外框四周留白且与面板 32px 物理列边界对齐，避免叠影与深色模式白边
+    // 验证帧 1 脏区完整覆盖居中卡片，后续帧均落在首帧洗白区域内。
+    // Verify Frame 1 covers the full centered card and later frames stay inside its washed region.
     T_ASSERT(s_boot_anim_corner_g == PP_GRAY_WHITE,
              "boot anim Frame 1 washes full outer card margin to pure white");
-    T_ASSERT((s_boot_anim_y0[0] % 32U) == 0U && (s_boot_anim_y1[0] % 32U) == 0U,
-             "boot anim Frame 1 portrait Y bounds align to 32px physical EPD column granularity");
+    T_ASSERT(s_boot_anim_y0[0] <= EPD_PORTRAIT_HEIGHT / 2U - 72U &&
+             s_boot_anim_y1[0] >= EPD_PORTRAIT_HEIGHT / 2U + 72U,
+             "boot anim Frame 1 dirty bounds cover the entire washed card");
     T_ASSERT(s_boot_anim_x0[1] >= s_boot_anim_x0[0] && s_boot_anim_y0[1] >= s_boot_anim_y0[0] &&
              s_boot_anim_x1[1] <= s_boot_anim_x1[0] && s_boot_anim_y1[1] <= s_boot_anim_y1[0],
              "boot anim Frame 2 stays strictly inside Frame 1 GC16-washed card bounds");
@@ -4985,6 +4995,8 @@ static bool test_wallpaper_streaming_and_lockscreen_resilience(void) {
     wcfg.sleep_screen_style = PP_SLEEP_WALLPAPER_CYCLE;
     wcfg.wallpaper_index    = 0;
     T_ASSERT(pp_store_save_config(&wcfg), "persist wallpaper lockscreen config");
+    s_mock_batt_pct = 85;
+    s_mock_charging = false;
 
     s_psram_live_bytes  = 0;
     s_psram_peak_bytes  = 0;
@@ -5645,6 +5657,328 @@ static bool test_full_firmware_audit_round2(void) {
     return true;
 }
 
+static bool test_cold_boot_speed_optimizations(void) {
+    printf("\n[23] Cold-Boot Speed Optimizations (Single-HV Anim, Lazy Dict/Font Scan & Post-Paint Resume Save)\n");
+
+    char root[320];
+    snprintf(root, sizeof(root), "%s/cold_boot_opt", s_sdcard_root);
+    char state_dir[320], sd_dir[320], books_dir[320], fonts_dir[320], dicts_dir[320];
+    snprintf(state_dir, sizeof(state_dir), "%s/lfs_state", root);
+    snprintf(sd_dir,    sizeof(sd_dir),    "%s/sdcard",    root);
+    snprintf(books_dir, sizeof(books_dir), "%s/Books",     sd_dir);
+    snprintf(fonts_dir, sizeof(fonts_dir), "%s/Fonts",     sd_dir);
+    snprintf(dicts_dir, sizeof(dicts_dir), "%s/Dicts",     sd_dir);
+    mkdir_p(state_dir);
+    mkdir_p(books_dir);
+    mkdir_p(fonts_dir);
+    mkdir_p(dicts_dir);
+
+    char orig_state[256], orig_sd[256];
+    snprintf(orig_state, sizeof(orig_state), "%s", s_state_root);
+    snprintf(orig_sd,    sizeof(orig_sd),    "%s", s_sdcard_root);
+    snprintf(s_state_root,  sizeof(s_state_root),  "%s", state_dir);
+    snprintf(s_sdcard_root, sizeof(s_sdcard_root), "%s", sd_dir);
+
+    // 1. 准备测试书籍、两个外置字体与一本外置 .pdict 词典
+    char book_path[384];
+    snprintf(book_path, sizeof(book_path), "%s/fast_boot_sample.txt", books_dir);
+    FILE *fb = fopen(book_path, "wb");
+    T_ASSERT(fb != NULL, "create sample book for cold boot test");
+    if (fb) {
+        fprintf(fb, "量子纠缠测试正文：墨简冷启动提速验证页面内容，确保首屏秒出且惰性加载外置词典与字体列表。\n");
+        fclose(fb);
+    }
+
+    // 复制内置字库作为两份外置测试字体，并配置 cfg 使用其中之一
+    char f1[384], f2[384];
+    snprintf(f1, sizeof(f1), "%s/CustomMain.ttf", fonts_dir);
+    snprintf(f2, sizeof(f2), "%s/ExtraFont.ttf",  fonts_dir);
+    FILE *fsrc = fopen("assets/builtin_subset.ttf", "rb");
+    T_ASSERT(fsrc != NULL, "open assets/builtin_subset.ttf for test copy");
+    if (fsrc) {
+        fseek(fsrc, 0, SEEK_END);
+        long sz = ftell(fsrc);
+        fseek(fsrc, 0, SEEK_SET);
+        uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+        T_ASSERT(buf != NULL && fread(buf, 1, (size_t)sz, fsrc) == (size_t)sz, "read builtin font");
+        fclose(fsrc);
+        FILE *fo1 = fopen(f1, "wb");
+        FILE *fo2 = fopen(f2, "wb");
+        if (fo1) { fwrite(buf, 1, (size_t)sz, fo1); fclose(fo1); }
+        if (fo2) { fwrite(buf, 1, (size_t)sz, fo2); fclose(fo2); }
+        free(buf);
+    }
+
+    // 写入一本含独占词条 "量子纠缠" 的外置 .pdict
+    char dict_path[384];
+    snprintf(dict_path, sizeof(dict_path), "%s/ext_boot.pdict", dicts_dir);
+    {
+        const char *hw = "量子纠缠";
+        const char *ph = "liàng zǐ jiū chán";
+        const char *df = "惰性加载的外置词典专属释义";
+        uint8_t hlen = (uint8_t)strlen(hw);
+        uint8_t plen = (uint8_t)strlen(ph);
+        uint16_t rlen = (uint16_t)(hlen + 1U + plen + 1U + strlen(df) + 1U);
+        FILE *fd = fopen(dict_path, "wb");
+        T_ASSERT(fd != NULL, "create external .pdict for lazy dict test");
+        if (fd) {
+            uint8_t hdr[16] = { 'P','D','C','T', 1,0, 0,0, 1,0,0,0, 0,0,0,0 };
+            uint8_t idx[8]  = { 0,0,0,0, (uint8_t)(rlen & 0xFFU), (uint8_t)(rlen >> 8), hlen, plen };
+            fwrite(hdr, 1, sizeof(hdr), fd);
+            fwrite(idx, 1, sizeof(idx), fd);
+            fwrite(hw, 1, hlen + 1U, fd);
+            fwrite(ph, 1, plen + 1U, fd);
+            fwrite(df, 1, strlen(df) + 1U, fd);
+            fclose(fd);
+        }
+    }
+
+    // 预置持久化配置（选中 CustomMain.ttf + 开启开屏过渡）与上次阅读会话
+    s_mock_sd_mounted = true;
+    pp_config_t init_cfg;
+    pp_config_set_defaults(&init_cfg);
+    init_cfg.first_boot_done   = true;
+    init_cfg.boot_anim_enabled = true;
+    snprintf(init_cfg.style.font_file, sizeof(init_cfg.style.font_file), "CustomMain.ttf");
+    T_ASSERT(pp_store_save_config(&init_cfg), "persist cold-boot config");
+
+    pp_reading_anchor_t anc;
+    memset(&anc, 0, sizeof(anc));
+    anc.book_crc32    = pp_store_book_crc32(book_path);
+    anc.file_size     = 128;
+    anc.read_sessions = 2;
+    snprintf(anc.book_path, sizeof(anc.book_path), "%s", book_path);
+    snprintf(anc.book_title, sizeof(anc.book_title), "fast_boot_sample");
+    snprintf(anc.format, sizeof(anc.format), "TXT");
+    T_ASSERT(pp_store_save_progress(&anc), "persist last_session.bin for cold resume");
+    pp_reading_anchor_t before_boot;
+    T_ASSERT(pp_store_load_last_session(&before_boot), "load baseline last_session before cold boot");
+
+    // 2. 冷启动：验证单次高压 3 帧过渡、零冗余冷启徽标、跳过外置词典/字体目录扫描、直达阅读页并后置递增会话数
+    s_boot_anim_counter       = 0;
+    s_boot_anim_poweroff_cnt  = 0;
+    s_boot_anim_last_poweroff = false;
+    s_wake_hint_counter       = 0;
+    s_mock_batt_pct           = 85;
+    s_mock_charging           = false;
+
+    pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
+    T_ASSERT(pp_app_init(&opts), "cold boot pp_app_init succeeds");
+    T_ASSERT(s_boot_anim_counter == 3U && s_boot_anim_poweroff_cnt == 1U && s_boot_anim_last_poweroff,
+             "cold boot runs 3 animation frames with exactly 1 final HV poweroff");
+    T_ASSERT(s_wake_hint_counter == 0U,
+             "cold boot with boot_anim_enabled=true skips redundant cold GC16 wake badge");
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER,
+             "cold boot resumes directly into PP_VIEW_READER");
+    T_ASSERT(pp_font_count() == 1,
+             "cold boot defers /sdcard/Fonts directory scan (pp_font_count()==1 right after init)");
+
+    pp_dict_status_t dstat;
+    pp_dict_get_status(&dstat);
+    T_ASSERT(!dstat.sd_scanned && dstat.external_count == 0,
+             "cold boot defers /sdcard/Dicts scanning until first lookup");
+
+    // 验证后置落盘已将 read_sessions 递增 +1
+    pp_reading_anchor_t reloaded;
+    T_ASSERT(pp_store_load_last_session(&reloaded) &&
+             reloaded.read_sessions == before_boot.read_sessions + 1U,
+             "deferred post-paint resume save increments read_sessions cleanly");
+
+    // 3. 首次打开阅读菜单时自动惰性扫描 /sdcard/Fonts 并定位到已配置的 CustomMain.ttf
+    send_key(HAL_KEY_2, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU, "opened PP_VIEW_READER_MENU");
+    T_ASSERT(pp_font_count() == 3,
+             "opening Reader Menu lazily scans /sdcard/Fonts (builtin + 2 external fonts)");
+    send_key(HAL_KEY_2, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "returned to Reader");
+
+    // 4. 首次长按查词时自动惰性加载 /sdcard/Dicts 并命中独占词条 "量子纠缠"
+    send_long_touch(120, 120);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_DICT_POPOVER, "long-press opens dictionary popover");
+    pp_dict_get_status(&dstat);
+    T_ASSERT(dstat.sd_scanned && dstat.external_count == 1,
+             "first dictionary lookup lazily scans and loads external /sdcard/Dicts");
+    pp_dict_match_t m;
+    T_ASSERT(pp_dict_lookup_exact("量子纠缠", &m) && strstr(m.definition, "惰性加载") != NULL,
+             "lazily loaded external dictionary resolves exclusive headword cleanly");
+
+    pp_app_shutdown();
+    snprintf(s_state_root,  sizeof(s_state_root),  "%s", orig_state);
+    snprintf(s_sdcard_root, sizeof(s_sdcard_root), "%s", orig_sd);
+    return true;
+}
+
+/* ---- 24. 安全与加固专项回归测试 / Security, Reliability & Hardening Regression Suite ---- */
+
+static bool test_security_and_hardening_regressions(void) {
+    printf("[24/24] Testing hardening regressions (corrupt SD config fallback, JSON key collision, vault .tmp recovery, UTF-8/SFNT/MOBI bounds, Coalesced Paint & SD-loss wake)...\n");
+
+    char orig_state[256], orig_sd[256];
+    snprintf(orig_state, sizeof(orig_state), "%s", s_state_root);
+    snprintf(orig_sd,    sizeof(orig_sd),    "%s", s_sdcard_root);
+
+    char sub_root[320];
+    snprintf(sub_root, sizeof(sub_root), "%s/harden24", orig_sd);
+    snprintf(s_state_root,  sizeof(s_state_root),  "%s/lfs_state", sub_root);
+    snprintf(s_sdcard_root, sizeof(s_sdcard_root), "%s/sdcard",    sub_root);
+    mkdir_p(s_state_root);
+    mkdir_p(s_sdcard_root);
+    s_mock_sd_mounted = true;
+    s_mock_batt_pct   = 82;
+    s_mock_charging   = false;
+    s_mock_now_ms     = 500000ULL;
+
+    // 1. 损坏的 SD config.json 必须自动回退至有效 LittleFS config.json，而非丢失配置
+    pp_config_t cfg_save;
+    pp_config_set_defaults(&cfg_save);
+    cfg_save.style.font_size_px = 42;
+    cfg_save.dark_mode          = true;
+    T_ASSERT(pp_store_save_config(&cfg_save), "save valid config to LittleFS + SD");
+
+    char sd_cfg[380];
+    snprintf(sd_cfg, sizeof(sd_cfg), "%s/.picopure/config.json", s_sdcard_root);
+    FILE *fc = fopen(sd_cfg, "wb");
+    T_ASSERT(fc != NULL, "open SD config.json for corruption test");
+    fprintf(fc, "{\"corrupt_truncated_json\": ");
+    fclose(fc);
+
+    pp_config_t cfg_loaded;
+    pp_store_load_config(&cfg_loaded);
+    T_ASSERT(cfg_loaded.style.font_size_px == 42 && cfg_loaded.dark_mode,
+             "corrupt SD config.json falls back cleanly to valid LittleFS mirror");
+
+    // 2. excerpts.jsonl 值内含伪键名（"note"/"text"）不得撞车劫持结构化 JSON 解析
+    pp_excerpt_t ex_in;
+    memset(&ex_in, 0, sizeof(ex_in));
+    ex_in.book_crc32   = 0x11223344U;
+    ex_in.progress_pct = 33;
+    snprintf(ex_in.title,   sizeof(ex_in.title),   "\"note\":\"hijack\"");
+    snprintf(ex_in.chapter, sizeof(ex_in.chapter), "\"text\":\"fake\"");
+    snprintf(ex_in.text,    sizeof(ex_in.text),    "真实摘录正文：明月松间照。");
+    snprintf(ex_in.note,    sizeof(ex_in.note),    "真实批注内容");
+    hal_pmu_status_t pmu;
+    hal_pmu_get_status(&pmu);
+    T_ASSERT(pp_store_save_excerpt(&ex_in, &pmu), "save excerpt with key-like substrings in title/chapter");
+    pp_excerpt_t ex_out[4];
+    int ex_n = pp_store_load_excerpts(0x11223344U, ex_out, 4);
+    T_ASSERT(ex_n == 1 &&
+             strcmp(ex_out[0].text, "真实摘录正文：明月松间照。") == 0 &&
+             strcmp(ex_out[0].note, "真实批注内容") == 0,
+             "structural JSON parser resists key-in-value collision in excerpts.jsonl");
+
+    // 3. Wi-Fi 保险库 .tmp 孤立文件自动扶正恢复与常量时间比较/安全擦零
+    uint8_t uid[6] = { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
+    uint8_t nonce[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    pp_wifi_store_t ws_in, ws_out;
+    memset(&ws_in, 0, sizeof(ws_in));
+    pp_wifi_store_upsert(&ws_in, "HardenedAP", "S3cr3tPass!");
+    char vault_p[380], vault_tmp[392];
+    snprintf(vault_p, sizeof(vault_p), "%s/wifi.enc", s_state_root);
+    snprintf(vault_tmp, sizeof(vault_tmp), "%s.tmp", vault_p);
+    T_ASSERT(pp_wifi_vault_save_file(vault_p, &ws_in, uid, nonce), "save wifi vault");
+    T_ASSERT(rename(vault_p, vault_tmp) == 0, "simulate crash window leaving only wifi.enc.tmp");
+    T_ASSERT(pp_wifi_vault_load_file(vault_p, uid, &ws_out) &&
+             ws_out.count == 1 && strcmp(ws_out.items[0].ssid, "HardenedAP") == 0,
+             "wifi vault automatically recovers orphaned .tmp file");
+    T_ASSERT(pp_ct_equal((const uint8_t *)"123456", (const uint8_t *)"123456", 6) &&
+             !pp_ct_equal((const uint8_t *)"123456", (const uint8_t *)"123457", 6),
+             "pp_ct_equal constant-time comparison works");
+
+    // 4. 严格 UTF-8 过长编码与代理对码点拒绝（必须替换为 U+FFFD）
+    const uint8_t overlong[4] = { 0xF0, 0x80, 0x80, 0x80 };
+    size_t pos = 0;
+    uint32_t cp_ov = pp_encoding_next_cp(PP_ENC_UTF8, overlong, sizeof(overlong), &pos);
+    T_ASSERT(cp_ov == 0xFFFDU && pos == 4U, "overlong 4-byte UTF-8 rejected with U+FFFD and full sequence consumed");
+    const uint8_t surr_utf8[3] = { 0xED, 0xA0, 0x80 };
+    pos = 0;
+    uint32_t cp_su = pp_encoding_next_cp(PP_ENC_UTF8, surr_utf8, sizeof(surr_utf8), &pos);
+    T_ASSERT(cp_su == 0xFFFDU && pos == 3U, "UTF-8 surrogate U+D800 rejected with U+FFFD and full sequence consumed");
+
+    // 5. 状态机专项：准备畸形 SFNT 字体与测试书籍后初始化引擎
+    char fonts_dir[360], bad_ttf[392];
+    snprintf(fonts_dir, sizeof(fonts_dir), "%s/Fonts", s_sdcard_root);
+    mkdir_p(fonts_dir);
+    snprintf(bad_ttf, sizeof(bad_ttf), "%s/corrupt.ttf", fonts_dir);
+    FILE *ft = fopen(bad_ttf, "wb");
+    T_ASSERT(ft != NULL, "create malformed SFNT font file");
+    uint8_t bad_sfnt[64];
+    memset(bad_sfnt, 0, sizeof(bad_sfnt));
+    bad_sfnt[1] = 1; // sfnt version 0x00010000
+    bad_sfnt[5] = 1; // 1 table (missing head/hhea/maxp/loca/glyf)
+    fwrite(bad_sfnt, 1, sizeof(bad_sfnt), ft);
+    fclose(ft);
+
+    // 6. 状态机专项：Coalesced Paint 过期 Toast 单帧提交、活跃传书 3% 断电停射频 + 拔卡唤醒不误报全书读完
+    char books_dir[360], bpath[392];
+    snprintf(books_dir, sizeof(books_dir), "%s/Books", s_sdcard_root);
+    mkdir_p(books_dir);
+    snprintf(bpath, sizeof(bpath), "%s/harden_book.txt", books_dir);
+    FILE *fb = fopen(bpath, "wb");
+    T_ASSERT(fb != NULL, "create harden_book.txt");
+    for (int i = 0; i < 40; ++i) {
+        fprintf(fb, "第 %d 段：墨简阅读器加固回归测试正文内容，用于验证翻页与唤醒恢复。\n\n", i + 1);
+    }
+    fclose(fb);
+
+    // 恢复一份干净配置避免受上面 dark_mode 干扰
+    pp_config_t clean_cfg;
+    pp_config_set_defaults(&clean_cfg);
+    clean_cfg.first_boot_done = true;
+    pp_store_save_config(&clean_cfg);
+
+    pp_startup_opts_t opts = { .safe_mode_recovery = false, .factory_vcom_mv = -1620 };
+    T_ASSERT(pp_app_init(&opts), "init app for hardening state machine checks");
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "starts in Library");
+
+    // 5b. 畸形 SFNT 字体在引擎就绪后必须被安全拦截，且内置字体渲染保持正常
+    T_ASSERT(!pp_font_select_body(fonts_dir, "corrupt.ttf", 0),
+             "malformed SFNT font rejected before stbtt_InitFont");
+
+    // 6a. 打开书籍 -> 呼出菜单 -> 切收藏触发 Toast -> 推进时间过期 -> 一次按键仅触发 1 次 commit（Coalesced Paint）
+    send_key(HAL_KEY_2, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "opened harden_book.txt");
+    send_key(HAL_KEY_2, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU, "opened Reader Menu");
+    send_tap(400, 820); // 点击菜单顶条 [★ 收藏] 弹出 Toast
+    s_mock_now_ms += 5000ULL; // 让 Toast 过期
+    uint32_t commits_before = s_commit_counter;
+    send_key(HAL_KEY_2, false); // 关闭菜单回到 Reader：单事件只能触发 1 次 commit！
+    T_ASSERT(pp_app_current_view() == PP_VIEW_READER && (s_commit_counter - commits_before) == 1U,
+             "expired toast during active input coalesces into exactly 1 display commit");
+
+    // 6b. 休眠期间拔除 TF 卡 -> 电源键唤醒必须安全退回书架而非滞留阅读页误报全书读完
+    send_key(HAL_KEY_POWER, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_SLEEP, "entered sleep from Reader");
+    s_mock_sd_mounted = false;
+    (void)remove(bpath); // 模拟卡拔出/文件消失
+    send_key(HAL_KEY_POWER, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY,
+             "wake after SD removal safely closes dead book and returns to Library");
+    s_mock_sd_mounted = true;
+
+    // 6c. 活跃无线传书期间触发 3% 临界低电关断 -> 自动停射频，且后续短按电源键不可绕过断电保护
+    send_key(HAL_KEY_2, true); // Library -> Settings Page 0
+    send_tap(180, 195);        // Row 0 left button -> Wi-Fi Transfer
+    T_ASSERT(pp_app_current_view() == PP_VIEW_WIFI_TRANSFER && s_mock_portal_active,
+             "entered Wi-Fi transfer with active portal");
+    s_mock_batt_pct = 2;
+    s_mock_charging = false;
+    s_mock_now_ms += 16000ULL;
+    hal_input_event_t idle_ev = { .type = INPUT_EVT_NONE };
+    pp_app_step_event(&idle_ev);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LOW_BATTERY_CUTOFF && !s_mock_portal_active,
+             "3% battery cutoff cleanly stops active Wi-Fi portal");
+    send_key(HAL_KEY_POWER, false);
+    T_ASSERT(pp_app_current_view() == PP_VIEW_LOW_BATTERY_CUTOFF,
+             "HAL_KEY_POWER cannot bypass PP_VIEW_LOW_BATTERY_CUTOFF");
+
+    pp_app_shutdown();
+    s_mock_batt_pct = 86;
+    snprintf(s_state_root,  sizeof(s_state_root),  "%s", orig_state);
+    snprintf(s_sdcard_root, sizeof(s_sdcard_root), "%s", orig_sd);
+    return true;
+}
+
 int main(void) {
     char tmp_tpl[] = "/tmp/picopure_test_XXXXXX";
     char *base = mkdtemp(tmp_tpl);
@@ -5686,6 +6020,8 @@ ok = ok && test_streamed_font_sleep_resume_and_fallback();
     ok = ok && test_wallpaper_streaming_and_lockscreen_resilience();
     ok = ok && test_deep_audit_and_ux_fixes();
     ok = ok && test_full_firmware_audit_round2();
+    ok = ok && test_cold_boot_speed_optimizations();
+    ok = ok && test_security_and_hardening_regressions();
 
     char cleanup[320];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", base);

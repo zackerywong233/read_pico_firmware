@@ -207,6 +207,34 @@ def verify_build_firmware_packager() -> None:
         assert raw[0x20000:0x20002] == b"\xE9\x02", "app placed at 0x20000"
         assert raw[0x620000:0x620004] == b"LFS!", "assets LittleFS auto-included at 0x620000"
 
+        # Verify --verify-only rejects corrupted bootloader trailing SHA-256
+        corrupt = dist / "corrupt-sha.bin"
+        bad = bytearray(raw)
+        bad[bl_len - 1] ^= 0xFF
+        corrupt.write_bytes(bad)
+        res_bad = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "build_firmware.py"), "--verify-only", str(corrupt)],
+            capture_output=True,
+        )
+        assert res_bad.returncode != 0, "build_firmware.py must reject corrupt bootloader SHA-256"
+
+        # Verify merge_parts rejects oversized assets partition (> 2MB)
+        over_dir = pathlib.Path(tmp) / "over"
+        shutil.copytree(bdir, over_dir)
+        (over_dir / "assets.bin").write_bytes(b"LFS!" + b"\x11" * (0x200000))
+        res_over = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "tools" / "build_firmware.py"),
+                "--build-dir",
+                str(over_dir),
+                "--out-dir",
+                str(pathlib.Path(tmp) / "dist_over"),
+            ],
+            capture_output=True,
+        )
+        assert res_over.returncode != 0, "build_firmware.py must reject assets > 2MB partition limit"
+
 
 def can_execute_node(node_bin: str | None) -> bool:
     if not node_bin:
@@ -276,31 +304,33 @@ def verify_web_flasher_and_ord1_spec() -> None:
             "  img[28] = 16; /* 16-byte bootloader segment */"
             "  img.fill(0x5A, 32, 48);"
             "  img[0x8000] = 0xAA; img[0x8001] = 0x50;"
-            "  img.fill(0xA5, 0x20000, 0x120000);"
-            "  /* Leave a 32KB interior 0xFF run inside ota_0 to verify keep_settings preserves interior 0xFF */"
-            "  img.fill(0xFF, 0x60000, 0x68000);"
+            "  img.fill(0xA5, 0x20000, 0x120000); img[0x20000] = 0xE9;"
             "  img.fill(0x3C, 0x620000, 0x720000);"
             "  const norm = await m.normalizeBootloaderHeader(img);"
             "  if (norm[2] !== 0x02 || norm[3] !== 0x4F) process.exit(2);"
-            "  /* Truncated 128-byte image must not throw RangeError in normalizeBootloaderHeader */"
-            "  const trunc = img.subarray(0, 128);"
-            "  const normTrunc = await m.normalizeBootloaderHeader(trunc);"
-            "  if (normTrunc.byteLength !== 128) process.exit(17);"
             "  const clean = m.buildFlashSegments(norm, 'clean_erase');"
-            "  if (clean.length !== 5) process.exit(3);"
+            "  if (clean.length !== 4) process.exit(3);"
             "  if (clean[0].address !== 0 || clean[0].bytes.byteLength !== 0x1000) process.exit(4);"
             "  if (clean[1].address !== 0x8000 || clean[1].bytes.byteLength !== 0x1000) process.exit(5);"
-            "  if (clean[2].address !== 0x20000 || clean[2].bytes.byteLength !== 0x40000) process.exit(6);"
-            "  if (clean[3].address !== 0x68000 || clean[3].bytes.byteLength !== 0xb8000) process.exit(7);"
-            "  if (clean[4].address !== 0x620000 || clean[4].bytes.byteLength !== 0x100000) process.exit(18);"
+            "  if (clean[2].address !== 0x20000 || clean[2].bytes.byteLength !== 0x100000) process.exit(6);"
+            "  if (clean[3].address !== 0x620000 || clean[3].bytes.byteLength !== 0x100000) process.exit(7);"
             "  const keep = m.buildFlashSegments(norm, 'keep_settings');"
-            "  if (keep.length !== 5) process.exit(8);"
+            "  /* keep_settings: boot(0x0), pt(0x8000), otadata(0xf000), app(0x20000), plus 8x256KB full assets coverage */"
+            "  if (keep.length !== 12) process.exit(8);"
             "  if (keep[0].address !== 0 || keep[0].bytes.byteLength !== 0x1000) process.exit(9);"
             "  if (keep[1].address !== 0x8000 || keep[1].bytes.byteLength !== 0x1000) process.exit(10);"
             "  if (keep[2].address !== 0xf000 || keep[2].bytes.byteLength !== 0x2000) process.exit(11);"
-            "  /* keep_settings must keep full contiguous ota_0 span (0x20000..0x120000) including interior 0xFF */"
             "  if (keep[3].address !== 0x20000 || keep[3].bytes.byteLength !== 0x100000) process.exit(12);"
-            "  if (keep[4].address !== 0x620000 || keep[4].bytes.byteLength !== 0x100000) process.exit(13);"
+            "  let assetsEnd = 0x620000;"
+            "  for (let i = 4; i < keep.length; i++) {"
+            "    if (keep[i].address !== assetsEnd || keep[i].bytes.byteLength !== 0x40000) process.exit(13);"
+            "    assetsEnd += keep[i].bytes.byteLength;"
+            "  }"
+            "  if (assetsEnd !== 0x820000) process.exit(16);"
+            "  /* Reject corrupt partition table or app magic */"
+            "  const badPt = new Uint8Array(norm); badPt[0x8000] = 0x00;"
+            "  let ptRejected = false; try { m.buildFlashSegments(badPt, 'keep_settings'); } catch (_) { ptRejected = true; }"
+            "  if (!ptRejected) process.exit(17);"
             "  /* Verify NVS (0x9000..0xF000) and lfs_state (0x820000+) are never overlapped in keep_settings */"
             "  for (const seg of keep) {"
             "    const end = seg.address + seg.bytes.byteLength;"

@@ -62,14 +62,14 @@ static void render_vcom_pad(EpdiyHighlevelState *hl, const char *digits, bool co
     uint8_t *fb = epd_hl_get_framebuffer(hl);
     epd_hl_set_all_white(hl);
 
-    // 按从左到右三位显示当前输入值（如 "1" -> "-1.--"，"16" -> "-1.6-"，"162" -> "-1.62"）。
-    // Display partial input left-aligned (e.g., "1" -> "-1.--", "16" -> "-1.6-", "162" -> "-1.62").
+    // 显示当前输入毫伏值（如 162 -> -1.62)
+    int val = 0;
+    for (int i = 0; digits[i]; ++i) val = val * 10 + (digits[i] - '0');
+    int mv = val * 10;
+
     char disp[16];
-    size_t dlen = strlen(digits);
-    if (dlen == 0)      snprintf(disp, sizeof(disp), "-.--");
-    else if (dlen == 1) snprintf(disp, sizeof(disp), "-%c.--", digits[0]);
-    else if (dlen == 2) snprintf(disp, sizeof(disp), "-%c.%c-", digits[0], digits[1]);
-    else                snprintf(disp, sizeof(disp), "-%c.%c%c", digits[0], digits[1], digits[2]);
+    if (!digits[0]) snprintf(disp, sizeof(disp), "---");
+    else snprintf(disp, sizeof(disp), "-%d.%02d", mv / 1000, (mv % 1000) / 10);
 
     int sx = 140;
     for (int i = 0; disp[i]; ++i) {
@@ -78,17 +78,9 @@ static void render_vcom_pad(EpdiyHighlevelState *hl, const char *digits, bool co
     }
 
     if (confirm) {
-        // 上方大按钮（黑底白框，确认写入） / Top inverted button: Confirm Write
-        epd_fill_rect((EpdRect){ 64, 520, 556, 140 }, 0x00, fb);
-        draw_box(fb, 72, 528, 540, 124, 0xFF);
-        // 居中白色对勾 / Centered white checkmark
-        epd_fill_rect((EpdRect){ 298, 592, 16, 32 }, 0xFF, fb);
-        epd_fill_rect((EpdRect){ 314, 608, 72, 16 }, 0xFF, fb);
-        epd_fill_rect((EpdRect){ 370, 560, 16, 64 }, 0xFF, fb);
-        // 下方大按钮（白底黑框，返回重输） / Bottom outline button: Back
-        draw_box(fb, 64, 720, 556, 140, 0x00);
-        epd_fill_rect((EpdRect){ 290, 782, 104, 16 }, 0x00, fb);
-        epd_fill_rect((EpdRect){ 290, 766, 16, 48 }, 0x00, fb);
+        draw_box(fb, 64, 520, 556, 140, 0x00); // Top button: Confirm Write
+        epd_fill_rect((EpdRect){ 260, 580, 164, 16 }, 0x00, fb);
+        draw_box(fb, 64, 720, 556, 140, 0x00); // Bottom button: Back
     } else {
         const char keys[12] = { '1','2','3','4','5','6','7','8','9','-','0','.' };
         for (int i = 0; i < 12; ++i) {
@@ -106,14 +98,8 @@ static void render_vcom_pad(EpdiyHighlevelState *hl, const char *digits, bool co
 }
 
 int16_t pp_vcom_factory_gate(read_pico_handle_t *hw) {
-    if (!hw || !hw->touch_ready) {
-        ESP_LOGE(TAG, "Factory VCOM unset and touch controller unavailable; cannot calibrate");
-        return -1620;
-    }
+    if (!hw || !hw->touch_ready) return -1620;
     epd_set_rotation(EPD_ROT_INVERTED_PORTRAIT);
-    epd_poweron();
-    epd_clear();
-    epd_poweroff();
 
     char digits[4] = { 0 };
     bool confirm = false;
@@ -134,7 +120,7 @@ int16_t pp_vcom_factory_gate(read_pico_handle_t *hw) {
         }
 
         if (confirm) {
-            if (tp.x >= 64 && tp.x <= 620 && tp.y >= 520 && tp.y <= 660) {
+            if (tp.y >= 520 && tp.y <= 660) {
                 int mv = ((digits[0]-'0')*100 + (digits[1]-'0')*10 + (digits[2]-'0')) * 10;
                 if (read_pico_pmu_vcom_set(mv) == ESP_OK) {
                     int verify = 0;
@@ -144,11 +130,13 @@ int16_t pp_vcom_factory_gate(read_pico_handle_t *hw) {
                         return (int16_t)(-mv);
                     }
                 }
-                ESP_LOGE(TAG, "PMU VCOM write/verify failed for -%d mV; returning to pad", mv);
+                // 写入或回读校验失败：退回输入界面并清零重输，避免无反馈卡死在确认页。
+                // Write or readback verification failed: return to keypad with cleared digits for retry.
+                ESP_LOGW(TAG, "Factory VCOM write/verify failed for -%d mV", mv);
                 confirm = false;
                 digits[0] = '\0';
                 render_vcom_pad(&hw->hl, digits, false);
-            } else if (tp.x >= 64 && tp.x <= 620 && tp.y >= 720 && tp.y <= 860) {
+            } else if (tp.y >= 720 && tp.y <= 860) {
                 confirm = false;
                 digits[0] = '\0';
                 render_vcom_pad(&hw->hl, digits, false);
@@ -161,17 +149,13 @@ int16_t pp_vcom_factory_gate(read_pico_handle_t *hw) {
             int row = (tp.y - 320) / 200;
             int idx = row * 3 + col;
             size_t len = strlen(digits);
-            bool changed = false;
             if (idx == 9) {
-                if (len > 0) { digits[len - 1] = '\0'; changed = true; }
-            } else if (idx == 11) {
-                if (len > 0) { digits[0] = '\0'; changed = true; }
+                if (len > 0) digits[len - 1] = '\0';
             } else if (idx == 10 && len < 3) {
-                digits[len] = '0'; digits[len + 1] = '\0'; changed = true;
+                digits[len] = '0'; digits[len + 1] = '\0';
             } else if (idx >= 0 && idx <= 8 && len < 3) {
-                digits[len] = (char)('1' + idx); digits[len + 1] = '\0'; changed = true;
+                digits[len] = (char)('1' + idx); digits[len + 1] = '\0';
             }
-            if (!changed) continue;
             if (strlen(digits) == 3) {
                 int mv = ((digits[0]-'0')*100 + (digits[1]-'0')*10 + (digits[2]-'0')) * 10;
                 if (mv >= 500 && mv <= 2500) confirm = true;

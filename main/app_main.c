@@ -23,6 +23,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_pm.h"
+#include "esp_sleep.h"
 #include "esp_system.h"
 #include "nvs_flash.h"
 #include "pp_app.h"
@@ -36,18 +37,30 @@ static const char *TAG = "picopure";
 
 extern RTC_NOINIT_ATTR uint32_t g_pp_boot_guard_magic;
 extern RTC_NOINIT_ATTR uint8_t  g_pp_opening_in_progress;
+static RTC_NOINIT_ATTR uint8_t  s_pp_consec_crash_count;
 
 static bool check_and_arm_crash_guard(void) {
     esp_reset_reason_t reason = esp_reset_reason();
-    bool crashed_while_opening = (g_pp_boot_guard_magic == 0x5049434FU) &&
-                                 (g_pp_opening_in_progress == 1U) &&
-                                 (reason == ESP_RST_PANIC ||
-                                  reason == ESP_RST_TASK_WDT ||
-                                  reason == ESP_RST_INT_WDT);
+    const bool is_crash_rst = (reason == ESP_RST_PANIC ||
+                               reason == ESP_RST_TASK_WDT ||
+                               reason == ESP_RST_INT_WDT ||
+                               reason == ESP_RST_WDT);
+    const bool magic_valid = (g_pp_boot_guard_magic == 0x5049434FU);
+    if (!magic_valid) {
+        s_pp_consec_crash_count = 0U;
+    }
+    if (is_crash_rst) {
+        if (s_pp_consec_crash_count < 255U) s_pp_consec_crash_count++;
+    } else {
+        s_pp_consec_crash_count = 0U;
+    }
+    bool crashed_while_opening = magic_valid && is_crash_rst &&
+                                 (g_pp_opening_in_progress == 1U || s_pp_consec_crash_count >= 2U);
     g_pp_boot_guard_magic    = 0x5049434FU;
     g_pp_opening_in_progress = 0U;
     if (crashed_while_opening) {
-        ESP_LOGW(TAG, "Crash Guard triggered (reset reason=%d): entering Safe Mode", (int)reason);
+        ESP_LOGW(TAG, "Crash Guard triggered (reason=%d, streak=%u): entering Safe Mode",
+                 (int)reason, (unsigned)s_pp_consec_crash_count);
     }
     return crashed_while_opening;
 }
@@ -118,18 +131,26 @@ void app_main(void) {
     static read_pico_handle_t s_hw;
     if (read_pico_init(&s_hw) != ESP_OK) {
         confirm_or_rollback_ota(false);
+        // 非 OTA 回滚路径下直接进深度休眠，避免 app_main 返回后主控持续空耗 40mA。
+        // Enter deep sleep on fatal init failure (non-OTA) instead of burning ~40mA idle.
+        (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+        esp_deep_sleep_start();
         return;
     }
 
-    // 同步 PMU 运行就绪态并排空上电前残留按键事件，随后立即点亮白灯提示已响应唤醒
+    // read_pico_pmu_init() 已完成 HOST_READY 与残留事件排空；此处仅在异常未就绪时补握手，并立刻点亮白灯。
+    // read_pico_pmu_init() already sent HOST_READY & drained events; skip redundant refresh and light the wake LED directly.
     if (s_hw.pmu_ready) {
-        (void)read_pico_pmu_report_ready();
-        (void)read_pico_pmu_refresh();
-        read_pico_pmu_drain_events();
+        const pmu_snapshot_t *ps = read_pico_pmu_get();
+        if (!ps || ps->power_state != PMU_PWR_RUNNING) {
+            (void)read_pico_pmu_report_ready();
+        }
         // 立刻点亮 CW32L010 板载白灯作为开机/唤醒即时硬件响应（首屏刷出后自动释放）
         // Immediately illuminate CW32L010 onboard white LED as instant wake feedback.
         const uint8_t led_on[4] = { 2, 180, 60, 0 }; // color=WHITE(2), brightness=180, fade=60ms
-        (void)read_pico_pmu_cmd(PMU_CMD_LED_SET, led_on, sizeof(led_on));
+        if (read_pico_pmu_cmd(PMU_CMD_LED_SET, led_on, sizeof(led_on)) == ESP_OK) {
+            pp_board_mark_wake_led_active(true);
+        }
     }
 
     int16_t factory_vcom_mv = -1620;
@@ -142,6 +163,7 @@ void app_main(void) {
     if (!pp_board_bind_hardware(&s_hw, factory_vcom_mv)) {
         hal_pmu_set_wake_led(false);
         confirm_or_rollback_ota(false);
+        hal_pmu_power_off();
         return;
     }
 
@@ -156,10 +178,11 @@ void app_main(void) {
         esp_restart();
         return;
     }
+    s_pp_consec_crash_count = 0U;
 
-    // 仅在硬件绑定与 pp_app_init() 完整成功后再确认新 OTA 镜像有效，避免启动崩溃被错误确认。
-    // Confirm a pending OTA image only after both hardware binding and pp_app_init() succeed.
-    confirm_or_rollback_ota(true);
+    // 仅在 PMU 就绪、硬件绑定与 pp_app_init() 完整成功后再确认新 OTA 镜像有效，避免异常启动被错误确认。
+    // Confirm a pending OTA image only when PMU, hardware binding, and pp_app_init() all succeeded.
+    confirm_or_rollback_ota(s_hw.pmu_ready && vcom_ok);
 
     ESP_LOGI(TAG, "PicoPure UI ready (RF=OFF, VCOM=%dmV)", (int)factory_vcom_mv);
     pp_app_run_loop();

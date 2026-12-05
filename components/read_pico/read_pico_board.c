@@ -110,6 +110,7 @@ static i2c_master_bus_handle_t s_i2c_bus;
 static SemaphoreHandle_t s_i2c_mtx;
 static sy7636a_handle_t s_sy;
 static fca9555_handle_t s_ioe;
+static int64_t s_tp_rst_release_us;
 
 static esp_err_t ioe_set(uint8_t mask, bool high);
 
@@ -492,7 +493,9 @@ static void board_init(uint32_t epd_row_width) {
     ESP_ERROR_CHECK(ioe_set(IOE_TP_RST, false));
     vTaskDelay(pdMS_TO_TICKS(10));
     ESP_ERROR_CHECK(ioe_set(IOE_TP_RST, true));
-    vTaskDelay(pdMS_TO_TICKS(50));
+    // 记录释放 TP_RST 的时间戳，把 CST836U 50ms 启动窗与后续波形/传感器/PMU 初始化并行重叠。
+    // Record TP_RST release timestamp so CST836U's 50ms boot window overlaps waveform/sensor/PMU init.
+    s_tp_rst_release_us = esp_timer_get_time();
 
     sy7636a_config_t sy = SY7636A_CONFIG_DEFAULT();
     sy.power.vcom_mv = 1290;
@@ -531,14 +534,6 @@ static void board_poweron(epd_ctrl_state_t* state) {
     board_set_ctrl(state, &ctrl_mask);
     rails_on = true;
     vcom_gated = true;
-
-    sy7636a_status_t st;
-    if (sy7636a_read(s_sy, &st) == ESP_OK) {
-        ESP_LOGI(
-            TAG, "SY7636A rails ready, VCOM=-%dmV, temperature=%dC",
-            st.vcom_mv, st.temperature_c
-        );
-    }
 }
 
 static void board_poweroff(epd_ctrl_state_t* state) {
@@ -570,9 +565,9 @@ static void board_measure_vcom(epd_ctrl_state_t* state) {
 
 static float board_temperature(void) {
     if (!rails_on || s_sy == NULL) return 25.0f;
-    sy7636a_status_t st;
-    if (sy7636a_read(s_sy, &st) != ESP_OK) return 25.0f;
-    return (float)st.temperature_c;
+    int8_t temp_c = 25;
+    if (sy7636a_read_temp(s_sy, &temp_c) != ESP_OK) return 25.0f;
+    return (float)temp_c;
 }
 
 static void board_set_vcom(int value) {
@@ -618,11 +613,13 @@ void read_pico_i2c_census_take(void) {
         if (s_i2c_bus == NULL) {
             s_census.dev[i].online = false;
         } else {
+            read_pico_i2c_lock();
             esp_err_t err = i2c_probe(s_census_map[i].addr);
             if (err == ESP_ERR_TIMEOUT) {
                 i2c_master_bus_reset(s_i2c_bus);
                 err = i2c_probe(s_census_map[i].addr);
             }
+            read_pico_i2c_unlock();
             s_census.dev[i].online = (err == ESP_OK);
         }
         if (s_census.dev[i].online) {
@@ -657,9 +654,11 @@ static esp_err_t fill_ioe_status(read_pico_status_t* status, bool refresh_cfg) {
     fca9555_map_t map = { 0 };
     esp_err_t err = ESP_ERR_INVALID_STATE;
     if (s_ioe) {
+        read_pico_i2c_lock();
         err = (refresh_cfg || !fca9555_dir_cached(s_ioe))
             ? fca9555_read_all(s_ioe, &map)
             : fca9555_read_io(s_ioe, &map);
+        read_pico_i2c_unlock();
     }
 
     if (err != ESP_OK) {
@@ -681,7 +680,11 @@ esp_err_t read_pico_get_status(read_pico_status_t* status) {
     // SY 页只要 PGOOD（IN0 bit5），不要连读 8 寄存器。
     // / The SY page only needs PGOOD (IN0 bit5); do not sequential-read 8 regs.
     uint8_t in0 = 0;
-    if (s_ioe) (void)fca9555_read_reg(s_ioe, 0, &in0);
+    if (s_ioe) {
+        read_pico_i2c_lock();
+        (void)fca9555_read_reg(s_ioe, 0, &in0);
+        read_pico_i2c_unlock();
+    }
     status->ioe_input = in0;
     status->ioe_output = (uint16_t)ioe_output | 0xFF00;
     status->ioe_invert = 0;
@@ -796,6 +799,15 @@ esp_err_t read_pico_ioe_wake(void) {
 
 esp_err_t read_pico_tp_rst(bool high) {
     return ioe_set(IOE_TP_RST, high);
+}
+
+void read_pico_touch_wait_ready(void) {
+    if (s_tp_rst_release_us <= 0) return;
+    int64_t elapsed_ms = (esp_timer_get_time() - s_tp_rst_release_us) / 1000;
+    if (elapsed_ms < 50) {
+        vTaskDelay(pdMS_TO_TICKS((uint32_t)(50 - elapsed_ms)));
+    }
+    s_tp_rst_release_us = 0;
 }
 
 esp_err_t read_pico_touch_reset(void) {

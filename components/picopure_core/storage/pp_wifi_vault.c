@@ -11,10 +11,15 @@
  * Frozen: Pure C11 implementation shared identically between ESP32-S3 and host tests.
  */
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "pp_wifi_vault.h"
 
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ---- 字节序与常量时间工具 / Endianness & Constant-Time Helpers ---- */
 
@@ -47,6 +52,7 @@ static inline uint32_t rotr32(uint32_t x, uint32_t n) {
 }
 
 static void secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0U) return;
     volatile uint8_t *p = (volatile uint8_t *)ptr;
     while (len--) {
         *p++ = 0U;
@@ -54,11 +60,20 @@ static void secure_zero(void *ptr, size_t len) {
 }
 
 static bool ct_equal(const uint8_t *a, const uint8_t *b, size_t len) {
+    if (!a || !b) return false;
     uint8_t diff = 0U;
     for (size_t i = 0; i < len; ++i) {
         diff |= (uint8_t)(a[i] ^ b[i]);
     }
     return diff == 0U;
+}
+
+void pp_secure_zero(void *ptr, size_t len) {
+    secure_zero(ptr, len);
+}
+
+bool pp_ct_equal(const uint8_t *a, const uint8_t *b, size_t len) {
+    return ct_equal(a, b, len);
 }
 
 /* ---- FIPS 180-4 SHA-256 / Standard SHA-256 ---- */
@@ -133,7 +148,7 @@ void pp_sha256_init(pp_sha256_ctx_t *ctx) {
 }
 
 void pp_sha256_update(pp_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
-    if (!ctx || len == 0U || !data) return;
+    if (!ctx || (!data && len > 0U)) return;
     ctx->total_len += (uint64_t)len;
     size_t off = 0U;
     if (ctx->buf_len > 0U) {
@@ -314,6 +329,7 @@ static void aes256_encrypt_block(const uint8_t rk[240], const uint8_t in[16], ui
                 s[i] = (uint8_t)(t[i] ^ rkp[i]);
             }
         }
+        secure_zero(t, sizeof(t));
     }
     memcpy(out, s, 16U);
     secure_zero(s, sizeof(s));
@@ -339,6 +355,8 @@ static void gcm_gf_mul(const uint8_t x[16], const uint8_t y[16], uint8_t out[16]
         v[0] = (uint8_t)((v[0] >> 1) ^ ((uint8_t)(0U - lsb) & 0xE1U));
     }
     memcpy(out, z, 16U);
+    secure_zero(z, sizeof(z));
+    secure_zero(v, sizeof(v));
 }
 
 static void gcm_ghash_update(uint8_t y[16], const uint8_t h[16], const uint8_t *data, size_t len) {
@@ -407,19 +425,21 @@ bool pp_aes256_gcm_crypt(bool encrypt,
             secure_zero(rk, sizeof(rk));
             secure_zero(h, sizeof(h));
             secure_zero(s0, sizeof(s0));
+            secure_zero(j0, sizeof(j0));
+            secure_zero(gh, sizeof(gh));
             return false;
         }
     }
 
     // GCTR 加解密（计数器从 2 开始） / GCTR stream cipher starting from counter 2
     uint8_t ctr[16];
+    uint8_t ks[16];
     memcpy(ctr, j0, 16U);
     uint32_t cnt = 1U;
     size_t off = 0;
     while (off < len) {
         cnt += 1U;
         store_be32(ctr + 12, cnt);
-        uint8_t ks[16];
         aes256_encrypt_block(rk, ctr, ks);
         size_t chunk = (len - off >= 16U) ? 16U : (len - off);
         for (size_t i = 0; i < chunk; ++i) {
@@ -427,6 +447,8 @@ bool pp_aes256_gcm_crypt(bool encrypt,
         }
         off += chunk;
     }
+    secure_zero(ks, sizeof(ks));
+    secure_zero(ctr, sizeof(ctr));
 
     if (encrypt) {
         if (len > 0U) {
@@ -448,6 +470,7 @@ bool pp_aes256_gcm_crypt(bool encrypt,
     secure_zero(rk, sizeof(rk));
     secure_zero(h, sizeof(h));
     secure_zero(s0, sizeof(s0));
+    secure_zero(j0, sizeof(j0));
     secure_zero(gh, sizeof(gh));
     return true;
 }
@@ -456,7 +479,7 @@ bool pp_aes256_gcm_crypt(bool encrypt,
 
 void pp_wifi_store_init(pp_wifi_store_t *store) {
     if (!store) return;
-    memset(store, 0, sizeof(*store));
+    secure_zero(store, sizeof(*store));
 }
 
 int pp_wifi_store_find(const pp_wifi_store_t *store, const char *ssid) {
@@ -498,7 +521,7 @@ bool pp_wifi_store_upsert(pp_wifi_store_t *store, const char *ssid, const char *
         }
     }
 
-    memset(&store->items[idx], 0, sizeof(store->items[idx]));
+    secure_zero(&store->items[idx], sizeof(store->items[idx]));
     memcpy(store->items[idx].ssid, ssid, slen);
     if (plen > 0U) memcpy(store->items[idx].password, pwd, plen);
     store->items[idx].last_ok_seq = store->next_seq;
@@ -512,7 +535,7 @@ bool pp_wifi_store_delete(pp_wifi_store_t *store, const char *ssid) {
         store->items[i] = store->items[i + 1];
     }
     store->count--;
-    memset(&store->items[store->count], 0, sizeof(store->items[0]));
+    secure_zero(&store->items[store->count], sizeof(store->items[0]));
     return true;
 }
 
@@ -669,20 +692,20 @@ bool pp_wifi_store_deserialize(const uint8_t *buf, size_t len, pp_wifi_store_t *
     pp_wifi_store_init(&tmp);
 
     uint8_t n = buf[0];
-    if (n > PP_WIFI_MAX_SAVED) return false;
+    if (n > PP_WIFI_MAX_SAVED) goto fail;
     tmp.next_seq = load_le32(buf + 1);
     size_t pos = 5U;
 
     for (uint8_t i = 0; i < n; ++i) {
-        if (pos + 2U > len) return false;
+        if (pos + 2U > len) goto fail;
         uint8_t slen = buf[pos++];
-        if (slen == 0U || slen > PP_WIFI_SSID_MAX_LEN || pos + slen + 1U > len) return false;
+        if (slen == 0U || slen > PP_WIFI_SSID_MAX_LEN || pos + slen + 1U > len) goto fail;
         memcpy(tmp.items[i].ssid, buf + pos, slen);
         tmp.items[i].ssid[slen] = '\0';
         pos += slen;
 
         uint8_t plen = buf[pos++];
-        if (plen > PP_WIFI_PWD_MAX_LEN || pos + plen + 4U > len) return false;
+        if (plen > PP_WIFI_PWD_MAX_LEN || pos + plen + 4U > len) goto fail;
         if (plen > 0U) {
             memcpy(tmp.items[i].password, buf + pos, plen);
         }
@@ -693,11 +716,15 @@ bool pp_wifi_store_deserialize(const uint8_t *buf, size_t len, pp_wifi_store_t *
         pos += 4U;
         tmp.count++;
     }
-    if (pos != len) return false;
+    if (pos != len) goto fail;
 
     *out_store = tmp;
     secure_zero(&tmp, sizeof(tmp));
     return true;
+
+fail:
+    secure_zero(&tmp, sizeof(tmp));
+    return false;
 }
 
 static void hmac_sha256(const uint8_t *key, size_t key_len,
@@ -785,7 +812,6 @@ static void derive_device_key_v2(const uint8_t hw_uid[6], const uint8_t nonce[12
 }
 
 void pp_wifi_derive_device_key(const uint8_t hw_uid[6], uint8_t out_key[32]) {
-    if (!hw_uid || !out_key) return;
     static const uint8_t k_salt[] = "PicoPure-WiFiVault-v2-ReadPico-eFuse-Bind";
     pbkdf2_hmac_sha256_32(hw_uid, 6U, k_salt, sizeof(k_salt) - 1U, 2048U, out_key);
 }
@@ -900,31 +926,34 @@ bool pp_wifi_vault_save_file(const char *path,
     size_t written = fwrite(blob, 1U, blen, f);
     bool wr_err = ferror(f) != 0;
     int ferr = fflush(f);
+    int serr = (written == blen && !wr_err && ferr == 0) ? fsync(fileno(f)) : -1;
     int cerr = fclose(f);
-    if (written != blen || wr_err || ferr != 0 || cerr != 0) {
+    if (written != blen || wr_err || ferr != 0 || serr != 0 || cerr != 0) {
         (void)remove(tmp_path);
         return false;
     }
+    // 优先直接原子覆盖 rename（POSIX/LittleFS 零窗口）；FATFS 若返回失败再退回 remove + rename。
+    // Try direct atomic rename first (zero window on POSIX/LittleFS); fall back to remove+rename for FATFS.
+    if (rename(tmp_path, path) == 0) {
+        return true;
+    }
+    (void)remove(path);
     if (rename(tmp_path, path) != 0) {
-        (void)remove(path);
-        if (rename(tmp_path, path) != 0) {
-            // rename 失败时不删掉唯一幸存的 .tmp 文件，避免凭证彻底丢失。
-            // Do not unlink the only surviving .tmp copy if rename fails.
-            return false;
-        }
+        // rename 失败时不删掉唯一幸存的 .tmp 文件，读取路径可自动自愈恢复。
+        // Keep the surviving .tmp file if rename fails so pp_wifi_vault_load_file can recover it.
+        return false;
     }
     return true;
 }
 
-static bool load_vault_blob_path(const char *path,
-                                 const uint8_t hw_uid[6],
-                                 pp_wifi_store_t *out_store) {
+static bool load_vault_from_single_file(const char *path,
+                                        const uint8_t hw_uid[6],
+                                        pp_wifi_store_t *out_store) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
 
     uint8_t blob[PP_WIFI_VAULT_MAX_BLOB];
     size_t n = fread(blob, 1U, sizeof(blob), f);
-    // 若文件超出最大合法尺寸，直接拒绝 / Reject oversized files
     int extra = fgetc(f);
     fclose(f);
     if (extra != EOF || n == 0U) return false;
@@ -938,20 +967,22 @@ bool pp_wifi_vault_load_file(const char *path,
     if (!path || !path[0] || !hw_uid || !out_store) return false;
     pp_wifi_store_init(out_store);
 
-    if (load_vault_blob_path(path, hw_uid, out_store)) {
+    if (load_vault_from_single_file(path, hw_uid, out_store)) {
         return true;
     }
-    // 若主文件在断电窗口丢失而经过 AES-GCM 验签的 .tmp 幸存，自动恢复并改名回位。
-    // Recover and promote verified .tmp vault if primary file was lost mid-write.
+
+    // 掉电自愈：若主文件缺失或验签失败，尝试从残留的 .tmp 恢复并提升回主路径。
+    // Crash recovery: if primary vault is missing or fails GCM auth, recover from orphaned .tmp and promote it.
     char tmp_path[280];
     int wn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
     if (wn > 0 && (size_t)wn < sizeof(tmp_path) &&
-        load_vault_blob_path(tmp_path, hw_uid, out_store)) {
+        load_vault_from_single_file(tmp_path, hw_uid, out_store)) {
         if (rename(tmp_path, path) != 0) {
             (void)remove(path);
             (void)rename(tmp_path, path);
         }
         return true;
     }
+    pp_wifi_store_init(out_store);
     return false;
 }

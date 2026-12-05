@@ -30,13 +30,17 @@ export const OTADATA_PARTITION_END   = 0x11000;
 export const ASSETS_PARTITION_OFFSET = 0x620000;
 export const LFS_STATE_OFFSET        = 0x820000;
 export const READ_PICO_FLASH_BYTES   = 16 * 1024 * 1024;
-export const FLASH_SECTOR_BYTES      = 0x1000;
+export const FLASH_SECTOR_BYTES       = 0x1000;
 export const SPARSE_FF_SKIP_MIN_BYTES = 16 * 1024;
+export const ASSETS_CHUNK_BYTES       = 256 * 1024;
 
 const state = {
   manifest: null,
+  manifestReadyPromise: null,
   firmwareUrl: "./pico-os-merged.bin",
-  firmwareVersion: "v2.1.12",
+  firmwareVersion: "v2.1.9",
+  expectedSha256: "",
+  expectedSize: 0,
   installMode: "clean_erase", // "clean_erase" | "keep_settings"
   port: null,
   transport: null,
@@ -90,13 +94,23 @@ function formatHex4(num) {
   return "0x" + num.toString(16).toUpperCase().padStart(4, "0");
 }
 
-function decodeJedecFlashSize(jedecId) {
+function decodeJedecFlashMB(jedecId) {
   const capCode = (jedecId >>> 16) & 0xff;
   if (capCode >= 0x14 && capCode <= 0x1c) {
-    const mb = (1 << capCode) / (1024 * 1024);
-    return `${mb} MB`;
+    return (1 << capCode) / (1024 * 1024);
   }
-  return "16 MB";
+  return 0;
+}
+
+function decodeJedecFlashSize(jedecId) {
+  const mb = decodeJedecFlashMB(jedecId);
+  return mb > 0 ? `${mb} MB` : "未知容量";
+}
+
+async function computeSha256Hex(u8) {
+  if (!globalThis.crypto?.subtle) return "";
+  const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", u8));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 // 校验并修正 ESP32-S3 二级引导头为 DIO (0x02) + 16MB/80MHz (0x4F)，同步重算追加的 SHA-256 摘要。
@@ -119,28 +133,24 @@ export async function normalizeBootloaderHeader(mergedBytes) {
   copy[2] = wantMode;
   copy[3] = wantSizeFreq;
 
-  // 解析二级 Bootloader 段表以精确定位末尾 32 字节 SHA-256 摘要位置（偏移 < min(0x8000, len)）
-  if (copy[23] === 0x01) {
-    if (!globalThis.crypto?.subtle) {
-      throw new Error("当前浏览器环境缺少 WebCrypto SHA-256，无法安全修正引导头");
-    }
-    const limit = Math.min(0x8000, copy.byteLength);
+  // 解析二级 Bootloader 段表以精确定位末尾 32 字节 SHA-256 摘要位置（偏移 < 0x8000）
+  if (copy[23] === 0x01 && globalThis.crypto?.subtle) {
     const view = new DataView(copy.buffer, copy.byteOffset, copy.byteLength);
     const segCount = copy[1];
     let pos = 24;
     let valid = segCount > 0 && segCount <= 16;
     for (let i = 0; valid && i < segCount; i++) {
-      if (pos + 8 > limit) {
+      if (pos + 8 > 0x8000) {
         valid = false;
         break;
       }
       const segLen = view.getUint32(pos + 4, true);
       pos += 8 + segLen;
-      if (pos > limit) valid = false;
+      if (pos > 0x8000) valid = false;
     }
     if (valid) {
       const paddedEnd = (pos + 1 + 15) & ~15;
-      if (paddedEnd + 32 <= limit) {
+      if (paddedEnd + 32 <= 0x8000) {
         const digest = new Uint8Array(
           await globalThis.crypto.subtle.digest("SHA-256", copy.subarray(0, paddedEnd))
         );
@@ -239,21 +249,18 @@ function renderDeviceCard(info) {
   const gridEl = $("device-info-grid");
   const flashBtn = $("btn-start-flash");
   const disBtn = $("btn-disconnect");
-  const connectRow = gridEl?.closest(".connect-row");
 
   if (!info) {
     if (emptyEl) emptyEl.hidden = false;
     if (gridEl) gridEl.hidden = true;
     if (flashBtn) flashBtn.disabled = true;
     if (disBtn) disBtn.hidden = true;
-    if (connectRow) connectRow.classList.remove("is-connected");
     return;
   }
 
   if (emptyEl) emptyEl.hidden = true;
   if (gridEl) gridEl.hidden = false;
   if (disBtn) disBtn.hidden = false;
-  if (connectRow) connectRow.classList.add("is-connected");
 
   $("dev-model").textContent = info.compatible
     ? "小纸 Pico (ESP32-S3)"
@@ -294,12 +301,19 @@ async function loadManifestMetadata() {
         el.textContent = data.version;
       });
     }
-    const partPath = data?.builds?.[0]?.parts?.[0]?.path;
+    const part = data?.builds?.[0]?.parts?.[0];
+    const partPath = part?.path;
     if (partPath) {
       const verTag = encodeURIComponent(data.version || state.firmwareVersion || "");
       state.firmwareUrl = verTag
         ? `${partPath}${partPath.includes("?") ? "&" : "?"}v=${verTag}`
         : partPath;
+    }
+    if (typeof part?.sha256 === "string" && /^[0-9a-fA-F]{64}$/.test(part.sha256)) {
+      state.expectedSha256 = part.sha256.toLowerCase();
+    }
+    if (typeof part?.size === "number" && Number.isFinite(part.size) && part.size > 0) {
+      state.expectedSize = part.size;
     }
   } catch (err) {
     appendLog(`读取 manifest.json 提示：${err?.message || err}`);
@@ -374,17 +388,14 @@ async function connectAndIdentifyDevice(useFilteredPorts = true) {
       romBaudrate: 115200,
       terminal: espLoaderTerminal,
     });
-    // 立即绑定至 state，确保 loader.main() 中途报错时 cleanupConnection() 能正确调用 transport.disconnect() 释放流锁。
-    state.transport = transport;
-    state.loader = loader;
 
     const chipDesc = await loader.main();
     const chipName = loader?.chip?.CHIP_NAME || chipDesc || "未知芯片";
-    const chipIsS3 =
+    const compatible =
       chipName.toUpperCase().includes("ESP32-S3") ||
       String(chipDesc).toUpperCase().includes("ESP32-S3");
 
-    if (chipIsS3 && typeof loader.flashSetParameters === "function") {
+    if (compatible && typeof loader.flashSetParameters === "function") {
       try {
         await loader.flashSetParameters(READ_PICO_FLASH_BYTES);
       } catch (paramErr) {
@@ -400,22 +411,23 @@ async function connectAndIdentifyDevice(useFilteredPorts = true) {
     } catch (_) {}
 
     let flashSize = "16 MB";
-    let flashTooSmall = false;
+    let flashMB = 0;
     try {
       if (typeof loader.flashId === "function") {
         const jid = await loader.flashId();
+        flashMB = decodeJedecFlashMB(jid);
         flashSize = decodeJedecFlashSize(jid);
-        const capCode = (jid >> 16) & 0xff;
-        if (capCode >= 0x14 && capCode <= 0x1c && (1 << (capCode - 20)) < 16) {
-          flashTooSmall = true;
-        }
       }
     } catch (_) {}
 
-    const compatible = chipIsS3 && !flashTooSmall;
+    const flashTooSmall = flashMB > 0 && flashMB < 16;
+    const deviceCompatible = compatible && !flashTooSmall;
+
+    state.transport = transport;
+    state.loader = loader;
     state.connected = true;
     state.deviceInfo = {
-      compatible,
+      compatible: deviceCompatible,
       chipName,
       chipDesc,
       mac,
@@ -427,7 +439,7 @@ async function connectAndIdentifyDevice(useFilteredPorts = true) {
     renderDeviceCard(state.deviceInfo);
     updateModeUI();
 
-    if (compatible) {
+    if (deviceCompatible) {
       setProgressStage(1, 15, "设备就绪：小纸 Pico (ESP32-S3)", `Flash ${flashSize} · MAC ${mac || "已验证"}`);
       setBanner("ok", "设备验证通过，请选择安装方式后点击开始刷写。");
     } else if (flashTooSmall) {
@@ -474,6 +486,10 @@ async function downloadFirmwareWithProgress(url) {
       "正在下载墨简 (PicoPure) 固件…",
       `${(received / (1024 * 1024)).toFixed(2)} / ${(total / (1024 * 1024)).toFixed(2)} MB`
     );
+  }
+
+  if (total > 0 && received !== total) {
+    throw new Error(`固件下载不完整（预期 ${total} 字节，实际 ${received} 字节），请重试`);
   }
 
   const merged = new Uint8Array(received);
@@ -542,37 +558,25 @@ export function splitSparseFlashSegments(
   return segments;
 }
 
-// 保留设置升级专用：仅裁掉区间首尾 4KB 对齐的 0xFF 空白填充，保留镜像内部任何 0xFF 段（防未擦除旧数据残留）。
-// Keep-settings helper: trim only outer 4KB-aligned 0xFF padding while keeping interior 0xFF blocks intact.
-function trimOuterFfSegment(sliceBytes, baseAddress, label, trimLeading) {
-  const sectorSize = 0x1000;
-  let start = 0;
-  let end = sliceBytes.byteLength;
-  if (trimLeading) {
-    while (start + sectorSize <= end && isAllFFRange(sliceBytes, start, start + sectorSize)) {
-      start += sectorSize;
-    }
-  }
-  while (end - start >= sectorSize && isAllFFRange(sliceBytes, end - sectorSize, end)) {
-    end -= sectorSize;
-  }
-  if (end <= start) return [];
-  const addr = baseAddress + start;
-  return [
-    {
-      label: `${label} (0x${addr.toString(16)})`,
-      address: addr,
-      bytes: sliceBytes.subarray(start, end),
-    },
-  ];
-}
-
 export function buildFlashSegments(mergedBytes, installMode) {
   if (!(mergedBytes instanceof Uint8Array) || mergedBytes.byteLength < ASSETS_PARTITION_OFFSET + 0x1000) {
     throw new Error("固件镜像不完整（缺少内置资产分区），已中止写入");
   }
+  if (mergedBytes.byteLength > READ_PICO_FLASH_BYTES) {
+    throw new Error("固件镜像超过 16 MB Flash 容量上限，已拒绝写入");
+  }
   if (mergedBytes[0] !== 0xe9) {
     throw new Error("固件缺少 ESP32-S3 引导头魔数 (0xE9)，已拒绝写入");
+  }
+  const chipId = mergedBytes[12] | (mergedBytes[13] << 8);
+  if (chipId !== 0x0009) {
+    throw new Error(`固件芯片标识不匹配 (0x${chipId.toString(16)})，非 ESP32-S3 镜像`);
+  }
+  if (mergedBytes[0x8000] !== 0xaa || mergedBytes[0x8001] !== 0x50) {
+    throw new Error("固件缺少分区表魔数 (0xAA50 at 0x8000)，已拒绝写入");
+  }
+  if (mergedBytes[0x20000] !== 0xe9) {
+    throw new Error("固件缺少主程序头魔数 (0xE9 at 0x20000)，已拒绝写入");
   }
 
   if (installMode === "clean_erase") {
@@ -590,8 +594,19 @@ export function buildFlashSegments(mergedBytes, installMode) {
   }
 
   // 保留设置升级：跳过 NVS (0x9000..0xF000)，显式写入 otadata (0xF000..0x11000) 重置回 ota_0，
-  // 仅裁除首尾空白 0xFF 填充（不挖空镜像内部 0xFF），且绝不触碰 0x820000+ 的 lfs_state。
+  // 跳过主程序与 assets 之间的 5MB 空白 0xFF；对 assets 分区 (0x620000..0x820000) 按 256KB 连续块完整覆写，
+  // 避免未擦除扇区残留旧版 LittleFS 块导致挂载异常，且绝不触碰 0x820000+ 的 lfs_state。
   const endLimit = Math.min(mergedBytes.byteLength, LFS_STATE_OFFSET);
+  const assetsSegments = [];
+  for (let off = ASSETS_PARTITION_OFFSET; off < endLimit; off += ASSETS_CHUNK_BYTES) {
+    const segEnd = Math.min(off + ASSETS_CHUNK_BYTES, endLimit);
+    assetsSegments.push({
+      label: `内置资产分区 (0x${off.toString(16)})`,
+      address: off,
+      bytes: mergedBytes.subarray(off, segEnd),
+    });
+  }
+
   const segments = [
     ...splitSparseFlashSegments(
       mergedBytes.subarray(0x0, NVS_PARTITION_OFFSET),
@@ -603,18 +618,12 @@ export function buildFlashSegments(mergedBytes, installMode) {
       address: NVS_PARTITION_END,
       bytes: mergedBytes.subarray(NVS_PARTITION_END, OTADATA_PARTITION_END),
     },
-    ...trimOuterFfSegment(
+    ...splitSparseFlashSegments(
       mergedBytes.subarray(OTADATA_PARTITION_END, ASSETS_PARTITION_OFFSET),
       OTADATA_PARTITION_END,
-      "墨简主程序",
-      true
+      "墨简主程序"
     ),
-    ...trimOuterFfSegment(
-      mergedBytes.subarray(ASSETS_PARTITION_OFFSET, endLimit),
-      ASSETS_PARTITION_OFFSET,
-      "内置资产分区",
-      false
-    ),
+    ...assetsSegments,
   ];
   return segments;
 }
@@ -640,8 +649,25 @@ async function startFirmwareFlash() {
   const tStart = performance.now();
 
   try {
+    if (state.manifestReadyPromise) {
+      await state.manifestReadyPromise;
+    }
     setProgressStage(2, 16, "正在获取墨简 (PicoPure) 固件…", state.firmwareUrl);
     const rawBytes = await downloadFirmwareWithProgress(state.firmwareUrl);
+    if (state.expectedSize > 0 && rawBytes.byteLength !== state.expectedSize) {
+      throw new Error(
+        `固件大小校验失败（预期 ${state.expectedSize} 字节，实际 ${rawBytes.byteLength} 字节）`
+      );
+    }
+    if (state.expectedSha256) {
+      const actualSha = await computeSha256Hex(rawBytes);
+      if (actualSha && actualSha !== state.expectedSha256) {
+        throw new Error("固件 SHA-256 完整性校验失败，请刷新页面后重试");
+      }
+      if (actualSha) {
+        appendLog(`固件 SHA-256 校验通过：${actualSha.slice(0, 16)}…`);
+      }
+    }
     const mergedBytes = await normalizeBootloaderHeader(rawBytes);
     const segments = buildFlashSegments(mergedBytes, state.installMode);
 
@@ -728,6 +754,7 @@ async function startFirmwareFlash() {
     }
   } catch (err) {
     appendLog(`刷写错误：${err?.stack || err?.message || err}`);
+    await cleanupConnection();
     setBanner("error", `刷写中断：${err?.message || err}。保持连接并重新点击「连接并识别设备」即可重试。`);
   } finally {
     state.flashing = false;
@@ -783,5 +810,5 @@ if (typeof document !== "undefined") {
   initCapabilitiesBanner();
   bindEvents();
   updateModeUI();
-  loadManifestMetadata();
+  state.manifestReadyPromise = loadManifestMetadata();
 }

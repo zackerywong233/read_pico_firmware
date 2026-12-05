@@ -35,6 +35,7 @@
 static const char* TAG = "sy7636a";
 
 struct sy7636a_dev_t {
+    i2c_master_bus_handle_t bus;
     i2c_master_dev_handle_t dev;
     gpio_num_t en_gpio;
     gpio_num_t vcom_en_gpio;
@@ -118,6 +119,7 @@ static esp_err_t write_reg(sy7636a_handle_t h, uint8_t reg, uint8_t value) {
     // Lock I2C strictly around individual register transfers, never across poweroff_hold_ms delays.
     if (h->i2c_lock_fn) h->i2c_lock_fn();
     esp_err_t err = i2c_master_transmit(h->dev, data, sizeof(data), I2C_TIMEOUT_MS);
+    if (err == ESP_ERR_TIMEOUT && h->bus) (void)i2c_master_bus_reset(h->bus);
     if (h->i2c_unlock_fn) h->i2c_unlock_fn();
     return err;
 }
@@ -130,6 +132,7 @@ static esp_err_t read_reg(sy7636a_handle_t h, uint8_t reg, uint8_t* value) {
     if (err == ESP_OK) {
         err = i2c_master_receive(h->dev, value, 1, I2C_TIMEOUT_MS);
     }
+    if (err == ESP_ERR_TIMEOUT && h->bus) (void)i2c_master_bus_reset(h->bus);
     if (h->i2c_unlock_fn) h->i2c_unlock_fn();
     return err;
 }
@@ -240,6 +243,7 @@ esp_err_t sy7636a_init(i2c_master_bus_handle_t bus_handle, const sy7636a_config_
     sy7636a_handle_t h = calloc(1, sizeof(*h));
     if (h == NULL) return ESP_ERR_NO_MEM;
 
+    h->bus = bus_handle;
     h->en_gpio = config->en_gpio;
     h->vcom_en_gpio = config->vcom_en_gpio;
     h->pgood_gpio = config->pgood_gpio;
@@ -335,7 +339,7 @@ esp_err_t sy7636a_power_on(sy7636a_handle_t h) {
             good = true;
             break;
         }
-        esp_rom_delay_us(200);
+        vTaskDelay(pdMS_TO_TICKS(1));
     } while (esp_timer_get_time() < deadline);
 
     if (!good) {
@@ -362,13 +366,18 @@ esp_err_t sy7636a_power_on(sy7636a_handle_t h) {
 
 esp_err_t sy7636a_power_off(sy7636a_handle_t h) {
     if (h == NULL) return ESP_ERR_INVALID_ARG;
+    const bool was_active = h->rails || h->en_on;
     (void)set_vcom_en(h, false);
     if (h->en_on) (void)write_reg(h, REG_OPERATION, 0x00);
-    vTaskDelay(pdMS_TO_TICKS(h->poweroff_hold_ms));
+    // 仅在高压轨或 EN 确实处于开启态时等待放电；已关断的幂等重复调用跳过 500ms 延时。
+    // Wait for discharge hold only when rails or EN were active; skip redundant 500ms sleep when already off.
+    if (was_active) {
+        vTaskDelay(pdMS_TO_TICKS(h->poweroff_hold_ms));
+    }
     (void)set_en(h, false);
     h->en_on = false;
     h->rails = false;
-    ESP_LOGI(TAG, "rails off");
+    if (was_active) ESP_LOGI(TAG, "rails off");
     return ESP_OK;
 }
 
@@ -390,6 +399,16 @@ esp_err_t sy7636a_read(sy7636a_handle_t h, sy7636a_status_t* status) {
     fill_status(status, op, fault, vldo, delay, (int8_t)temp, h->cfg.vcom_mv);
     h->last = *status;
     h->last_ok = true;
+    return ESP_OK;
+}
+
+esp_err_t sy7636a_read_temp(sy7636a_handle_t h, int8_t* out_temp_c) {
+    if (h == NULL || out_temp_c == NULL) return ESP_ERR_INVALID_ARG;
+    uint8_t temp = 0;
+    esp_err_t err = read_reg_retry(h, REG_TEMP, &temp);
+    if (err != ESP_OK) return err;
+    *out_temp_c = (int8_t)temp;
+    h->last.temperature_c = (int8_t)temp;
     return ESP_OK;
 }
 

@@ -244,8 +244,14 @@ esp_err_t read_pico_sd_remount(void) {
 esp_err_t read_pico_sd_sync(void) {
     if (!begin_operation()) return ESP_ERR_NOT_FINISHED;
     close_card();
-    read_pico_sd_info_t info = { .error = ESP_ERR_INVALID_STATE };
-    publish_info(&info);
+    // 复位探测与媒体失效标记，确保休眠唤醒或退出 USB U 盘后 start_probe 可直接正常挂载。
+    // Reset probe_state and media_invalidated so post-sleep / post-MSC start_probe mounts cleanly.
+    portENTER_CRITICAL(&state_lock);
+    memset(&cached_info, 0, sizeof(cached_info));
+    cached_info.error = ESP_ERR_INVALID_STATE;
+    media_invalidated = false;
+    probe_state = 0;
+    portEXIT_CRITICAL(&state_lock);
     return ESP_OK;
 }
 

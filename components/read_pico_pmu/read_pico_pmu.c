@@ -115,6 +115,7 @@ static bool parse_identity(const uint8_t* raw) {
     s_snap.caps = rd32(&raw[16]);
     s_snap.build_number = rd16(&raw[22]);
     s_snap.build_hash = rd32(&raw[24]);
+    s_snap.identity_ok = true;
     return true;
 }
 
@@ -248,15 +249,22 @@ static esp_err_t read_response(pmu_frame_t* resp) {
     return ESP_OK;
 }
 
-// 等到对应序号的响应，最多 5 次。/ Wait for the matching sequence, up to 5 reads.
+// 等到对应序号的响应，最多 12 次（步长 6ms，总预算 ~72ms，快命令 6-12ms 即返回）。
+// Wait for the matching sequence, up to 12 reads (6ms step, ~72ms budget; fast commands finish in 6-12ms).
 static esp_err_t read_response_for(uint16_t seq, pmu_frame_t* resp) {
-    for (int i = 0; i < 5; i++) {
+    esp_err_t last_err = ESP_ERR_INVALID_RESPONSE;
+    for (int i = 0; i < 12; i++) {
         esp_err_t err = read_response(resp);
-        if (err != ESP_OK) return err;
-        if (resp->sequence == seq) return ESP_OK;
-        vTaskDelay(pdMS_TO_TICKS(10));
+        if (err == ESP_OK) {
+            if (resp->sequence == seq) return ESP_OK;
+            last_err = ESP_ERR_INVALID_RESPONSE;
+        } else {
+            last_err = err;
+            if (err == ESP_ERR_TIMEOUT) return err;
+        }
+        vTaskDelay(pdMS_TO_TICKS(6));
     }
-    return ESP_ERR_INVALID_RESPONSE;
+    return last_err;
 }
 
 // 发一帧命令。序号冲突或过期会话就恢复序号再试。
@@ -276,9 +284,14 @@ esp_err_t read_pico_pmu_cmd(uint16_t code, const uint8_t* payload, uint8_t plen)
         err = pmu_write_reg(PMU_REG_COMMAND, (const uint8_t*)&req, sizeof(req));
         s_snap.last_err = err;
         s_snap.last_op_code = code;
-        if (err != ESP_OK) return err;
+        if (err != ESP_OK) {
+            // 写命令瞬态失败（如 I2C NACK/超时已总线复位）时继续走 3 次重试，而非首错即放弃。
+            // Continue the 3-attempt retry loop on transient write failures after bus recovery.
+            vTaskDelay(pdMS_TO_TICKS(6));
+            continue;
+        }
 
-        vTaskDelay(pdMS_TO_TICKS(30));
+        vTaskDelay(pdMS_TO_TICKS(6));
         err = read_response_for(req.sequence, &resp);
         if (err != ESP_OK) {
             s_snap.last_err = err;
@@ -426,7 +439,7 @@ bool read_pico_pmu_take_key_wakeup(void) {
         if (!s_snap.event_ok || s_snap.pending_events == 0) break;
         uint8_t type = s_snap.event.type;
         uint16_t id = s_snap.event.event_id;
-        if (type == PMU_EVT_KEY_DOWN || type == PMU_EVT_KEY_SHORT) {
+        if (type == PMU_EVT_KEY_DOWN || type == PMU_EVT_KEY_SHORT || type == PMU_EVT_KEY_LONG) {
             wake = true;
             ESP_LOGI(TAG, "key wake %s id=%u", pmu_event_name(type), (unsigned)id);
         }
@@ -596,30 +609,41 @@ static esp_err_t refresh_core(bool full) {
     uint8_t ev[PMU_EVENT_SIZE];
     uint8_t count = 0;
 
-    esp_err_t err = pmu_read_reg(PMU_REG_IDENTITY, ident, sizeof(ident));
-    if (err != ESP_OK) {
-        s_snap.present = false;
-        s_snap.last_err = err;
-        return err;
-    }
-    s_snap.present = true;
-    bool id_ok = parse_identity(ident);
-    for (int i = 0; !id_ok && i < 2; i++) {
-        vTaskDelay(pdMS_TO_TICKS(20));
-        if (pmu_read_reg(PMU_REG_IDENTITY, ident, sizeof(ident)) == ESP_OK) {
-            id_ok = parse_identity(ident);
+    // IDENTITY 在单次上电周期内不变；仅在 full 刷新或尚未解析成功时读取，减少常规轮询 I2C 负载。
+    // IDENTITY is immutable per boot; only read on full refresh or until identity_ok is established.
+    if (full || !s_snap.identity_ok) {
+        esp_err_t err = pmu_read_reg(PMU_REG_IDENTITY, ident, sizeof(ident));
+        if (err != ESP_OK) {
+            s_snap.present = false;
+            s_snap.last_err = err;
+            return err;
         }
+        s_snap.present = true;
+        bool id_ok = parse_identity(ident);
+        for (int i = 0; !id_ok && i < 2; i++) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            if (pmu_read_reg(PMU_REG_IDENTITY, ident, sizeof(ident)) == ESP_OK) {
+                id_ok = parse_identity(ident);
+            }
+        }
+        s_snap.identity_ok = id_ok;
     }
-    s_snap.identity_ok = id_ok;
 
     bool st_ok = false;
+    esp_err_t st_err = ESP_OK;
     for (int i = 0; i < 3 && !st_ok; i++) {
         if (i) vTaskDelay(pdMS_TO_TICKS(20));
-        if (pmu_read_reg(PMU_REG_STATUS, status, sizeof(status)) == ESP_OK) {
+        st_err = pmu_read_reg(PMU_REG_STATUS, status, sizeof(status));
+        if (st_err == ESP_OK) {
             st_ok = parse_status(status);
         }
     }
     s_snap.status_ok = st_ok;
+    if (!st_ok && st_err != ESP_OK) {
+        s_snap.last_err = st_err;
+        return st_err;
+    }
+    s_snap.present = true;
 
     if (pmu_read_reg(PMU_REG_QUICK_BATTERY, quick, sizeof(quick)) == ESP_OK) {
         parse_quick(quick);
@@ -654,6 +678,33 @@ esp_err_t read_pico_pmu_poll(void) {
     return refresh_core(false);
 }
 
+esp_err_t read_pico_pmu_poll_events(void) {
+    if (s_dev == NULL) return ESP_ERR_INVALID_STATE;
+    uint8_t count = 0;
+    esp_err_t err = pmu_read_reg(PMU_REG_EVENT_COUNT, &count, 1);
+    if (err != ESP_OK) {
+        s_snap.last_err = err;
+        return err;
+    }
+    s_snap.present = true;
+    s_snap.pending_events = count;
+    if (count != 0) {
+        uint8_t ev[PMU_EVENT_SIZE];
+        err = pmu_read_reg(PMU_REG_EVENT_PEEK, ev, sizeof(ev));
+        if (err != ESP_OK) {
+            s_snap.event_ok = false;
+            s_snap.last_err = err;
+            return err;
+        }
+        parse_event(ev);
+    } else {
+        s_snap.event_ok = false;
+        memset(&s_snap.event, 0, sizeof(s_snap.event));
+    }
+    s_snap.last_err = ESP_OK;
+    return ESP_OK;
+}
+
 esp_err_t read_pico_pmu_init(i2c_master_bus_handle_t bus_handle, const read_pico_pmu_config_t* config) {
     memset(&s_snap, 0, sizeof(s_snap));
     if (config == NULL || bus_handle == NULL) return ESP_ERR_INVALID_ARG;
@@ -675,11 +726,11 @@ esp_err_t read_pico_pmu_init(i2c_master_bus_handle_t bus_handle, const read_pico
     for (int i = 0; i < 5; ++i) {
         uint8_t ident[PMU_IDENTITY_SIZE];
         err = pmu_read_reg(PMU_REG_IDENTITY, ident, sizeof(ident));
-        if (err == ESP_OK) {
-            parse_identity(ident);
+        if (err == ESP_OK && parse_identity(ident)) {
             s_snap.present = true;
             break;
         }
+        if (err == ESP_OK) err = ESP_ERR_INVALID_CRC;
         vTaskDelay(pdMS_TO_TICKS(20));
     }
     if (err != ESP_OK) {
@@ -693,14 +744,19 @@ esp_err_t read_pico_pmu_init(i2c_master_bus_handle_t bus_handle, const read_pico
 
     recover_seq();
 
-    uint8_t reason = 0;
-    err = read_pico_pmu_cmd(PMU_CMD_HOST_READY, &reason, 1);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "HOST_READY failed: %s st=%s",
-                 esp_err_to_name(s_snap.last_err), pmu_status_name(s_snap.last_op_status));
-    } else if (wait_power_state(PMU_PWR_RUNNING, 1000) != ESP_OK) {
-        ESP_LOGW(TAG, "HOST_READY sent, PMU still %s", pmu_power_name(s_snap.power_state));
+    // 若暖重启/WDT 复位后 CW32 已处于 RUNNING，跳过 HOST_READY 避免 INVALID_STATE 误判掉线。
+    // Skip HOST_READY when CW32 is already RUNNING after a warm/WDT reset so PMU stays initialized.
+    if (s_snap.power_state != PMU_PWR_RUNNING) {
+        uint8_t reason = 0;
+        err = read_pico_pmu_cmd(PMU_CMD_HOST_READY, &reason, 1);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "HOST_READY failed: %s st=%s",
+                     esp_err_to_name(s_snap.last_err), pmu_status_name(s_snap.last_op_status));
+        } else if (wait_power_state(PMU_PWR_RUNNING, 1000) != ESP_OK) {
+            ESP_LOGW(TAG, "HOST_READY sent, PMU still %s", pmu_power_name(s_snap.power_state));
+        }
     }
+    (void)read_pico_pmu_poll();
 
     s_ready = s_snap.identity_ok;
     ESP_LOGI(

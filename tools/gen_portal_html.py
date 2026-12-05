@@ -171,18 +171,19 @@ pre{background:#f2f1ec;padding:10px;border-radius:5px;font-size:12.5px;white-spa
 
 <script>
 let cur='/Books',rootDir='/Books',pinRequired=false,pinCode=sessionStorage.getItem('pp_pin')||'',clockSynced=false;
-function authHdrs(extra){const h=Object.assign({},extra||{});if(pinCode)h['X-Pico-Pin']=pinCode;return h;}
+function authHdrs(extra){const h=Object.assign({'X-Pico-Portal':'1'},extra||{});if(pinCode)h['X-Pico-Pin']=pinCode;return h;}
 function showPinBar(msg){document.getElementById('pinBar').style.display='block';if(msg)document.getElementById('pinMsg').textContent=msg;}
 async function verifyPin(){
   const v=document.getElementById('pinIn').value.trim();
   if(!/^\\d{6}$/.test(v)){showPinBar('请输入 6 位数字配对码');return;}
-  const r=await fetch('/api/auth',{method:'POST',headers:{'X-Pico-Pin':v}});
+  const r=await fetch('/api/auth',{method:'POST',headers:{'X-Pico-Portal':'1','X-Pico-Pin':v}});
   const d=await r.json().catch(()=>({}));
-  if(r.ok&&d.ok){pinCode=v;sessionStorage.setItem('pp_pin',v);document.getElementById('pinBar').style.display='none';if(!clockSynced)syncTimeOnce();}
-  else{showPinBar(d.error||'配对码校验失败');}
+  if(r.ok&&d.ok){
+    pinCode=v;sessionStorage.setItem('pp_pin',v);document.getElementById('pinBar').style.display='none';
+    syncTimeOnce().finally(()=>{loadList();if(document.getElementById('morePanel').style.display!=='none'){loadClippings();loadWifiList();loadWifiScan(false);}});
+  }else{showPinBar(d.error||'配对码校验失败');}
 }
 async function syncTimeOnce(){
-  if(pinRequired&&!pinCode)return;
   try{
     const now=Math.floor(Date.now()/1000);
     const tz=-new Date().getTimezoneOffset();
@@ -200,11 +201,9 @@ const TAB_HINTS={
 function isWpTab(){return rootDir==='/wallpapers';}
 function isWpExt(n){return /\\.(jpe?g|png|bmp)$/i.test(n||'');}
 function closePreview(){document.getElementById('wpPrev').style.display='none';document.getElementById('wpPrevImg').removeAttribute('src');}
-let curItems=[];
-function jsAttr(v){return esc(JSON.stringify(v));}
-function previewWp(relPath,dispName){
-  document.getElementById('wpPrevName').textContent='🖼 '+(dispName||relPath);
-  document.getElementById('wpPrevImg').src='/api/wallpaper?name='+encodeURIComponent(relPath)+'&_='+Date.now();
+function previewWp(name){
+  document.getElementById('wpPrevName').textContent='🖼 '+name;
+  document.getElementById('wpPrevImg').src='/api/wallpaper?name='+encodeURIComponent(name)+'&_='+Date.now();
   document.getElementById('wpPrev').style.display='block';
 }
 function setTab(btn){document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));btn.classList.add('on');}
@@ -223,35 +222,40 @@ function switchRoot(r,btn){
 function showPanel(p,btn){setTab(btn);closePreview();document.getElementById('filesPanel').style.display='none';document.getElementById('morePanel').style.display='';loadClippings();loadWifiList();loadWifiScan(false);}
 async function loadList(){
   document.getElementById('curDir').textContent=cur;
-  document.getElementById('btnUp').style.display=(isWpTab()&&cur===rootDir)?'none':'';
-  const r=await fetch('/api/list?dir='+encodeURIComponent(cur));
-  const d=await r.json();
+  const r=await fetch('/api/list?dir='+encodeURIComponent(cur),{headers:authHdrs()});
+  const d=await r.json().catch(()=>({}));
+  if(r.status===401||r.status===429){
+    pinRequired=true;showPinBar(d.error||'请输入 6 位配对码后访问');
+    document.getElementById('listBox').textContent='请先验证上方 6 位配对码';
+    return;
+  }
   pinRequired=!!d.pin_required;
   if(pinRequired&&!pinCode)showPinBar();
   if(d.free_mb!==undefined)document.getElementById('freeInfo').textContent='剩余 '+d.free_mb+' MB'+(clockSynced?' · 时钟已同步':'');
-  curItems=d.items||[];
   const box=document.getElementById('listBox');
-  if(!curItems.length){box.innerHTML='<div class="sub">'+(isWpTab()?'暂无锁屏壁纸，点击右上角「上传壁纸」选择手机相册图片':'当前目录为空，点击右上角上传文件')+'</div>';return;}
+  box.textContent='';
+  if(!d.items||!d.items.length){
+    const empty=document.createElement('div');empty.className='sub';
+    empty.textContent=isWpTab()?'暂无锁屏壁纸，点击右上角「上传壁纸」选择手机相册图片':'当前目录为空，点击右上角上传文件';
+    box.appendChild(empty);return;
+  }
   const wp=isWpTab();
-  box.innerHTML=curItems.map(it=>{
+  d.items.forEach(it=>{
     const p=(cur==='/'?'':cur)+'/'+it.name;
     const canPrev=wp&&!it.is_dir&&isWpExt(it.name);
-    const wpRel=p.replace(/^\\/wallpapers\\//,'');
     const icon=it.is_dir?'📁':(canPrev?'🖼':'📄');
-    const jsP=jsAttr(p);
-    const jsN=jsAttr(it.name);
-    const jsWp=jsAttr(wpRel);
-    const onName=it.is_dir?`enterDir(${jsP})`:(canPrev?`previewWp(${jsWp},${jsN})`:'');
-    const prevBtn=canPrev?`<button onclick="previewWp(${jsWp},${jsN})">预览</button>`:'';
-    return `<div class="row">
-      <div class="name" onclick="${onName}">${icon} ${esc(it.name)}</div>
-      <div class="meta">${it.is_dir?'目录':fmtSize(it.size)}</div>
-      <div class="acts">
-        ${prevBtn}<button onclick="renItem(${jsP},${jsN})">改名</button>
-        <button onclick="delItem(${jsP})">删除</button>
-      </div>
-    </div>`;
-  }).join('');
+    const row=document.createElement('div');row.className='row';
+    const nameEl=document.createElement('div');nameEl.className='name';nameEl.textContent=icon+' '+it.name;
+    if(it.is_dir)nameEl.addEventListener('click',()=>enterDir(p));
+    else if(canPrev)nameEl.addEventListener('click',()=>previewWp(it.name));
+    const metaEl=document.createElement('div');metaEl.className='meta';metaEl.textContent=it.is_dir?'目录':fmtSize(it.size);
+    const acts=document.createElement('div');acts.className='acts';
+    if(canPrev){const pb=document.createElement('button');pb.textContent='预览';pb.addEventListener('click',()=>previewWp(it.name));acts.appendChild(pb);}
+    const rb=document.createElement('button');rb.textContent='改名';rb.addEventListener('click',()=>renItem(p,it.name));acts.appendChild(rb);
+    const db=document.createElement('button');db.textContent='删除';db.addEventListener('click',()=>delItem(p));acts.appendChild(db);
+    row.append(nameEl,metaEl,acts);
+    box.appendChild(row);
+  });
 }
 function esc(s){return s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function enterDir(p){cur=p;loadList();}
@@ -269,37 +273,13 @@ async function renItem(p,old){
   loadList();
 }
 async function delItem(p){if(!confirm('确定删除 '+p+' 吗？'))return;closePreview();await postJson('/api/delete',{path:p});loadList();}
-async function isProgressiveJpeg(f){
-  if(!/\\.jpe?g$/i.test(f.name||''))return false;
-  try{
-    const u=new Uint8Array(await f.slice(0,131072).arrayBuffer());
-    if(u.length<4||u[0]!==0xFF||u[1]!==0xD8)return false;
-    let i=2;
-    while(i+3<u.length){
-      while(i<u.length&&u[i]!==0xFF)i++;
-      while(i<u.length&&u[i]===0xFF)i++;
-      if(i>=u.length)break;
-      const m=u[i++];
-      if(m===0xD9||m===0xDA)break;
-      if(m===0x00||(m>=0xD0&&m<=0xD7))continue;
-      if(m===0xC2)return true;
-      if(m===0xC0)return false;
-      if(i+2>u.length)break;
-      const len=(u[i]<<8)|u[i+1];
-      if(len<2)break;
-      i+=len;
-    }
-  }catch(e){}
-  return false;
-}
-async function prepareWallpaper(f){
-  const progJpg=await isProgressiveJpeg(f);
+function prepareWallpaper(f){
   return new Promise(res=>{
     const url=URL.createObjectURL(f);
     const img=new Image();
     img.onload=()=>{
       const w=img.naturalWidth||0,h=img.naturalHeight||0;
-      const keep=isWpExt(f.name)&&!progJpg&&f.size<=1500000&&Math.max(w,h)<=1600;
+      const keep=isWpExt(f.name)&&f.size<=1500000&&Math.max(w,h)<=1600;
       if(keep||!w||!h){URL.revokeObjectURL(url);res({blob:f,name:f.name});return;}
       const maxEdge=1216,scale=Math.min(1,maxEdge/Math.max(w,h));
       const tw=Math.max(1,Math.round(w*scale)),th=Math.max(1,Math.round(h*scale));
@@ -309,7 +289,7 @@ async function prepareWallpaper(f){
       const base=f.name.replace(/\\.[^.]+$/,'')||'wallpaper';
       const outName=base+'.jpg';
       const emit=q=>cv.toBlob(b=>{
-        if(b&&b.size>1450000&&q>0.45){emit(+(q-0.16).toFixed(2));return;}
+        if(b&&b.size>1450000&&q>0.7){emit(0.72);return;}
         res(b?{blob:b,name:outName}:{blob:f,name:f.name});
       },'image/jpeg',q);
       emit(0.88);
@@ -322,6 +302,7 @@ function uploadOne(blob,name,overwrite,bar){
   return new Promise((res,rej)=>{
     const x=new XMLHttpRequest();
     x.open('POST',`/api/upload?dir=${encodeURIComponent(cur)}&name=${encodeURIComponent(name)}${overwrite?'&overwrite=1':''}`);
+    x.setRequestHeader('X-Pico-Portal','1');
     if(pinCode)x.setRequestHeader('X-Pico-Pin',pinCode);
     x.upload.onprogress=e=>{if(e.lengthComputable)bar.style.width=Math.round(e.loaded*100/e.total)+'%';};
     x.onload=()=>res({status:x.status,text:x.responseText});
@@ -332,7 +313,6 @@ function uploadOne(blob,name,overwrite,bar){
 async function uploadFiles(files){
   if(!files.length)return;
   const pb=document.getElementById('progBox'),bar=document.getElementById('progBar'),st=document.getElementById('upStatus');
-  if(pinRequired&&!pinCode){showPinBar('请先输入设备屏幕显示的 6 位配对码');st.textContent='✗ 请先验证 6 位配对码';document.getElementById('fileIn').value='';return;}
   pb.style.display='block';
   let okCnt=0,skipCnt=0;
   for(let i=0;i<files.length;i++){
@@ -343,14 +323,9 @@ async function uploadFiles(files){
       st.textContent=`正在优化壁纸 (${i+1}/${files.length}): ${raw.name}`;
       payload=await prepareWallpaper(raw);
     }
-    let preOverwrite=false;
-    if(curItems.some(it=>!it.is_dir&&it.name===payload.name)){
-      if(!confirm(`《${payload.name}》已存在，是否覆盖原文件？`)){skipCnt++;continue;}
-      preOverwrite=true;
-    }
     st.textContent=`正在上传 (${i+1}/${files.length}): ${payload.name}`;
     try{
-      let resp=await uploadOne(payload.blob,payload.name,preOverwrite,bar);
+      let resp=await uploadOne(payload.blob,payload.name,false,bar);
       if(resp.status===409){
         if(confirm(`《${payload.name}》已存在，是否覆盖原文件？`)){
           resp=await uploadOne(payload.blob,payload.name,true,bar);
@@ -385,10 +360,9 @@ async function sendWebClip(){
 }
 function copyBookmarklet(){
   const endpoint=location.origin+'/api/webclip'+(pinCode?('?pin='+encodeURIComponent(pinCode)):'');
-  const code=`javascript:(function(){var t=window.getSelection().toString().trim()||document.body.innerText.trim();if(!t){alert('未提取到正文');return;}var enc=0,cut=0;for(var c of t){var b=encodeURIComponent(c).length;if(enc+b>240000)break;enc+=b;cut+=c.length;}var f=document.createElement('form');f.method='POST';f.action='${endpoint}';f.target='_blank';[['title',document.title],['url',location.href],['text',t.slice(0,cut)]].forEach(function(kv){var i=document.createElement('input');i.type='hidden';i.name=kv[0];i.value=kv[1];f.appendChild(i);});document.body.appendChild(f);f.submit();f.remove();})();`;
-  const fb=()=>prompt('复制以下书签代码并粘贴为浏览器书签网址：',code);
-  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(code).then(()=>{document.getElementById('clipMsg').textContent='✓ 已复制书签代码，新建浏览器书签并粘贴为网址即可使用';}).catch(fb);}
-  else{fb();}
+  const code=`javascript:(function(){var t=window.getSelection().toString().trim()||document.body.innerText.trim();if(!t){alert('未提取到正文');return;}var f=document.createElement('form');f.method='POST';f.action='${endpoint}';f.target='_blank';[['title',document.title],['url',location.href],['text',t.slice(0,240000)]].forEach(function(kv){var i=document.createElement('input');i.type='hidden';i.name=kv[0];i.value=kv[1];f.appendChild(i);});document.body.appendChild(f);f.submit();f.remove();})();`;
+  if(navigator.clipboard){navigator.clipboard.writeText(code).then(()=>{document.getElementById('clipMsg').textContent='✓ 已复制书签代码，新建浏览器书签并粘贴为网址即可使用';});}
+  else{prompt('复制以下书签代码并粘贴为浏览器书签网址：',code);}
 }
 async function uploadOta(){
   const inp=document.getElementById('otaFile'),msg=document.getElementById('otaMsg');
@@ -409,6 +383,7 @@ async function uploadOta(){
   pb.style.display='block';bar.style.width='0%';msg.textContent='正在传输并写入备用分区...';
   const x=new XMLHttpRequest();
   x.open('POST','/api/ota');
+  x.setRequestHeader('X-Pico-Portal','1');
   if(pinCode)x.setRequestHeader('X-Pico-Pin',pinCode);
   if(sha)x.setRequestHeader('X-Pico-SHA256',sha);
   x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded*100/e.total);bar.style.width=p+'%';msg.textContent='正在无线升级 ('+p+'%)...';}};
@@ -421,7 +396,8 @@ async function uploadOta(){
   x.send(f);
 }
 async function loadClippings(){
-  const r=await fetch('/api/clippings');
+  const r=await fetch('/api/clippings',{headers:authHdrs()});
+  if(r.status===401||r.status===429){showPinBar('请输入配对码查看摘录');return;}
   document.getElementById('clipBox').textContent=r.ok?(await r.text()||'暂无读书摘录'):'暂无读书摘录';
 }
 function pickSsid(s){
@@ -433,31 +409,55 @@ function sigBars(rssi){return rssi>=-55?'▂▄▆█':rssi>=-67?'▂▄▆_':rs
 async function loadWifiList(){
   const box=document.getElementById('wifiSavedBox'),badge=document.getElementById('wifiModeBadge');
   try{
-    const r=await fetch('/api/wifi_list');
+    const r=await fetch('/api/wifi_list',{headers:authHdrs()});
+    if(r.status===401||r.status===429){showPinBar('请输入配对码查看 Wi-Fi');return;}
     if(!r.ok)throw 0;
     const d=await r.json();
     badge.textContent=(d.mode==='sta'?'局域网直连: ':'本地热点: ')+(d.active_ssid||'');
-    if(!d.saved||!d.saved.length){box.innerHTML='<div class="sub">尚未保存局域网 Wi-Fi，可从下方扫描点选或手动添加</div>';return;}
-    box.innerHTML=d.saved.map(s=>{
-      const act=(d.mode==='sta'&&d.active_ssid===s)?' <span class="meta">[当前已连]</span>':'';
-      const js=jsAttr(s);
-      return `<div class="row"><div class="name">📶 ${esc(s)}${act}</div><div class="acts"><button onclick="pickSsid(${js})">改密</button><button onclick="delWifi(${js})">删除</button></div></div>`;
-    }).join('');
+    box.textContent='';
+    if(!d.saved||!d.saved.length){
+      const empty=document.createElement('div');empty.className='sub';
+      empty.textContent='尚未保存局域网 Wi-Fi，可从下方扫描点选或手动添加';
+      box.appendChild(empty);return;
+    }
+    d.saved.forEach(s=>{
+      const row=document.createElement('div');row.className='row';
+      const nameEl=document.createElement('div');nameEl.className='name';nameEl.textContent='📶 '+s;
+      if(d.mode==='sta'&&d.active_ssid===s){
+        const tag=document.createElement('span');tag.className='meta';tag.textContent=' [当前已连]';
+        nameEl.appendChild(tag);
+      }
+      const acts=document.createElement('div');acts.className='acts';
+      const pb=document.createElement('button');pb.textContent='改密';pb.addEventListener('click',()=>pickSsid(s));
+      const db=document.createElement('button');db.textContent='删除';db.addEventListener('click',()=>delWifi(s));
+      acts.append(pb,db);
+      row.append(nameEl,acts);
+      box.appendChild(row);
+    });
   }catch(e){box.textContent='无法读取已保存列表';}
 }
 async function loadWifiScan(refresh){
   const box=document.getElementById('wifiScanBox'),btn=document.getElementById('scanBtn');
   if(refresh){btn.disabled=true;btn.textContent='扫描中...';box.textContent='正在扫描附近 2.4 GHz Wi-Fi（约 2 秒）...';}
   try{
-    const r=await fetch('/api/wifi_scan'+(refresh?'?refresh=1':''));
+    const r=await fetch('/api/wifi_scan'+(refresh?'?refresh=1':''),{headers:authHdrs()});
+    if(r.status===401||r.status===429){showPinBar('请输入配对码扫描 Wi-Fi');return;}
     if(!r.ok)throw 0;
     const d=await r.json();
-    if(!d.aps||!d.aps.length){box.innerHTML='<div class="sub">暂未发现附近 2.4 GHz Wi-Fi，可点击右上角重新扫描</div>';}
-    else{
-      box.innerHTML=d.aps.map(a=>{
-        const js=jsAttr(a.ssid);
-        return `<div class="row" style="cursor:pointer" onclick="pickSsid(${js})"><div class="name">${a.auth?'🔒':'🔓'} ${esc(a.ssid)}</div><div class="meta">${sigBars(a.rssi)} ${a.rssi}dBm · CH${a.ch}</div></div>`;
-      }).join('');
+    box.textContent='';
+    if(!d.aps||!d.aps.length){
+      const empty=document.createElement('div');empty.className='sub';
+      empty.textContent='暂未发现附近 2.4 GHz Wi-Fi，可点击右上角重新扫描';
+      box.appendChild(empty);
+    }else{
+      d.aps.forEach(a=>{
+        const row=document.createElement('div');row.className='row';row.style.cursor='pointer';
+        row.addEventListener('click',()=>pickSsid(a.ssid));
+        const nameEl=document.createElement('div');nameEl.className='name';nameEl.textContent=(a.auth?'🔒 ':'🔓 ')+a.ssid;
+        const metaEl=document.createElement('div');metaEl.className='meta';metaEl.textContent=sigBars(a.rssi)+' '+a.rssi+'dBm · CH'+a.ch;
+        row.append(nameEl,metaEl);
+        box.appendChild(row);
+      });
     }
   }catch(e){box.textContent='扫描失败，请稍后重试';}
   finally{if(refresh){btn.disabled=false;btn.textContent='🔍 重新扫描 2.4G';}}
@@ -481,7 +481,7 @@ async function saveWifi(){
     document.getElementById('wifiMsg').textContent='保存失败，请检查配对码、名称/密码长度或存储状态';
   }
 }
-loadList().finally(()=>syncTimeOnce());
+syncTimeOnce().finally(()=>loadList());
 </script>
 </body>
 </html>

@@ -28,6 +28,10 @@ extern "C" {
 /// Bind initialized Read Pico hardware handles and mount LittleFS partitions.
 bool pp_board_bind_hardware(read_pico_handle_t *hw, int16_t calibrated_vcom_mv);
 
+/// 同步记录开机白灯覆盖态，避免 app_main 与 pp_app_init 重复发送 PMU LED 命令。
+/// Sync wake-LED override state so pp_app_init skips duplicate PMU LED_SET commands.
+void pp_board_mark_wake_led_active(bool active);
+
 /// 出厂未标定 VCOM 时的拦截标定页（唯一允许调用 read_pico_pmu_vcom_set 的入口）。
 /// Factory VCOM calibration gate when PMU VCOM is unset at manufacture.
 int16_t pp_vcom_factory_gate(read_pico_handle_t *hw);

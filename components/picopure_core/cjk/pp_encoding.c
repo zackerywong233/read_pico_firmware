@@ -108,7 +108,10 @@ pp_encoding_t pp_encoding_detect(const uint8_t *sample, size_t len, size_t *out_
         if (out_bom_bytes) *out_bom_bytes = 3;
         return PP_ENC_UTF8_BOM;
     }
-    if (len >= 2 && sample[0] == 0xFFU && sample[1] == 0xFEU) {
+    // 跳过 UTF-32 LE BOM (FF FE 00 00) 避免误判为 UTF-16 LE。
+    // Do not misclassify UTF-32 LE BOM (FF FE 00 00) as UTF-16 LE.
+    if (len >= 2 && sample[0] == 0xFFU && sample[1] == 0xFEU &&
+        !(len >= 4 && sample[2] == 0x00U && sample[3] == 0x00U)) {
         if (out_bom_bytes) *out_bom_bytes = 2;
         return PP_ENC_UTF16_LE;
     }
@@ -118,6 +121,18 @@ pp_encoding_t pp_encoding_detect(const uint8_t *sample, size_t len, size_t *out_
     }
 
     size_t check_len = len > 4096U ? 4096U : len;
+    // 检测无 BOM 的 UTF-16LE / UTF-16BE（大量交替 0x00 字节）防止被 UTF-8 误吞。
+    // Detect BOM-less UTF-16 via high even/odd NUL byte ratio before UTF-8 validation.
+    if (check_len >= 16U) {
+        size_t even_nul = 0, odd_nul = 0;
+        for (size_t i = 0; i + 1 < check_len; i += 2) {
+            if (sample[i] == 0x00U) even_nul++;
+            if (sample[i + 1] == 0x00U) odd_nul++;
+        }
+        size_t pairs = check_len / 2U;
+        if (odd_nul * 4U >= pairs && even_nul * 8U < pairs) return PP_ENC_UTF16_LE;
+        if (even_nul * 4U >= pairs && odd_nul * 8U < pairs) return PP_ENC_UTF16_BE;
+    }
     if (validate_utf8_sample(sample, check_len)) {
         return PP_ENC_UTF8;
     }
@@ -192,8 +207,8 @@ uint32_t pp_encoding_next_cp(pp_encoding_t enc, const uint8_t *buf, size_t len, 
             ? (uint16_t)(buf[p] | (buf[p + 1] << 8))
             : (uint16_t)((buf[p] << 8) | buf[p + 1]);
         p += 2;
-        if (w1 >= 0xD800U && w1 <= 0xDFFFU) {
-            if (w1 <= 0xDBFFU && p + 1 < len) {
+        if (w1 >= 0xD800U && w1 <= 0xDBFFU) {
+            if (p + 1 < len) {
                 uint16_t w2 = (enc == PP_ENC_UTF16_LE)
                     ? (uint16_t)(buf[p] | (buf[p + 1] << 8))
                     : (uint16_t)((buf[p] << 8) | buf[p + 1]);
@@ -203,13 +218,18 @@ uint32_t pp_encoding_next_cp(pp_encoding_t enc, const uint8_t *buf, size_t len, 
                 }
             }
             *io_pos = p;
-            return 0xFFFDU;
+            return 0xFFFDU; // 孤立高代理回退替换符 / Unpaired high surrogate -> U+FFFD
+        }
+        if (w1 >= 0xDC00U && w1 <= 0xDFFFU) {
+            *io_pos = p;
+            return 0xFFFDU; // 孤立低代理回退替换符 / Unpaired low surrogate -> U+FFFD
         }
         *io_pos = p;
         return w1;
     }
 
-    // UTF-8 / UTF-8 BOM
+    // UTF-8 / UTF-8 BOM（严格拦截过长编码、代理区与 >U+10FFFF，杜绝伪 NUL 截断正文）
+    // UTF-8 / UTF-8 BOM (strictly reject overlong sequences, surrogates & >U+10FFFF)
     uint8_t c = buf[p];
     if (c < 0x80U) {
         *io_pos = p + 1;
@@ -218,7 +238,7 @@ uint32_t pp_encoding_next_cp(pp_encoding_t enc, const uint8_t *buf, size_t len, 
     if ((c & 0xE0U) == 0xC0U && p + 1 < len && (buf[p + 1] & 0xC0U) == 0x80U) {
         uint32_t cp = ((uint32_t)(c & 0x1FU) << 6) | (buf[p + 1] & 0x3FU);
         *io_pos = p + 2;
-        return (cp >= 0x80U) ? cp : 0xFFFDU;
+        return cp >= 0x80U ? cp : 0xFFFDU;
     }
     if ((c & 0xF0U) == 0xE0U && p + 2 < len &&
         (buf[p + 1] & 0xC0U) == 0x80U && (buf[p + 2] & 0xC0U) == 0x80U) {
@@ -229,7 +249,7 @@ uint32_t pp_encoding_next_cp(pp_encoding_t enc, const uint8_t *buf, size_t len, 
         if (cp < 0x800U || (cp >= 0xD800U && cp <= 0xDFFFU)) return 0xFFFDU;
         return cp;
     }
-    if ((c & 0xF8U) == 0xF0U && p + 3 < len &&
+    if (c >= 0xF0U && c <= 0xF4U && p + 3 < len &&
         (buf[p + 1] & 0xC0U) == 0x80U && (buf[p + 2] & 0xC0U) == 0x80U &&
         (buf[p + 3] & 0xC0U) == 0x80U) {
         uint32_t cp = ((uint32_t)(c & 0x07U) << 18) |

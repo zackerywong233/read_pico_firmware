@@ -19,6 +19,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,6 +67,7 @@ typedef struct {
     FILE            *fp_main;                      ///< 查词会话期临时打开的文件句柄
     FILE            *fp_idx;                       ///< 查词会话期临时打开的 .idx 句柄
     uint32_t         entry_count;
+    uint64_t         main_file_size;               ///< 主数据文件字节大小（防偏移溢出越界） / Main file byte size
     // .pdict 字段
     uint32_t         payload_file_off;
     pdict_idx_rec_t *pdict_idx;                    ///< 小词典常驻 PSRAM 索引（<=4096 词）
@@ -77,12 +79,16 @@ typedef struct {
     bool             sd_offset_64bit;
     bool             sd_raw_strcmp;                ///< 若 .idx 按原始 strcmp 排序则为 true
     char             sd_sametype[16];              ///< .ifo 中的 sametypesequence
-    // Dictzip (.dict.dz) 随机访问分块表
+    // Dictzip (.dict.dz) 随机访问分块表与会话单块缓存
     bool             sd_is_dictzip;
     uint32_t         dz_data_off;                  ///< 第 0 块压缩数据在 .dict.dz 中的起始偏移
     uint16_t         dz_chlen;                     ///< 单块解压后字节数（常见 58315）
     uint16_t         dz_chcnt;                     ///< 分块总数
     uint16_t        *dz_chunks;                    ///< 每块压缩字节长度表
+    uint8_t         *dz_cache_buf;                 ///< 会话期内最近解压块缓存（查完释放） / Per-session chunk cache
+    uint32_t         dz_cache_idx;
+    size_t           dz_cache_len;
+    bool             dz_cache_valid;
 } loaded_dict_t;
 
 static loaded_dict_t    s_dicts[MAX_LOADED_DICTS];
@@ -144,6 +150,12 @@ static void close_slot_handles(loaded_dict_t *d) {
     if (d->fp_idx) {
         fclose(d->fp_idx);
         d->fp_idx = NULL;
+    }
+    if (d->dz_cache_buf) {
+        hal_psram_free(d->dz_cache_buf);
+        d->dz_cache_buf   = NULL;
+        d->dz_cache_len   = 0;
+        d->dz_cache_valid = false;
     }
 }
 
@@ -359,11 +371,18 @@ static bool decompress_idx_gz_to_file(const char *gz_path, const char *idx_path)
         return false;
     }
     long fsz = ftell(f_in);
-    if (fsz <= (long)data_off + 8L) {
+    const uint64_t k_max_gz_in  = 32ULL * 1024ULL * 1024ULL;
+    const uint64_t k_max_gz_out = 64ULL * 1024ULL * 1024ULL;
+    if (fsz <= 0 || (uint64_t)fsz <= (uint64_t)data_off + 8ULL) {
         fclose(f_in);
         return false;
     }
-    uint32_t comp_total = (uint32_t)(fsz - (long)data_off - 8L);
+    uint64_t comp_total64 = (uint64_t)fsz - (uint64_t)data_off - 8ULL;
+    if (comp_total64 == 0ULL || comp_total64 > k_max_gz_in) {
+        fclose(f_in);
+        return false;
+    }
+    uint32_t comp_total = (uint32_t)comp_total64;
     if (fseek(f_in, (long)data_off, SEEK_SET) != 0) {
         fclose(f_in);
         return false;
@@ -387,6 +406,7 @@ static bool decompress_idx_gz_to_file(const char *gz_path, const char *idx_path)
         tinfl_init(decomp);
         size_t in_avail = 0, in_pos = 0, out_pos = 0;
         uint32_t rem = comp_total;
+        uint64_t total_out = 0ULL;
         for (;;) {
             if (in_pos >= in_avail && rem > 0) {
                 size_t to_rd = rem > in_cap ? in_cap : rem;
@@ -405,10 +425,17 @@ static bool decompress_idx_gz_to_file(const char *gz_path, const char *idx_path)
                                                out_ring, out_ring + out_pos, &out_bytes, flags);
             in_pos += in_bytes;
             if (out_bytes > 0) {
+                // 拦截 gzip 炸弹：超过 64 MB 立即中止并删除 .part，防止写满 SD 卡或启动 WDT 死循环。
+                // Block gzip bombs (>64 MB) to prevent SD exhaustion and boot-loop WDT resets.
+                if (total_out + (uint64_t)out_bytes > k_max_gz_out) {
+                    ok = false;
+                    break;
+                }
                 if (fwrite(out_ring + out_pos, 1, out_bytes, f_out) != out_bytes) {
                     ok = false;
                     break;
                 }
+                total_out += (uint64_t)out_bytes;
                 out_pos = (out_pos + out_bytes) & (TINFL_LZ_DICT_SIZE - 1U);
             }
             if (st == TINFL_STATUS_DONE) {
@@ -425,15 +452,27 @@ static bool decompress_idx_gz_to_file(const char *gz_path, const char *idx_path)
     if (in_buf)   hal_psram_free(in_buf);
     if (decomp)   hal_psram_free(decomp);
 #else
-    if (comp_total <= 32U * 1024U * 1024U) {
+    // 宿主路径先读 gzip 尾部 ISIZE 预检并限时解压，避免恶意压缩包 OOM。
+    // Pre-check gzip ISIZE trailer and enforce 64 MB cap on host path too.
+    uint8_t trl[8] = { 0 };
+    uint32_t isize_hint = 0;
+    if (fseek(f_in, fsz - 8L, SEEK_SET) == 0 && fread(trl, 1, 8, f_in) == 8) {
+        isize_hint = rd_le32(trl + 4);
+    }
+    if (isize_hint <= k_max_gz_out && fseek(f_in, (long)data_off, SEEK_SET) == 0) {
         uint8_t *comp = (uint8_t *)hal_psram_alloc(comp_total);
         if (comp && fread(comp, 1, comp_total, f_in) == comp_total) {
-            int out_len = 0;
-            char *dec = stbi_zlib_decode_noheader_malloc((const char *)comp, (int)comp_total, &out_len);
-            if (dec && out_len > 0) {
-                ok = (fwrite(dec, 1, (size_t)out_len, f_out) == (size_t)out_len);
+            size_t cap_out = isize_hint > 0U ? (size_t)isize_hint : (size_t)k_max_gz_out;
+            if (cap_out > (size_t)k_max_gz_out) cap_out = (size_t)k_max_gz_out;
+            uint8_t *dec = (uint8_t *)hal_psram_alloc(cap_out);
+            if (dec) {
+                int out_len = stbi_zlib_decode_noheader_buffer((char *)dec, (int)cap_out,
+                                                               (const char *)comp, (int)comp_total);
+                if (out_len > 0 && (uint64_t)out_len <= k_max_gz_out) {
+                    ok = (fwrite(dec, 1, (size_t)out_len, f_out) == (size_t)out_len);
+                }
+                hal_psram_free(dec);
             }
-            if (dec) stbi_image_free(dec);
         }
         if (comp) hal_psram_free(comp);
     }
@@ -462,50 +501,67 @@ static bool read_dictzip_slice(loaded_dict_t *d, uint32_t data_off, uint8_t *dst
     uint32_t c_off = data_off % d->dz_chlen;
     if (c_idx >= d->dz_chcnt) return false;
 
-    uint32_t file_off = d->dz_data_off;
+    uint64_t file_off = (uint64_t)d->dz_data_off;
     for (uint32_t i = 0; i < c_idx; ++i) {
-        file_off += d->dz_chunks[i];
+        file_off += (uint64_t)d->dz_chunks[i];
     }
 
-    uint8_t *chunk_out = (uint8_t *)hal_psram_alloc((size_t)d->dz_chlen + 64U);
-    if (!chunk_out) return false;
+    if (!d->dz_cache_buf) {
+        d->dz_cache_buf = (uint8_t *)hal_psram_alloc((size_t)d->dz_chlen + 64U);
+        if (!d->dz_cache_buf) return false;
+    }
 
     size_t copied = 0;
     while (copied < want_len && c_idx < d->dz_chcnt) {
         uint16_t clen = d->dz_chunks[c_idx];
         if (clen == 0) break;
-        // 附加 5 字节空 BFINAL=1 stored 块，使 dictzip Z_FULL_FLUSH 分块可直接作为标准原始 DEFLATE 流解压。
-        // Append a 5-byte empty BFINAL=1 stored block so Z_FULL_FLUSH dictzip chunks inflate cleanly.
-        uint8_t *comp = (uint8_t *)hal_psram_alloc((size_t)clen + 5U);
-        if (!comp) break;
-        bool rd_ok = (fseek(d->fp_main, (long)file_off, SEEK_SET) == 0 &&
-                      fread(comp, 1, clen, d->fp_main) == clen);
-        if (!rd_ok) {
-            hal_psram_free(comp);
-            break;
-        }
-        comp[clen + 0U] = 0x01U;
-        comp[clen + 1U] = 0x00U;
-        comp[clen + 2U] = 0x00U;
-        comp[clen + 3U] = 0xFFU;
-        comp[clen + 4U] = 0xFFU;
-
         size_t got_chunk = 0;
-        bool inf_ok = dict_raw_inflate(comp, (size_t)clen + 5U, chunk_out,
-                                       (size_t)d->dz_chlen + 32U, &got_chunk);
-        hal_psram_free(comp);
-        if (!inf_ok || c_off >= got_chunk) break;
+        if (d->dz_cache_valid && d->dz_cache_idx == c_idx) {
+            got_chunk = d->dz_cache_len;
+        } else {
+            if (file_off > (uint64_t)LONG_MAX ||
+                (d->main_file_size > 0ULL && (file_off > d->main_file_size ||
+                                              (uint64_t)clen > d->main_file_size - file_off))) {
+                break;
+            }
+            // 附加 5 字节空 BFINAL=1 stored 块，使 dictzip Z_FULL_FLUSH 分块可直接作为标准原始 DEFLATE 流解压。
+            // Append a 5-byte empty BFINAL=1 stored block so Z_FULL_FLUSH dictzip chunks inflate cleanly.
+            uint8_t *comp = (uint8_t *)hal_psram_alloc((size_t)clen + 5U);
+            if (!comp) break;
+            bool rd_ok = (fseek(d->fp_main, (long)file_off, SEEK_SET) == 0 &&
+                          fread(comp, 1, clen, d->fp_main) == clen);
+            if (!rd_ok) {
+                hal_psram_free(comp);
+                break;
+            }
+            comp[clen + 0U] = 0x01U;
+            comp[clen + 1U] = 0x00U;
+            comp[clen + 2U] = 0x00U;
+            comp[clen + 3U] = 0xFFU;
+            comp[clen + 4U] = 0xFFU;
+
+            bool inf_ok = dict_raw_inflate(comp, (size_t)clen + 5U, d->dz_cache_buf,
+                                           (size_t)d->dz_chlen + 32U, &got_chunk);
+            hal_psram_free(comp);
+            if (!inf_ok) {
+                d->dz_cache_valid = false;
+                break;
+            }
+            d->dz_cache_idx   = c_idx;
+            d->dz_cache_len   = got_chunk;
+            d->dz_cache_valid = true;
+        }
+        if (c_off >= got_chunk) break;
 
         size_t avail = got_chunk - c_off;
         size_t take  = (want_len - copied < avail) ? (want_len - copied) : avail;
-        memcpy(dst + copied, chunk_out + c_off, take);
+        memcpy(dst + copied, d->dz_cache_buf + c_off, take);
         copied   += take;
-        file_off += clen;
+        file_off += (uint64_t)clen;
         c_idx++;
         c_off = 0;
     }
 
-    hal_psram_free(chunk_out);
     if (out_got) *out_got = copied;
     return copied > 0;
 }
@@ -560,12 +616,26 @@ static bool open_pdict_file(loaded_dict_t *slot, const char *path, bool is_built
         return false;
     }
 
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return false;
+    }
+    long fsz = ftell(f);
+    uint64_t payload_off64 = 16ULL + (uint64_t)count * 8ULL;
+    if (fsz <= 0 || (uint64_t)fsz < payload_off64 || payload_off64 > (uint64_t)UINT32_MAX ||
+        fseek(f, 16L, SEEK_SET) != 0) {
+        fclose(f);
+        if (!is_builtin) record_issue(".pdict 索引表不完整");
+        return false;
+    }
+
     close_dict_slot(slot);
     slot->active           = true;
     slot->is_builtin       = is_builtin;
     slot->fmt              = DICT_FMT_PDICT;
     slot->entry_count      = count;
-    slot->payload_file_off = 16U + count * 8U;
+    slot->main_file_size   = (uint64_t)fsz;
+    slot->payload_file_off = (uint32_t)payload_off64;
     snprintf(slot->path_main, sizeof(slot->path_main), "%s", path);
     if (is_builtin) {
         snprintf(slot->name, sizeof(slot->name), "内置词典");
@@ -594,11 +664,6 @@ static bool open_pdict_file(loaded_dict_t *slot, const char *path, bool is_built
                 slot->pdict_idx[i].phon_len       = raw[7];
             }
         }
-    } else if (fseek(f, 0, SEEK_END) != 0 || ftell(f) < (long)slot->payload_file_off) {
-        slot->active = false;
-        fclose(f);
-        if (!is_builtin) record_issue(".pdict 索引表不完整");
-        return false;
     }
     fclose(f);
     return true;
@@ -700,6 +765,13 @@ static bool open_stardict_triplet(loaded_dict_t *slot, const char *ifo_path) {
             return false;
         }
     }
+
+    struct stat st_dict;
+    if (stat(dict_path, &st_dict) != 0 || st_dict.st_size <= 0) {
+        record_issue("无法获取 StarDict 数据文件大小");
+        return false;
+    }
+    uint64_t dict_fsz = (uint64_t)st_dict.st_size;
 
     uint32_t  dz_data_off = 0;
     uint16_t  dz_chlen    = 0;
@@ -850,6 +922,7 @@ static bool open_stardict_triplet(loaded_dict_t *slot, const char *ifo_path) {
     slot->is_builtin       = false;
     slot->fmt              = DICT_FMT_STARDICT;
     slot->entry_count      = actual;
+    slot->main_file_size   = dict_fsz;
     slot->sd_blk_offsets   = offs;
     slot->sd_blk_count     = blk_cnt;
     slot->sd_stride        = stride;
@@ -1059,8 +1132,14 @@ static bool query_pdict(loaded_dict_t *d, const char *key, pp_dict_match_t *out)
             rec.phon_len       = raw[7];
         }
 
+        uint64_t pos64 = (uint64_t)d->payload_file_off + (uint64_t)rec.payload_offset;
+        if (pos64 > (uint64_t)LONG_MAX ||
+            (d->main_file_size > 0ULL && (pos64 > d->main_file_size ||
+                                          (uint64_t)rec.head_len > d->main_file_size - pos64))) {
+            return false;
+        }
         char head[256];
-        if (fseek(d->fp_main, (long)(d->payload_file_off + rec.payload_offset), SEEK_SET) != 0 ||
+        if (fseek(d->fp_main, (long)pos64, SEEK_SET) != 0 ||
             fread(head, 1, rec.head_len, d->fp_main) != rec.head_len) return false;
         head[rec.head_len] = '\0';
 
@@ -1072,11 +1151,18 @@ static bool query_pdict(loaded_dict_t *d, const char *key, pp_dict_match_t *out)
         } else {
             uint8_t buf[768];
             size_t to_read = rec.record_len < sizeof(buf) - 1U ? rec.record_len : sizeof(buf) - 1U;
-            if (fseek(d->fp_main, (long)(d->payload_file_off + rec.payload_offset), SEEK_SET) != 0 ||
+            if (d->main_file_size > 0ULL && (uint64_t)to_read > d->main_file_size - pos64) {
+                to_read = (size_t)(d->main_file_size - pos64);
+            }
+            if (fseek(d->fp_main, (long)pos64, SEEK_SET) != 0 ||
                 fread(buf, 1, to_read, d->fp_main) != to_read) return false;
             buf[to_read] = '\0';
 
             if ((size_t)rec.head_len + 1U + (size_t)rec.phon_len + 1U > to_read) return false;
+            // 强制校验/封口 NUL 分隔符，防止损坏 .pdict 越界串读。
+            // Enforce NUL terminators at field boundaries to prevent OOB reads on corrupt .pdict payloads.
+            buf[rec.head_len] = '\0';
+            buf[(size_t)rec.head_len + 1U + (size_t)rec.phon_len] = '\0';
             const char *h_str = (const char *)buf;
             const char *p_str = h_str + rec.head_len + 1U;
             const char *d_str = p_str + rec.phon_len + 1U;
@@ -1172,6 +1258,12 @@ static bool query_stardict(loaded_dict_t *d, const char *key, pp_dict_match_t *o
         if (bpos + rec_len > blen) break;
 
         const uint8_t *meta = nul + 1;
+        if (d->sd_offset_64bit && rd_be32(meta) != 0U) {
+            // 拒绝超出 4GB 地址空间的高 32 位非零偏移，避免静默截断读错词条。
+            // Reject 64-bit offsets with non-zero high 32-bit word instead of silently truncating.
+            bpos += rec_len;
+            continue;
+        }
         uint32_t data_off = d->sd_offset_64bit ? rd_be32(meta + 4) : rd_be32(meta);
         uint32_t data_sz  = d->sd_offset_64bit ? rd_be32(meta + 8) : rd_be32(meta + 4);
         bpos += rec_len;
@@ -1460,38 +1552,39 @@ bool pp_dict_lookup_on_page(const pp_typeset_page_t *page, int glyph_index,
         }
     }
 
-    // 3. 含字词回退：当用户长按在多字词的第 2..4 字上且正向未命中多字词时，
-    //    自动向前扩展 1..3 字匹配包含该字的词组/成语，并将单字候保留在后供 [-缩字] 切换。
-    // 3. Containing-word fallback when long-pressing a non-leading char of a CJK word/idiom.
+    // 3. 含字词回退：复用 out_res->candidates 槽位（零额外 2.8KB 栈数组），将单字候选保留在末位供 [-缩字] 切换。
+    // 3. Containing-word fallback reusing out_res->candidates directly to save ~2.8 KB of stack space.
     if (!has_forward_multi) {
-        pp_dict_match_t single_backup;
         bool had_single = (out_res->count == 1);
-        if (had_single) single_backup = out_res->candidates[0];
+        int  extra_cnt  = 0;
+        int  max_extra  = PP_DICT_MAX_CANDIDATES - (had_single ? 1 : 0);
+        int  base_idx   = had_single ? 1 : 0;
 
-        pp_dict_match_t extra[PP_DICT_MAX_CANDIDATES];
-        int extra_cnt = 0;
-        for (int span = 4; span >= 2 && extra_cnt < PP_DICT_MAX_CANDIDATES - (had_single ? 1 : 0); --span) {
-            for (int shift = 1; shift < span && extra_cnt < PP_DICT_MAX_CANDIDATES - (had_single ? 1 : 0); ++shift) {
+        for (int span = 4; span >= 2 && extra_cnt < max_extra; --span) {
+            for (int shift = 1; shift < span && extra_cnt < max_extra; ++shift) {
                 int st = glyph_index - shift;
                 char query[24];
                 if (!extract_cjk_span(page, st, span, query, sizeof(query))) continue;
 
-                pp_dict_match_t m;
-                if (pp_dict_lookup_exact(query, &m)) {
-                    m.glyph_start = (uint16_t)st;
-                    m.glyph_end   = (uint16_t)(st + span);
-                    extra[extra_cnt++] = m;
+                pp_dict_match_t *dst = &out_res->candidates[base_idx + extra_cnt];
+                if (pp_dict_lookup_exact(query, dst)) {
+                    dst->glyph_start = (uint16_t)st;
+                    dst->glyph_end   = (uint16_t)(st + span);
+                    extra_cnt++;
                     break;
                 }
             }
         }
         if (extra_cnt > 0) {
-            out_res->count = 0;
-            for (int i = 0; i < extra_cnt; ++i) {
-                out_res->candidates[out_res->count++] = extra[i];
-            }
-            if (had_single && out_res->count < PP_DICT_MAX_CANDIDATES) {
-                out_res->candidates[out_res->count++] = single_backup;
+            if (had_single) {
+                pp_dict_match_t single = out_res->candidates[0];
+                for (int i = 0; i < extra_cnt; ++i) {
+                    out_res->candidates[i] = out_res->candidates[i + 1];
+                }
+                out_res->candidates[extra_cnt] = single;
+                out_res->count = (uint8_t)(extra_cnt + 1);
+            } else {
+                out_res->count = (uint8_t)extra_cnt;
             }
             out_res->found = true;
         }

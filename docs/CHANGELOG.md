@@ -1,5 +1,14 @@
 # 版本变更 / Changelog
 
+## v2.2.0 · 墨简 (PicoPure) · 2026-12-06
+
+- **固件稳定性与资源边界加固**：修复存储恢复、异常输入解析、字体/图片解码、词典检索、无线凭据与板级 I/O 的边界问题；加强 SD 卡异常、睡眠恢复、OTA 与掉电写入路径的恢复能力，并补充对应回归覆盖。
+  **Firmware reliability and resource-bound hardening**: fix edge cases in storage recovery, malformed-input parsing, font/image decoding, dictionary lookup, Wi-Fi credentials, and board I/O; strengthen recovery across SD faults, sleep/resume, OTA, and interrupted writes with regression coverage.
+- **启动与运行效率**：减少冷启动期间的同步工作，优化字库、词典、图片和文本的按需加载与流式处理；启用更完整的崩溃诊断配置。
+  **Boot and runtime efficiency**: reduce synchronous work during cold boot and improve lazy loading and streaming for fonts, dictionaries, images, and books; enable fuller crash diagnostics.
+- **浏览器刷机发布链路**：合并镜像校验分区边界、ESP 镜像校验和与 ESP32-S3 产品头；发布时为刷机清单写入固件 SHA-256 和大小，部署前再次校验 Release 镜像。
+  **Browser flasher release pipeline**: validate merged-image partition boundaries, ESP image checksums, and the ESP32-S3 product header; publish firmware SHA-256 and size in the flasher manifest and verify the Release image before deployment.
+
 ## v2.1.12 · 墨简 (PicoPure) · 2026-12-04
 
 - **修复与加固**：修复冷启动与睡眠唤醒、按键/USB 拔线事件、无线传书与 OTA 清理、外置书籍格式解析、EPUB/插图内存边界及阅读状态恢复中的审查问题；刷机页加强芯片与 Flash 容量核验、异常连接清理，并在保留设置升级时完整保留镜像内部空白区，避免旧固件数据残留。宿主回归测试通过 902 项断言。

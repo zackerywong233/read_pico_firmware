@@ -22,12 +22,17 @@ CONFIG_SPI_FLASH_HPM_DC_DISABLE=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_120M=y
+CONFIG_SPIRAM_MEMTEST=n
 CONFIG_SPIRAM_TIMING_TUNING_POINT_VIA_TEMPERATURE_SENSOR=n
 CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
 CONFIG_ESP32S3_DATA_CACHE_64KB=y
+
+# 精简 Bootloader 启动串口日志，缩短冷启动引导耗时
+# Quiet bootloader INFO logs to speed up cold boot
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
 
 # 双 OTA 回滚保护与 LittleFS 自定义分区表
 # Dual OTA rollback protection and LittleFS custom partition table
@@ -59,8 +64,11 @@ CONFIG_HTTPD_MAX_URI_LEN=1024
 # TinyUSB MSC for USB-C driverless mass storage mode
 CONFIG_TINYUSB_MSC_ENABLED=y
 
-# 激活预留的 coredump 分区用于崩溃落盘诊断
-# Enable ELF core dumps to the reserved coredump flash partition
+# 激活预留的 coredump 分区与看门狗 Panic/轻量堆毒化检测，保障 Crash Guard 与事后排障
+# Enable ELF core dumps, task WDT panic (for Crash Guard), and light heap poisoning
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+CONFIG_HEAP_POISONING_LIGHT=y
 CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
 CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
 CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y

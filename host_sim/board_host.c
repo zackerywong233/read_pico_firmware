@@ -48,6 +48,7 @@ static char s_state_dir[256]  = "./host_sim/sim_state";
 static char s_sdcard_dir[256] = "./host_sim/sim_sdcard";
 static char s_dump_dir[256]   = "";
 static bool s_sd_mounted      = true;
+static bool s_no_sd_forced    = false;
 static bool s_safe_mode       = false;
 
 static int      s_battery_pct         = 86;
@@ -266,7 +267,8 @@ void hal_display_commit_wake_hint(void) {
 #endif
 }
 
-void hal_display_commit_boot_anim_frame(void) {
+void hal_display_commit_boot_anim_frame(bool finish_poweroff) {
+    (void)finish_poweroff;
     if (!s_has_dirty) return;
     bool cold_wash = (s_commit_count == 0U && !s_boot_washed);
     if (cold_wash) s_boot_washed = true;
@@ -345,7 +347,7 @@ bool hal_input_wait_event(hal_input_event_t *out_ev, uint32_t timeout_ms) {
                 out_ev->key_id = st->key_id;
                 return true;
             case STEP_WAIT_MS:
-                s_sim_clock_offset_ms += (uint64_t)st->a;
+                if (st->a > 0) s_sim_clock_offset_ms += (uint64_t)st->a;
                 return false;
             case STEP_BATTERY:
                 s_battery_pct = st->a;
@@ -413,9 +415,13 @@ bool hal_input_wait_event(hal_input_event_t *out_ev, uint32_t timeout_ms) {
                 int ww = 1, wh = 1;
                 uint16_t lw = hal_display_width(), lh = hal_display_height();
                 SDL_GetWindowSize(s_win, &ww, &wh);
+                int mx = (e.button.x * (int)lw) / (ww > 0 ? ww : 1);
+                int my = (e.button.y * (int)lh) / (wh > 0 ? wh : 1);
+                if (mx < 0) mx = 0; else if (mx >= (int)lw) mx = (int)lw - 1;
+                if (my < 0) my = 0; else if (my >= (int)lh) my = (int)lh - 1;
                 s_mouse_down  = true;
-                s_mdown_x     = (e.button.x * (int)lw) / (ww > 0 ? ww : 1);
-                s_mdown_y     = (e.button.y * (int)lh) / (wh > 0 ? wh : 1);
+                s_mdown_x     = mx;
+                s_mdown_y     = my;
                 s_mdown_ms    = hal_uptime_ms();
                 s_mhold_fired = false;
             } else if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT && s_mouse_down) {
@@ -424,6 +430,8 @@ bool hal_input_wait_event(hal_input_event_t *out_ev, uint32_t timeout_ms) {
                 SDL_GetWindowSize(s_win, &ww, &wh);
                 int rx = (e.button.x * (int)lw) / (ww > 0 ? ww : 1);
                 int ry = (e.button.y * (int)lh) / (wh > 0 ? wh : 1);
+                if (rx < 0) rx = 0; else if (rx >= (int)lw) rx = (int)lw - 1;
+                if (ry < 0) ry = 0; else if (ry >= (int)lh) ry = (int)lh - 1;
                 s_mouse_down = false;
                 if (!s_mhold_fired) {
                     int dx = rx - s_mdown_x;
@@ -474,7 +482,11 @@ const char *hal_state_root(void)  { return s_state_dir; }
 const char *hal_sdcard_root(void) { return s_sdcard_dir; }
 
 bool hal_storage_mount(const char *mount_point) {
-    if (mount_point && mount_point[0]) {
+    if (s_no_sd_forced) {
+        s_sd_mounted = false;
+        return false;
+    }
+    if (mount_point && mount_point[0] && mount_point != s_sdcard_dir) {
         snprintf(s_sdcard_dir, sizeof(s_sdcard_dir), "%s", mount_point);
     }
     ensure_dir_p(s_sdcard_dir);
@@ -530,11 +542,13 @@ bool hal_wifi_portal_poll(uint32_t *out_idle_remain_sec,
     return true;
 }
 
-static bool s_portal_pin_req = false;
-static char s_portal_pin[8]  = "482915";
-static int16_t s_sim_tz_min  = 480;
-static bool s_sim_charge_led = true;
-static bool s_sim_auto_rot   = false;
+static bool     s_portal_pin_req    = false;
+static char     s_portal_pin[8]     = "482915";
+static int16_t  s_sim_tz_min        = 480;
+static bool     s_sim_charge_led    = true;
+static bool     s_sim_auto_rot      = false;
+static uint64_t s_sim_unix_base_sec = 0;
+static uint64_t s_sim_unix_base_ms  = 0;
 
 void hal_wifi_portal_stop(void) {
     s_portal_on = false;
@@ -571,6 +585,21 @@ bool hal_pmu_get_status(hal_pmu_status_t *out_status) {
     out_status->is_charging     = false;
     out_status->vcom_mv         = s_vcom_mv;
     out_status->ambient_temp_c  = 24;
+    if (s_sim_unix_base_sec > 0) {
+        uint64_t now_ms = hal_uptime_ms();
+        uint64_t elapsed_sec = (now_ms >= s_sim_unix_base_ms) ? ((now_ms - s_sim_unix_base_ms) / 1000ULL) : 0ULL;
+        int64_t local_sec = (int64_t)(s_sim_unix_base_sec + elapsed_sec) + (int64_t)s_sim_tz_min * 60LL;
+        time_t tt = (time_t)local_sec;
+        struct tm tm_v;
+        if (gmtime_r(&tt, &tm_v)) {
+            out_status->year   = (uint16_t)(tm_v.tm_year + 1900);
+            out_status->month  = (uint8_t)(tm_v.tm_mon + 1);
+            out_status->day    = (uint8_t)tm_v.tm_mday;
+            out_status->hour   = (uint8_t)tm_v.tm_hour;
+            out_status->minute = (uint8_t)tm_v.tm_min;
+            return true;
+        }
+    }
     out_status->year            = 2026;
     out_status->month           = 11;
     out_status->day             = 29;
@@ -607,6 +636,8 @@ void hal_pmu_set_wake_led(bool active) {
 
 bool hal_pmu_set_time(uint64_t unix_sec, int16_t tz_offset_min) {
     if (unix_sec < 1577836800ULL || unix_sec > 4102444800ULL) return false;
+    s_sim_unix_base_sec = unix_sec;
+    s_sim_unix_base_ms  = hal_uptime_ms();
     hal_pmu_set_timezone(tz_offset_min);
     return true;
 }
@@ -702,7 +733,8 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--dump-dir") == 0 && i + 1 < argc) {
             snprintf(s_dump_dir, sizeof(s_dump_dir), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--no-sd") == 0) {
-            s_sd_mounted = false;
+            s_sd_mounted   = false;
+            s_no_sd_forced = true;
         } else if (strcmp(argv[i], "--safe-mode") == 0) {
             s_safe_mode = true;
         } else if (strcmp(argv[i], "--headless") == 0) {

@@ -27,53 +27,66 @@
 #define PP_EPUB_INFLATE_BYTES  KB(384)
 #define PP_IMAGE_DECODE_BYTES  KB(448)
 
-static uint8_t *s_backing_block = NULL;
+static uint8_t *s_backing_blocks[5] = { 0 };
+
+static void free_all_backing_blocks(void) {
+    for (int i = 0; i < 5; ++i) {
+        if (s_backing_blocks[i]) {
+            hal_psram_free(s_backing_blocks[i]);
+            s_backing_blocks[i] = NULL;
+        }
+    }
+}
 
 bool pp_arenas_init(pp_psram_arenas_t *out) {
     if (!out) return false;
     // 若重复初始化，先释放旧的后备内存块防止泄漏。
-    // Release any prior backing block on re-initialization to prevent memory leaks.
-    if (s_backing_block) {
-        hal_psram_free(s_backing_block);
-        s_backing_block = NULL;
-    }
+    // Release any prior backing blocks on re-initialization to prevent memory leaks.
+    free_all_backing_blocks();
     memset(out, 0, sizeof(*out));
 
-    const size_t total = PP_FONT_STREAM_BYTES + PP_GLYPH_LRU_BYTES +
-                         PP_CHAPTER_TEXT_BYTES + PP_EPUB_INFLATE_BYTES +
-                         PP_IMAGE_DECODE_BYTES;
-    uint8_t *base = (uint8_t *)hal_psram_alloc(total);
-    if (!base) {
-        // 若真机连续物理块略小则退化为半量安全池，仍保持一次性静态划拨。
-        // Fall back to a half-size contiguous arena if PSRAM headroom is constrained.
-        const size_t half = total / 2;
-        base = (uint8_t *)hal_psram_alloc(half);
-        if (!base) return false;
-        s_backing_block = base;
-        size_t off = 0;
-        out->font_stream_pool = base + off; out->font_stream_cap = PP_FONT_STREAM_BYTES / 2; off += out->font_stream_cap;
-        out->glyph_lru_pool   = base + off; out->glyph_lru_cap   = PP_GLYPH_LRU_BYTES / 2;   off += out->glyph_lru_cap;
-        out->chapter_text_pool= base + off; out->chapter_text_cap= PP_CHAPTER_TEXT_BYTES / 2;off += out->chapter_text_cap;
-        out->epub_inflate_pool= base + off; out->epub_inflate_cap= PP_EPUB_INFLATE_BYTES / 2;off += out->epub_inflate_cap;
-        out->image_decode_pool= base + off; out->image_decode_cap= PP_IMAGE_DECODE_BYTES / 2;
-        return true;
+    // 独立申请 5 个静态工作区（避免要求单个 3.56MB 连续块导致 PSRAM 碎片过早半量降级），
+    // 若任意池失败则整体回退到半量安全池。
+    // Allocate the 5 static arenas independently so PSRAM fragmentation doesn't force premature half-size fallback.
+    static const size_t k_caps[5] = {
+        PP_FONT_STREAM_BYTES,
+        PP_GLYPH_LRU_BYTES,
+        PP_CHAPTER_TEXT_BYTES,
+        PP_EPUB_INFLATE_BYTES,
+        PP_IMAGE_DECODE_BYTES,
+    };
+    size_t got_caps[5] = { 0 };
+    bool full_ok = true;
+    for (int i = 0; i < 5; ++i) {
+        s_backing_blocks[i] = (uint8_t *)hal_psram_alloc(k_caps[i]);
+        if (!s_backing_blocks[i]) {
+            full_ok = false;
+            break;
+        }
+        got_caps[i] = k_caps[i];
+    }
+    if (!full_ok) {
+        free_all_backing_blocks();
+        for (int i = 0; i < 5; ++i) {
+            got_caps[i] = k_caps[i] / 2U;
+            s_backing_blocks[i] = (uint8_t *)hal_psram_alloc(got_caps[i]);
+            if (!s_backing_blocks[i]) {
+                free_all_backing_blocks();
+                return false;
+            }
+        }
     }
 
-    s_backing_block = base;
-    size_t off = 0;
-    out->font_stream_pool  = base + off; out->font_stream_cap  = PP_FONT_STREAM_BYTES;  off += PP_FONT_STREAM_BYTES;
-    out->glyph_lru_pool    = base + off; out->glyph_lru_cap    = PP_GLYPH_LRU_BYTES;    off += PP_GLYPH_LRU_BYTES;
-    out->chapter_text_pool = base + off; out->chapter_text_cap = PP_CHAPTER_TEXT_BYTES; off += PP_CHAPTER_TEXT_BYTES;
-    out->epub_inflate_pool = base + off; out->epub_inflate_cap = PP_EPUB_INFLATE_BYTES; off += PP_EPUB_INFLATE_BYTES;
-    out->image_decode_pool = base + off; out->image_decode_cap = PP_IMAGE_DECODE_BYTES;
+    out->font_stream_pool  = s_backing_blocks[0]; out->font_stream_cap  = got_caps[0];
+    out->glyph_lru_pool    = s_backing_blocks[1]; out->glyph_lru_cap    = got_caps[1];
+    out->chapter_text_pool = s_backing_blocks[2]; out->chapter_text_cap = got_caps[2];
+    out->epub_inflate_pool = s_backing_blocks[3]; out->epub_inflate_cap = got_caps[3];
+    out->image_decode_pool = s_backing_blocks[4]; out->image_decode_cap = got_caps[4];
     return true;
 }
 
 void pp_arenas_free(pp_psram_arenas_t *arenas) {
-    if (s_backing_block) {
-        hal_psram_free(s_backing_block);
-        s_backing_block = NULL;
-    }
+    free_all_backing_blocks();
     if (arenas) {
         memset(arenas, 0, sizeof(*arenas));
     }

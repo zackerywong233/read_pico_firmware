@@ -150,6 +150,9 @@ esp_err_t read_pico_pmu_refresh(void);
 /// 只刷新 STATUS / QUICK / 事件计数，给页面轮询用。
 /// / Refresh STATUS / QUICK / event count only, for page polls.
 esp_err_t read_pico_pmu_poll(void);
+/// 轻量事件快查：先读 1 字节 EVENT_COUNT，仅在有待处理事件时读取 EVENT_PEEK。
+/// / Fast event poll: read 1-byte EVENT_COUNT first, and only fetch EVENT_PEEK when non-zero.
+esp_err_t read_pico_pmu_poll_events(void);
 
 esp_err_t read_pico_pmu_cmd(uint16_t code, const uint8_t* payload, uint8_t plen);
 /// 用 u32 小端 Unix 秒同步 PMU RTC。/ Synchronize PMU RTC with u32 little-endian Unix seconds.

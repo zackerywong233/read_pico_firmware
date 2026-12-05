@@ -21,6 +21,16 @@ DEFAULT_PARTS = [
     (0x620000, "assets.bin"),
 ]
 
+# 与 partitions.csv 严格对齐的分区最大容量上限 / Partition max byte limits matching partitions.csv
+PARTITION_MAX_SIZES = {
+    0x000000: 0x008000,  # bootloader (0x0..0x8000)
+    0x008000: 0x001000,  # partition table (0x8000..0x9000)
+    0x00F000: 0x002000,  # otadata (0xF000..0x11000)
+    0x020000: 0x300000,  # ota_0 (3 MB)
+    0x620000: 0x200000,  # assets LittleFS (2 MB)
+}
+MERGED_MAX_END = 0x820000  # 严禁越界覆盖 lfs_state (0x820000+) / Never spill into lfs_state
+
 FLASH_MODES = {
     "qio": 0x00,
     "qout": 0x01,
@@ -163,7 +173,16 @@ def merge_parts(
             data = patch_esp32s3_bootloader_header(data, opts)
         if offset < max_end:
             raise ValueError(f"segment overlap at 0x{offset:X} ({fp})")
+        limit = PARTITION_MAX_SIZES.get(offset)
+        if limit is not None and len(data) > limit:
+            raise ValueError(
+                f"segment at 0x{offset:X} ({fp.name}) size {len(data)} exceeds partition limit 0x{limit:X}"
+            )
         max_end = offset + len(data)
+        if max_end > MERGED_MAX_END:
+            raise ValueError(
+                f"merged image end 0x{max_end:X} exceeds lfs_state boundary 0x{MERGED_MAX_END:X}"
+            )
         loaded.append((offset, data, fp))
 
     image = bytearray(b"\xFF" * max_end)
@@ -175,10 +194,36 @@ def merge_parts(
     return len(image)
 
 
+def verify_esp_image_sha256(img: bytes, max_region: int) -> None:
+    """Verify trailing SHA-256 digest of an ESP-IDF image when hash_appended (byte 23) == 1."""
+    if len(img) < 24 or img[0] != 0xE9 or img[23] != 0x01:
+        return
+    seg_count = img[1]
+    if seg_count == 0 or seg_count > 16:
+        raise ValueError(f"invalid bootloader segment count: {seg_count}")
+    pos = 24
+    for _ in range(seg_count):
+        if pos + 8 > max_region or pos + 8 > len(img):
+            raise ValueError("bootloader segment header exceeds partition boundary")
+        seg_len = int.from_bytes(img[pos + 4 : pos + 8], "little")
+        pos += 8 + seg_len
+        if pos > max_region or pos > len(img):
+            raise ValueError("bootloader segment payload exceeds partition boundary")
+    padded_end = (pos + 1 + 15) & ~15
+    if padded_end + 32 > max_region or padded_end + 32 > len(img):
+        raise ValueError("bootloader trailing SHA-256 exceeds partition boundary")
+    expect = hashlib.sha256(img[:padded_end]).digest()
+    actual = img[padded_end : padded_end + 32]
+    if actual != expect:
+        raise ValueError("bootloader trailing SHA-256 checksum mismatch")
+
+
 def verify_merged_image(merged_path: Path, require_s3_16mb_dio: bool = False) -> None:
     raw = merged_path.read_bytes()
     if len(raw) < 0x620100:
         raise ValueError(f"merged image too small ({len(raw)} bytes): missing 0x620000 assets partition")
+    if len(raw) > MERGED_MAX_END:
+        raise ValueError(f"merged image size 0x{len(raw):X} exceeds 0x{MERGED_MAX_END:X} (lfs_state boundary)")
     if raw[0] != 0xE9:
         raise ValueError("merged image missing 0xE9 bootloader magic at 0x000000")
     if raw[0x8000:0x8002] != b"\xAA\x50":
@@ -187,6 +232,8 @@ def verify_merged_image(merged_path: Path, require_s3_16mb_dio: bool = False) ->
         raise ValueError("merged image missing 0xE9 app magic at 0x020000")
     if all(b == 0xFF for b in raw[0x620000:0x621000]):
         raise ValueError("merged image has blank (0xFF) assets LittleFS partition at 0x620000")
+
+    verify_esp_image_sha256(raw[:0x8000], 0x8000)
 
     chip_id = raw[12] | (raw[13] << 8)
     if require_s3_16mb_dio or chip_id == 0x0009:
@@ -210,6 +257,11 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--version", type=str, default="v2.1.4")
+    parser.add_argument(
+        "--strict-s3",
+        action="store_true",
+        help="Require ESP32-S3 16MB DIO bootloader header during merge verification.",
+    )
     parser.add_argument(
         "--verify-only",
         type=Path,
@@ -237,7 +289,7 @@ def main() -> int:
     try:
         parts, opts = parse_flash_spec(args.build_dir)
         total = merge_parts(parts, merged_out, opts)
-        verify_merged_image(merged_out, require_s3_16mb_dio=False)
+        verify_merged_image(merged_out, require_s3_16mb_dio=args.strict_s3)
         outputs = [merged_out]
 
         app_bin = resolve_default_part(args.build_dir, "Read_Pico.bin")

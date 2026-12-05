@@ -218,12 +218,47 @@ void pp_canvas_blit_4bpp(pp_canvas_t *c, int dst_x, int dst_y,
     }
 }
 
+static void fill_rect_unmarked(pp_canvas_t *c, int x, int y, int w, int h, uint8_t gray4) {
+    if (!c || !c->fb || w <= 0 || h <= 0) return;
+    int x0 = x < 0 ? 0 : x;
+    int y0 = y < 0 ? 0 : y;
+    int x1 = x + w;
+    int y1 = y + h;
+    if (x1 > c->width) x1 = c->width;
+    if (y1 > c->height) y1 = c->height;
+    if (x1 <= x0 || y1 <= y0) return;
+
+    const uint8_t g = (uint8_t)(gray4 & 0x0FU);
+    const uint8_t pair = (uint8_t)((g << 4) | g);
+    for (int yy = y0; yy < y1; ++yy) {
+        uint8_t *row = &c->fb[(size_t)yy * c->stride];
+        int xx = x0;
+        if ((xx & 1) != 0 && xx < x1) {
+            row[xx >> 1] = (uint8_t)((row[xx >> 1] & 0xF0U) | g);
+            xx++;
+        }
+        const int pairs = (x1 - xx) >> 1;
+        if (pairs > 0) {
+            memset(&row[xx >> 1], pair, (size_t)pairs);
+            xx += pairs * 2;
+        }
+        if (xx < x1) {
+            row[xx >> 1] = (uint8_t)((row[xx >> 1] & 0x0FU) | (g << 4));
+        }
+    }
+}
+
 void pp_canvas_draw_qrcode(pp_canvas_t *c, int x, int y, int box_size,
                            const pp_qrcode_t *qr, bool draw_border) {
     if (!c || !qr || qr->size <= 0 || box_size <= 0) return;
+    // 外框已一次标记整块脏区，内部暗模块直接写缓冲避免 ~800 次重复 mark_dirty。
+    // Outer white fill marks the full QR box dirty once; draw dark modules directly without redundant mark_dirty calls.
     pp_canvas_fill_rect(c, x, y, box_size, box_size, PP_GRAY_WHITE);
     if (draw_border) {
-        pp_canvas_stroke_rect(c, x, y, box_size, box_size, 2, PP_GRAY_BLACK);
+        fill_rect_unmarked(c, x, y, box_size, 2, PP_GRAY_BLACK);
+        fill_rect_unmarked(c, x, y + box_size - 2, box_size, 2, PP_GRAY_BLACK);
+        fill_rect_unmarked(c, x, y + 2, 2, box_size - 4, PP_GRAY_BLACK);
+        fill_rect_unmarked(c, x + box_size - 2, y + 2, 2, box_size - 4, PP_GRAY_BLACK);
     }
     const int total_mods = qr->size + 8; // 4-module quiet zone on each side
     int scale = box_size / total_mods;
@@ -235,7 +270,7 @@ void pp_canvas_draw_qrcode(pp_canvas_t *c, int x, int y, int box_size,
     for (int my = 0; my < qr->size; ++my) {
         for (int mx = 0; mx < qr->size; ++mx) {
             if (pp_qrcode_get(qr, mx, my)) {
-                pp_canvas_fill_rect(c, ox + mx * scale, oy + my * scale, scale, scale, PP_GRAY_BLACK);
+                fill_rect_unmarked(c, ox + mx * scale, oy + my * scale, scale, scale, PP_GRAY_BLACK);
             }
         }
     }

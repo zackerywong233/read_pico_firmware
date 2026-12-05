@@ -126,11 +126,11 @@ void hal_display_commit_frame(epd_refresh_mode_t mode);
 /// Commit a single fast DU wake-in-progress hint without consuming the cold-boot clear baseline.
 void hal_display_commit_wake_hint(void);
 
-/// 提交开屏/唤醒短过渡动画单帧（冷启首帧走局部全像素 GC16 洗白卡片底消除关机残留，后续帧走 8 帧短跟随 DU，
-/// 均不消耗冷启清屏基准，结束后立即断高压）。
-/// Commit one short ink-transition frame (full-pixel local GC16 card wash on cold first frame to erase prior
-/// screen content, then 8-frame follow DU for subsequent frames; preserves cold clear baseline and drops HV rails).
-void hal_display_commit_boot_anim_frame(void);
+/// 提交开屏/唤醒短过渡动画单帧（使用 8 帧短跟随 DU 波形，不消耗冷启清屏基准）。
+/// 多帧过渡期间保持高压轨连续供能以消除每帧 500ms 下电阻塞，末帧（finish_poweroff=true）立即断高压。
+/// Commit one short ink-transition frame using the 8-frame follow DU waveform without consuming the cold-clear baseline.
+/// Keeps HV rails up across consecutive animation frames and powers off immediately when finish_poweroff is true.
+void hal_display_commit_boot_anim_frame(bool finish_poweroff);
 
 /// 启用或关闭硬件输出级深色反色模式（4bpp 像素反相输出，不改核心画布语义）。
 /// Enable or disable output-stage 4bpp dark/inverted display mode.
@@ -243,9 +243,7 @@ bool hal_pmu_set_time(uint64_t unix_sec, int16_t tz_offset_min);
 /// 更新本地时区偏移（分钟，-720..+840，默认 +480 东八区），不改写硬件 RTC 秒数。
 /// Set local timezone offset in minutes (-720..+840, default +480) without altering RTC seconds.
 void hal_pmu_set_timezone(int16_t tz_offset_min);
-
-/// 读取当前 HAL 生效的本地时区偏移（分钟，-720..+840），用于同步网页对时后的时区持久化。
-/// Query the active HAL timezone offset in minutes (-720..+840) to persist browser-synced timezones.
+/// 读取 HAL 当前生效的本地时区偏移（分钟） / Read the active local timezone offset in minutes
 int16_t hal_pmu_get_timezone(void);
 
 /// 开启或关闭 CW32L010 充电指示灯（夜间床头充电防刺眼）。

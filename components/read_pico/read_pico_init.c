@@ -78,6 +78,7 @@ esp_err_t read_pico_init(read_pico_handle_t* hw) {
         ESP_LOGW(TAG, "PMU / CW32 0x2A not ready");
     }
 
+    read_pico_touch_wait_ready();
     cst836u_config_t tp = {
         .i2c_addr = CST836U_ADDR_DEFAULT,
         .scl_speed_hz = CST836U_I2C_HZ_DEFAULT,

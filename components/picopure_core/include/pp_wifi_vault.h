@@ -64,6 +64,14 @@ typedef struct {
     uint8_t bssid[6];                             ///< 目标 AP BSSID
 } pp_wifi_candidate_t;
 
+/// 防编译器优化的敏感内存安全清零（供密码/密钥/PIN 退出路径复用）。
+/// Compiler-barrier-protected zeroization for passwords, keys, and session PINs.
+void pp_secure_zero(void *ptr, size_t len);
+
+/// 恒定时间字节序列比较（防侧信道时序泄露）。
+/// Constant-time byte comparison to prevent timing side-channels.
+bool pp_ct_equal(const uint8_t *a, const uint8_t *b, size_t len);
+
 /// 初始化空 Wi-Fi 凭证表。/ Initialize an empty Wi-Fi credential store.
 void pp_wifi_store_init(pp_wifi_store_t *store);
 
