@@ -2,6 +2,8 @@
 
 ## v2.2.0 · 墨简 (PicoPure) · 2026-12-06
 
+- **修复浏览器刷机下载**：下载服务器通过 gzip/br 等方式压缩固件响应时，浏览器会先解压再交给刷机页；下载进度不再把压缩传输长度误当成解压后的镜像长度，避免完整镜像因长度不一致被误判为下载不完整。
+  **Fixed browser flashing downloads**: when the server compresses firmware responses with gzip/br, browsers decode the body before the flasher receives it; download progress no longer mistakes encoded transfer length for decoded image size and rejects a complete image.
 - **固件稳定性与资源边界加固**：修复存储恢复、异常输入解析、字体/图片解码、词典检索、无线凭据与板级 I/O 的边界问题；加强 SD 卡异常、睡眠恢复、OTA 与掉电写入路径的恢复能力，并补充对应回归覆盖。
   **Firmware reliability and resource-bound hardening**: fix edge cases in storage recovery, malformed-input parsing, font/image decoding, dictionary lookup, Wi-Fi credentials, and board I/O; strengthen recovery across SD faults, sleep/resume, OTA, and interrupted writes with regression coverage.
 - **启动与运行效率**：减少冷启动期间的同步工作，优化字库、词典、图片和文本的按需加载与流式处理；启用更完整的崩溃诊断配置。

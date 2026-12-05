@@ -464,8 +464,15 @@ async function downloadFirmwareWithProgress(url) {
   if (!resp.ok) {
     throw new Error(`固件下载失败 HTTP ${resp.status} (${url})`);
   }
-  const total = Number(resp.headers.get("content-length")) || 0;
-  if (!resp.body || !total) {
+  const contentLength = Number(resp.headers.get("content-length")) || 0;
+  const contentEncoding = (resp.headers.get("content-encoding") || "").toLowerCase();
+  // 浏览器会自动解压 HTTP 响应体，Content-Length 在 gzip/br/deflate 时仍是压缩前传输长度。
+  // Fetch transparently decodes compressed bodies, while Content-Length can still describe encoded bytes.
+  const decodedBody = contentEncoding
+    .split(",")
+    .some((encoding) => encoding.trim() && encoding.trim() !== "identity");
+  let total = decodedBody ? 0 : contentLength;
+  if (!resp.body) {
     const buf = await resp.arrayBuffer();
     setProgressStage(2, 28, "固件镜像下载完成", `${(buf.byteLength / (1024 * 1024)).toFixed(2)} MB`);
     return new Uint8Array(buf);
@@ -479,12 +486,17 @@ async function downloadFirmwareWithProgress(url) {
     if (done) break;
     chunks.push(value);
     received += value.byteLength;
-    const dlRatio = received / total;
+    // 即便中间代理隐藏了 Content-Encoding，解压后的流长于 Content-Length 也表示长度不可直接比较。
+    // If an intermediary hides Content-Encoding, decoded bytes exceeding Content-Length also proves it is not comparable.
+    if (total > 0 && received > total) total = 0;
+    const dlRatio = total > 0 ? Math.min(received / total, 0.99) : 1 - Math.exp(-received / 8_000_000);
     setProgressStage(
       2,
       15 + dlRatio * 15,
       "正在下载墨简 (PicoPure) 固件…",
-      `${(received / (1024 * 1024)).toFixed(2)} / ${(total / (1024 * 1024)).toFixed(2)} MB`
+      total > 0
+        ? `${(received / (1024 * 1024)).toFixed(2)} / ${(total / (1024 * 1024)).toFixed(2)} MB`
+        : `${(received / (1024 * 1024)).toFixed(2)} MB`
     );
   }
 
@@ -498,6 +510,7 @@ async function downloadFirmwareWithProgress(url) {
     merged.set(ch, offset);
     offset += ch.byteLength;
   }
+  setProgressStage(2, 28, "固件镜像下载完成", `${(merged.byteLength / (1024 * 1024)).toFixed(2)} MB`);
   return merged;
 }
 
