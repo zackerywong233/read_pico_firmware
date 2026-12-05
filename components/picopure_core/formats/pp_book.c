@@ -539,7 +539,9 @@ static bool epub_zip_extract_to(FILE *fp, const epub_zip_entry_t *ent,
     if (!fp || !ent || !dst || ent->uncomp_size > dst_cap) return false;
     if ((ent->method != 0 && ent->method != 8) || ent->comp_size > 6U * 1024U * 1024U) return false;
     if (ent->method == 0 && ent->comp_size != ent->uncomp_size) return false;
-    if ((uint64_t)ent->local_hdr_off > (uint64_t)LONG_MAX) return false;
+#if LONG_MAX < UINT32_MAX
+    if (ent->local_hdr_off > (uint32_t)LONG_MAX) return false;
+#endif
     uint8_t lhdr[30];
     if (fseek(fp, (long)ent->local_hdr_off, SEEK_SET) != 0 || fread(lhdr, 1, 30, fp) != 30) return false;
     if (le32(lhdr) != 0x04034B50U) return false;
@@ -817,7 +819,9 @@ static bool epub_probe_zip_image_dims(pp_book_doc_t *doc, uint16_t zip_idx,
                                       uint16_t *out_w, uint16_t *out_h) {
     if (zip_idx >= doc->zip_count) return false;
     const epub_zip_entry_t *ent = &doc->zip_entries[zip_idx];
-    if ((uint64_t)ent->local_hdr_off > (uint64_t)LONG_MAX) return false;
+#if LONG_MAX < UINT32_MAX
+    if (ent->local_hdr_off > (uint32_t)LONG_MAX) return false;
+#endif
     uint8_t lhdr[30];
     if (fseek(doc->fp, (long)ent->local_hdr_off, SEEK_SET) != 0 ||
         fread(lhdr, 1, 30, doc->fp) != 30) return false;
