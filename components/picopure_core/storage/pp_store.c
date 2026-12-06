@@ -2095,7 +2095,9 @@ void pp_store_draw_fullscreen_heatmap(pp_canvas_t *c, const pp_stats_overview_t 
 /* ---- 4bpp 预渲染锁屏缓存与书籍收藏持久化 / 4bpp Lockscreen Cache & Favorites Store ---- */
 
 #define PP_LOCK_CACHE_MAGIC   0x50504C43U // "PPLC"
-#define PP_LOCK_CACHE_VERSION 2U
+// v3：修复 v2.2.0 流式 JPEG 壁纸 JD_FORMAT=2 跨步错位后自动失效旧缓存并重绘。
+// v3: Auto-invalidate stale v2.2.0 lock_cache.raw files rendered before the JD_FORMAT=2 streaming JPEG fix.
+#define PP_LOCK_CACHE_VERSION 3U
 
 typedef struct {
     uint32_t magic;

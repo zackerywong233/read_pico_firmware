@@ -3943,6 +3943,98 @@ static size_t build_wide_striped_jpeg(uint8_t *out, size_t cap) {
     return w.len;
 }
 
+// 构造合法的 128x128 YCbCr 4:2:0（16x16 MCU）四象限基线 JPEG，并刻意加入负/超255 DC 过冲：
+// 左上/右下为深黑过冲 (Y=-12)，右上/左下为纯白过冲 (Y=268)，同时验证流式 1B/px 步长与 BYTECLIP 饱和限幅。
+// Build a valid 128x128 YCbCr 4:2:0 (16x16 MCU) 4-quadrant baseline JPEG with out-of-range DC values
+// (Y=-12 dark overshoot TL/BR, Y=268 bright overshoot TR/BL) to verify 1B/px stride and BYTECLIP saturation.
+static size_t build_ycbcr420_quadrant_jpeg(uint8_t *out, size_t cap) {
+    test_jpg_bw_t w = { .buf = out, .cap = cap, .len = 0, .bitbuf = 0, .bitcnt = 0 };
+    // SOI
+    test_jpg_put_byte(&w, 0xFF); test_jpg_put_byte(&w, 0xD8);
+    // DQT (table 0, qt[0]=2 so Y = dc/4 + 128; dc=-560 -> -12, dc=+560 -> 268)
+    test_jpg_put_byte(&w, 0xFF); test_jpg_put_byte(&w, 0xDB);
+    test_jpg_put_byte(&w, 0x00); test_jpg_put_byte(&w, 0x43);
+    test_jpg_put_byte(&w, 0x00);
+    test_jpg_put_byte(&w, 0x02);
+    for (int i = 1; i < 64; ++i) test_jpg_put_byte(&w, 0x01);
+    // SOF0: 8-bit, height=128, width=128, 3 components (Y=2x2, Cb=1x1, Cr=1x1, all qt=0)
+    const uint8_t sof0[] = {
+        0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x80, 0x00, 0x80, 0x03,
+        0x01, 0x22, 0x00,
+        0x02, 0x11, 0x00,
+        0x03, 0x11, 0x00
+    };
+    for (size_t i = 0; i < sizeof(sof0); ++i) test_jpg_put_byte(&w, sof0[i]);
+    // DHT DC0 (0x00) & DC1 (0x01)
+    for (uint8_t tc_th = 0; tc_th < 2; ++tc_th) {
+        const uint8_t dht_dc[] = {
+            0xFF, 0xC4, 0x00, 0x1F, tc_th,
+            0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0,
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+        };
+        for (size_t i = 0; i < sizeof(dht_dc); ++i) test_jpg_put_byte(&w, dht_dc[i]);
+        // DHT AC0 (0x10) & AC1 (0x11): single EOB symbol 0x00 = 1-bit code 0
+        const uint8_t dht_ac[] = {
+            0xFF, 0xC4, 0x00, 0x14, (uint8_t)(0x10U | tc_th),
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0x00
+        };
+        for (size_t i = 0; i < sizeof(dht_ac); ++i) test_jpg_put_byte(&w, dht_ac[i]);
+    }
+    // SOS: 3 components (Y -> 0x00, Cb -> 0x11, Cr -> 0x11)
+    const uint8_t sos[] = {
+        0xFF, 0xDA, 0x00, 0x0C, 0x03,
+        0x01, 0x00,
+        0x02, 0x11,
+        0x03, 0x11,
+        0x00, 0x3F, 0x00
+    };
+    for (size_t i = 0; i < sizeof(sos); ++i) test_jpg_put_byte(&w, sos[i]);
+
+    static const uint16_t dc_code[12] = {
+        0x00, 0x02, 0x03, 0x04, 0x05, 0x06, 0x0E, 0x1E, 0x3E, 0x7E, 0xFE, 0x1FE
+    };
+    static const uint8_t dc_len[12] = { 2, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9 };
+
+    int prev_y_dc = 0;
+    for (int my = 0; my < 8; ++my) {
+        for (int mx = 0; mx < 8; ++mx) {
+            // 4 个 8x8 Y 块（按 2x2 光栅顺序） / 4 Y blocks in 2x2 raster order
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    const int bx = mx * 2 + sx;
+                    const int by = my * 2 + sy;
+                    const bool right_half  = (bx >= 8);
+                    const bool bottom_half = (by >= 8);
+                    const bool is_bright   = (right_half != bottom_half); // TR & BL bright; TL & BR dark
+                    const int dc           = is_bright ? 560 : -560;
+                    const int diff         = dc - prev_y_dc;
+                    prev_y_dc = dc;
+
+                    int abs_d = diff < 0 ? -diff : diff;
+                    int cat = 0;
+                    while (abs_d > 0) { cat++; abs_d >>= 1; }
+                    test_jpg_put_bits(&w, dc_code[cat], dc_len[cat]);
+                    if (cat > 0) {
+                        uint32_t vbits = (diff >= 0) ? (uint32_t)diff
+                                                     : (uint32_t)(diff + ((1 << cat) - 1));
+                        test_jpg_put_bits(&w, vbits, cat);
+                    }
+                    test_jpg_put_bits(&w, 0U, 1); // AC EOB
+                }
+            }
+            // Cb 与 Cr 块各发 DC=0 + AC EOB / Emit neutral DC=0 + AC EOB for Cb and Cr
+            test_jpg_put_bits(&w, dc_code[0], dc_len[0]);
+            test_jpg_put_bits(&w, 0U, 1);
+            test_jpg_put_bits(&w, dc_code[0], dc_len[0]);
+            test_jpg_put_bits(&w, 0U, 1);
+        }
+    }
+    test_jpg_flush_bits(&w);
+    test_jpg_put_byte(&w, 0xFF); test_jpg_put_byte(&w, 0xD9);
+    return w.len;
+}
+
 static uint8_t read_4bpp_px(const pp_decoded_image_t *img, uint16_t x, uint16_t y) {
     uint8_t byte = img->pixels_4bpp[(size_t)y * img->stride + (x >> 1)];
     return (x & 1U) ? (byte & 0x0FU) : (uint8_t)(byte >> 4);
@@ -4943,6 +5035,46 @@ static bool test_wallpaper_streaming_and_lockscreen_resilience(void) {
     T_ASSERT(s_psram_peak_bytes - base_live < 64U * 1024U,
              "streaming JPEG peak dynamic PSRAM stays <64KB");
 
+    // 1b-2. YCbCr 4:2:0 16x16 MCU 四象限像素级回归：验证 JD_FORMAT=2 1B/px 跨步无错位与负/超255 过冲 BYTECLIP 饱和
+    char quad_jpg_p[400];
+    snprintf(quad_jpg_p, sizeof(quad_jpg_p), "%s/quad420_tmp.jpg", s_sdcard_root);
+    uint8_t *qbuf = (uint8_t *)malloc(64U * 1024U);
+    size_t qlen = build_ycbcr420_quadrant_jpeg(qbuf, 64U * 1024U);
+    T_ASSERT(qbuf != NULL && qlen > 128U, "generated 128x128 YCbCr 4:2:0 overshoot quadrant JPEG");
+    FILE *fq = fopen(quad_jpg_p, "wb");
+    T_ASSERT(fq != NULL && fwrite(qbuf, 1, qlen, fq) == qlen, "write 4:2:0 quadrant JPEG fixture");
+    fclose(fq);
+
+    // scale=0 流式壁纸解码：检查每个 MCU 上半行 (y=4) 与下半行 (y=14/76/122)，根治 *3U 越界读 mcubuf 花屏！
+    T_ASSERT(pp_image_decode_cover_file_4bpp(quad_jpg_p, 128, 128, false, &dec) &&
+             dec.width == 128 && dec.height == 128 && dec.pixels_4bpp != NULL,
+             "streaming 4:2:0 JPEG decodes cleanly at 1:1 (scale=0)");
+    T_ASSERT(read_4bpp_px(&dec, 12, 4)  <= 1U && read_4bpp_px(&dec, 12, 14) <= 1U &&
+             read_4bpp_px(&dec, 100, 4) >= 14U && read_4bpp_px(&dec, 100, 14) >= 14U &&
+             read_4bpp_px(&dec, 12, 76) >= 14U && read_4bpp_px(&dec, 12, 122) >= 14U &&
+             read_4bpp_px(&dec, 100, 76) <= 1U && read_4bpp_px(&dec, 100, 122) <= 1U,
+             "streaming 4:2:0 JPEG preserves all 4 quadrants across top & bottom MCU rows without stride corruption or wraparound");
+
+    // scale=3 (1/8 DCT 缩小) 流式壁纸解码：同时覆盖 tjpgd.c 1/8 分支 BYTECLIP(yy)
+    T_ASSERT(pp_image_decode_cover_file_4bpp(quad_jpg_p, 16, 16, false, &dec) &&
+             dec.width == 16 && dec.height == 16 && dec.pixels_4bpp != NULL,
+             "streaming 4:2:0 JPEG decodes cleanly at 1/8 scale (scale=3)");
+    T_ASSERT(read_4bpp_px(&dec, 3, 3)  <= 1U && read_4bpp_px(&dec, 12, 3)  >= 14U &&
+             read_4bpp_px(&dec, 3, 12) >= 14U && read_4bpp_px(&dec, 12, 12) <= 1U,
+             "streaming 4:2:0 JPEG 1/8 scale saturates dark/bright DC overshoot cleanly");
+
+    // 内存解码路径（EPUB 封面/插图）同样验证 scale=0 与 scale=3 过冲饱和
+    T_ASSERT(pp_image_decode_to_4bpp(qbuf, qlen, 128, 128, false, &dec) &&
+             read_4bpp_px(&dec, 12, 14) <= 1U && read_4bpp_px(&dec, 100, 14) >= 14U &&
+             read_4bpp_px(&dec, 12, 110) >= 14U && read_4bpp_px(&dec, 100, 110) <= 1U,
+             "in-memory 4:2:0 JPEG saturates overshoot at scale=0 without wraparound speckles");
+    T_ASSERT(pp_image_decode_to_4bpp(qbuf, qlen, 16, 16, false, &dec) &&
+             read_4bpp_px(&dec, 3, 3) <= 1U && read_4bpp_px(&dec, 12, 3) >= 14U &&
+             read_4bpp_px(&dec, 3, 12) >= 14U && read_4bpp_px(&dec, 12, 12) <= 1U,
+             "in-memory 4:2:0 JPEG saturates overshoot at 1/8 scale cleanly");
+    free(qbuf);
+    remove(quad_jpg_p);
+
     // 1c. PNG（RGBA 含透明通道 + 多块 IDAT + Sub 滤镜，以及 Indexed+tRNS）在白纸底精确融合
     s_psram_limit_bytes = 0; // 宿主机非 ESP_PLATFORM 路径用 stbi_zlib_decode_malloc 展开 IDAT
     char png_rgba_p[400], png_idx_p[400];
@@ -5054,6 +5186,27 @@ static bool test_wallpaper_streaming_and_lockscreen_resilience(void) {
     struct stat cst;
     T_ASSERT(pp_app_current_view() == PP_VIEW_SLEEP && stat(cache_p, &cst) == 0,
              "singular /Wallpaper/ directory fallback renders and writes lock_cache.raw");
+
+    // 4. 验证升级后自动作废 v2.2.0 旧版 (version=2) lock_cache.raw，防止残留错位缓存
+    {
+        FILE *fc = fopen(cache_p, "r+b");
+        T_ASSERT(fc != NULL, "open lock_cache.raw to simulate stale v2 cache header");
+        uint32_t saved_kh = 0U;
+        T_ASSERT(fseek(fc, 16L, SEEK_SET) == 0 && fread(&saved_kh, sizeof(saved_kh), 1, fc) == 1,
+                 "read real key_hash from v3 lock_cache.raw header");
+        uint8_t *tmp_fb = (uint8_t *)malloc(EPD_FB_SIZE_BYTES);
+        T_ASSERT(tmp_fb != NULL, "alloc temp fb for legacy lock_cache check");
+        T_ASSERT(pp_store_lock_cache_load(tmp_fb, 684, 1216, PP_SLEEP_WALLPAPER_CYCLE, saved_kh),
+                 "pp_store_lock_cache_load accepts current v3 lock_cache.raw with matching key_hash");
+        uint32_t old_ver = 2U;
+        T_ASSERT(fseek(fc, 4L, SEEK_SET) == 0 && fwrite(&old_ver, sizeof(old_ver), 1, fc) == 1,
+                 "rewrite lock_cache.raw version field to legacy v2");
+        fclose(fc);
+        T_ASSERT(!pp_store_lock_cache_load(tmp_fb, 684, 1216, PP_SLEEP_WALLPAPER_CYCLE, saved_kh),
+                 "pp_store_lock_cache_load rejects stale v2 lock_cache.raw even with matching key_hash");
+        free(tmp_fb);
+    }
+
     pp_app_shutdown();
     return true;
 }

@@ -191,7 +191,11 @@ static size_t tjpgd_in_func(JDEC *jd, uint8_t *buff, size_t nbyte) {
 
 static int tjpgd_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
     tjpgd_ctx_t *ctx = (tjpgd_ctx_t *)jd->device;
+#if JD_FORMAT == 2
     const uint8_t *yplane = (const uint8_t *)bitmap;
+#else
+    const uint8_t *rgb = (const uint8_t *)bitmap;
+#endif
     const int bw = (int)(rect->right - rect->left + 1);
     const int bh = (int)(rect->bottom - rect->top + 1);
 
@@ -226,7 +230,11 @@ static int tjpgd_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
         int sy = (int)ctx->crop_y + (int)(((uint64_t)dy * (uint64_t)ctx->crop_h) / ctx->dst_h) - (int)rect->top;
         if (sy < 0) sy = 0;
         if (sy >= bh) sy = bh - 1;
+#if JD_FORMAT == 2
         const uint8_t *srow = &yplane[(size_t)sy * (size_t)bw];
+#else
+        const uint8_t *srow = &rgb[(size_t)sy * (size_t)bw * 3U];
+#endif
         uint8_t       *drow = &ctx->gray_dst[(size_t)dy * ctx->dst_w];
         uint32_t sx_fp = x_init;
         for (int dx = dx0; dx < dx1; ++dx) {
@@ -234,7 +242,12 @@ static int tjpgd_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
             sx_fp += step_x;
             if (sx < 0) sx = 0;
             if (sx >= bw) sx = bw - 1;
+#if JD_FORMAT == 2
             drow[dx] = srow[sx];
+#else
+            const uint8_t *p = &srow[(size_t)sx * 3U];
+            drow[dx] = (uint8_t)((77U * p[0] + 150U * p[1] + 29U * p[2]) >> 8);
+#endif
         }
     }
     return 1;
@@ -712,7 +725,11 @@ static void tjpgd_stream_flush_band(tjpgd_stream_ctx_t *ctx, bool force_all) {
 
 static int tjpgd_stream_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
     tjpgd_stream_ctx_t *ctx = (tjpgd_stream_ctx_t *)jd->device;
+#if JD_FORMAT == 2
+    const uint8_t *yplane = (const uint8_t *)bitmap;
+#else
     const uint8_t *rgb = (const uint8_t *)bitmap;
+#endif
     const int bw = (int)(rect->right - rect->left + 1);
     const int bh = (int)(rect->bottom - rect->top + 1);
 
@@ -752,15 +769,26 @@ static int tjpgd_stream_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
     if (dx1 > (int)ctx->dst_w) dx1 = (int)ctx->dst_w;
     if (dx0 >= dx1) return 1;
 
-    for (int ry = 0; ry < ctx->band_h; ++ry) {
+    // 与 tjpgdcnf.h 的 JD_FORMAT 保持编译期一致：JD_FORMAT=2 直读 1B/px 原生 Y 灰度平面，避免按 RGB 3x 跨步越界破坏壁纸。
+    // Stay compile-time matched with tjpgdcnf.h JD_FORMAT: read native 1B/px Y plane for JD_FORMAT=2 to avoid 3x stride corruption.
+    const int copy_h = (bh < ctx->band_h) ? bh : ctx->band_h;
+    for (int ry = 0; ry < copy_h; ++ry) {
+#if JD_FORMAT == 2
+        const uint8_t *srow = &yplane[(size_t)ry * (size_t)bw];
+#else
         const uint8_t *srow = &rgb[(size_t)ry * (size_t)bw * 3U];
+#endif
         uint8_t       *drow = &ctx->band_buf[(size_t)ry * ctx->dst_w];
         for (int dx = dx0; dx < dx1; ++dx) {
             int sx = (int)ctx->crop_x + (int)(((uint64_t)dx * (uint64_t)ctx->crop_w) / ctx->dst_w) - (int)rect->left;
             if (sx < 0) sx = 0;
             if (sx >= bw) sx = bw - 1;
+#if JD_FORMAT == 2
+            drow[dx] = srow[sx];
+#else
             const uint8_t *p = &srow[(size_t)sx * 3U];
             drow[dx] = (uint8_t)((77U * p[0] + 150U * p[1] + 29U * p[2]) >> 8);
+#endif
         }
     }
     return 1;
@@ -784,7 +812,9 @@ static bool decode_jpeg_stream_4bpp(file_stream_t *fs, const uint8_t *mem, size_
     JDEC jd;
     bool ok = false;
     if (jd_prepare(&jd, tjpgd_stream_in_func, work, work_sz, &ctx) == JDR_OK &&
-        jd.width > 0 && jd.height > 0) {
+        jd.width > 0 && jd.height > 0 &&
+        jd.width <= PP_TJPGD_MAX_DIM && jd.height <= PP_TJPGD_MAX_DIM &&
+        (uint64_t)jd.width * (uint64_t)jd.height <= PP_TJPGD_MAX_PX) {
         uint16_t dst_w = 0, dst_h = 0;
         if (cover_crop) {
             dst_w = max_w;

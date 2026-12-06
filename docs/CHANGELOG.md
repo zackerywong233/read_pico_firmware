@@ -1,7 +1,9 @@
 # 版本变更 / Changelog
 
-## v2.2.0 · 墨简 (PicoPure) · 2026-12-06
+## v2.2.1 · 墨简 (PicoPure) · 2026-12-06
 
+- **修复睡眠壁纸 JPEG 解码花屏与亮度溢出噪点**：同步流式 JPEG 壁纸解码器（`tjpgd_stream_out_func`）按 `JD_FORMAT=2` 单字节原生 Y 灰度步长读取，并在 TJpgDec 灰度直出分支补充 `BYTECLIP` 饱和限幅及 `JD_SZBUF=1024` 缓冲，同时升级锁屏缓存版本至 `v3` 自动刷新旧缓存；完整保留 v2.2.0 冷启动与 Y 灰度解码提速。
+  **Fixed garbled JPEG lockscreen wallpapers and luminance wraparound speckles**: align the streaming JPEG wallpaper decoder (`tjpgd_stream_out_func`) with `JD_FORMAT=2` 1-byte/pixel native Y output, add `BYTECLIP` saturation in TJpgDec's grayscale output paths, restore `JD_SZBUF=1024`, and bump `lock_cache.raw` to `v3` so stale v2.2.0 caches regenerate automatically while preserving all v2.2.0 boot and Y-only decode speedups.
 - **修复浏览器刷机下载**：下载服务器通过 gzip/br 等方式压缩固件响应时，浏览器会先解压再交给刷机页；下载进度不再把压缩传输长度误当成解压后的镜像长度，避免完整镜像因长度不一致被误判为下载不完整。
   **Fixed browser flashing downloads**: when the server compresses firmware responses with gzip/br, browsers decode the body before the flasher receives it; download progress no longer mistakes encoded transfer length for decoded image size and rejects a complete image.
 - **固件稳定性与资源边界加固**：修复存储恢复、异常输入解析、字体/图片解码、词典检索、无线凭据与板级 I/O 的边界问题；加强 SD 卡异常、睡眠恢复、OTA 与掉电写入路径的恢复能力，并补充对应回归覆盖。
