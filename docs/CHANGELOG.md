@@ -1,5 +1,10 @@
 # 版本变更 / Changelog
 
+## v2.2.2 · 墨简 (PicoPure) · 2026-12-06
+
+- **修复真机触控中断串扰与幽灵点击**：将触控、IO 扩展器与控制唤醒改为独立通知位，避免 PMU/SY_PGOOD 中断误触发触控读取；快速抬手补录只接受真实触控中断，并消费已处理坐标，防止刷屏耦合毛刺重放上一次点击。
+  **Fixed hardware touch IRQ crosstalk and ghost taps**: use separate task-notification bits for touch, IO expander, and control wakeups so PMU/SY_PGOOD interrupts cannot trigger touch reads; accept fast-lift recovery only on genuine touch IRQs and consume handled coordinates to prevent display-refresh glitches from replaying the previous tap.
+
 ## v2.2.1 · 墨简 (PicoPure) · 2026-12-06
 
 - **修复睡眠壁纸 JPEG 解码花屏与亮度溢出噪点**：同步流式 JPEG 壁纸解码器（`tjpgd_stream_out_func`）按 `JD_FORMAT=2` 单字节原生 Y 灰度步长读取，并在 TJpgDec 灰度直出分支补充 `BYTECLIP` 饱和限幅及 `JD_SZBUF=1024` 缓冲，同时升级锁屏缓存版本至 `v3` 自动刷新旧缓存；完整保留 v2.2.0 冷启动与 Y 灰度解码提速。

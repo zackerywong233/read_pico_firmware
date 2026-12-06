@@ -61,6 +61,9 @@ static const char *TAG = "pp_board";
 #define TOUCH_ACTIVE_POLL_MS  8
 #define TOUCH_IDLE_WAIT_MS    60
 #define PMU_IDLE_FALLBACK_MS  500
+#define INPUT_NOTIFY_TOUCH_IRQ (1UL << 0)
+#define INPUT_NOTIFY_IOE_IRQ   (1UL << 1)
+#define INPUT_NOTIFY_CTRL      (1UL << 2)
 
 RTC_NOINIT_ATTR uint32_t g_pp_boot_guard_magic;
 RTC_NOINIT_ATTR uint8_t  g_pp_opening_in_progress;
@@ -129,7 +132,7 @@ static void pause_input_subsystem(void) {
         (void)gpio_intr_disable((gpio_num_t)READ_PICO_IOE_INT_GPIO);
     }
     if (s_input_task) {
-        xTaskNotifyGive(s_input_task);
+        (void)xTaskNotify(s_input_task, INPUT_NOTIFY_CTRL, eSetBits);
         // 等待足够时间确保后台输入任务退出在途 I2C/PMU 事务（最多 500ms）。
         // Wait up to 500ms so input_monitor_task exits any in-flight I2C/PMU transfer cleanly.
         for (int i = 0; i < 100 && !s_input_ack_paused; ++i) {
@@ -749,7 +752,7 @@ static void IRAM_ATTR touch_int_isr_handler(void *arg) {
     (void)arg;
     if (!s_input_task || s_input_paused) return;
     BaseType_t hp_woken = pdFALSE;
-    vTaskNotifyGiveFromISR(s_input_task, &hp_woken);
+    (void)xTaskNotifyFromISR(s_input_task, INPUT_NOTIFY_TOUCH_IRQ, eSetBits, &hp_woken);
     if (hp_woken) {
         portYIELD_FROM_ISR();
     }
@@ -760,7 +763,7 @@ static void IRAM_ATTR ioe_int_isr_handler(void *arg) {
     s_ioe_irq_pending = true;
     if (!s_input_task || s_input_paused) return;
     BaseType_t hp_woken = pdFALSE;
-    vTaskNotifyGiveFromISR(s_input_task, &hp_woken);
+    (void)xTaskNotifyFromISR(s_input_task, INPUT_NOTIFY_IOE_IRQ, eSetBits, &hp_woken);
     if (hp_woken) {
         portYIELD_FROM_ISR();
     }
@@ -822,33 +825,47 @@ static void input_monitor_task(void *arg) {
     uint64_t s_touch_lockout_ms = 0;
     uint64_t s_last_release_ms  = 0;
     uint64_t s_last_pmu_ms     = 0;
+    bool     s_lift_consumed   = true;
+    uint16_t s_lift_last_x     = 0;
+    uint16_t s_lift_last_y     = 0;
+    uint8_t  s_lift_last_id    = 0xFFU;
 
     for (;;) {
         if (s_input_paused || !s_hw) {
             s_down             = false;
             s_release_streak   = 0;
+            s_lift_consumed    = true;
+            s_lift_last_x      = 0;
+            s_lift_last_y      = 0;
+            s_lift_last_id     = 0xFFU;
             s_input_ack_paused = true;
-            vTaskDelay(pdMS_TO_TICKS(20));
+            uint32_t discard = 0;
+            (void)xTaskNotifyWait(0U, 0xFFFFFFFFUL, &discard, pdMS_TO_TICKS(20));
             continue;
         }
         s_input_ack_paused = false;
 
-        // 手指按下追踪期 8ms 高速采样；静止期通过 GPIO43 (Touch INT) 与 GPIO41 (IOE_INT/CW_INT) 双中断即时唤醒，
+        // 手指按下追踪期 8ms 高速采样；静止期通过 GPIO43 (Touch INT) 与 GPIO41 (IOE_INT/CW_INT) 双中断按位唤醒，
         // 并将无事件巡检兜底拉长至 500ms，静态阅读期 I2C/CPU 唤醒降低 >95%。
-        // Track active touch at 8ms; while idle, wake on GPIO43 (Touch) & GPIO41 (IOE/PMU) IRQs with 500ms fallback.
+        // Track active touch at 8ms; while idle, wake via separate bitmasks for GPIO43 (Touch) & GPIO41 (IOE/PMU) with 500ms fallback.
         uint32_t idle_wait = s_ioe_irq_ready ? PMU_IDLE_FALLBACK_MS : TOUCH_IDLE_WAIT_MS;
         uint32_t wait_ms = s_down ? TOUCH_ACTIVE_POLL_MS : (s_touch_irq_ready ? idle_wait : 15U);
-        uint32_t notif = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
+        uint32_t notif_bits = 0;
+        if (xTaskNotifyWait(0U, 0xFFFFFFFFUL, &notif_bits, pdMS_TO_TICKS(wait_ms)) != pdTRUE) {
+            notif_bits = 0;
+        }
         if (s_input_paused) {
             s_input_ack_paused = true;
             continue;
         }
 
-        bool woke_by_irq = (notif > 0U);
+        bool woke_by_touch_irq = (notif_bits & INPUT_NOTIFY_TOUCH_IRQ) != 0U;
+        bool woke_by_ioe_irq   = (notif_bits & INPUT_NOTIFY_IOE_IRQ) != 0U;
         uint64_t now = hal_uptime_ms();
 
         // 1. 响应右侧实体电源键短按/长按事件（IOE_INT 中断即时触发或兜底巡检，开机前 1.5s 忽略烧录残留）
-        bool ioe_triggered = s_ioe_irq_pending || (s_ioe_irq_ready && read_pico_ioe_int_level() == 0);
+        bool ioe_triggered = woke_by_ioe_irq || s_ioe_irq_pending ||
+                             (s_ioe_irq_ready && read_pico_ioe_int_level() == 0);
         uint64_t pmu_interval = s_ioe_irq_ready ? (uint64_t)PMU_IDLE_FALLBACK_MS : 60ULL;
         if (s_hw->pmu_ready && now > 1500ULL &&
             (ioe_triggered || now < s_last_pmu_ms || (now - s_last_pmu_ms >= pmu_interval))) {
@@ -873,9 +890,9 @@ static void input_monitor_task(void *arg) {
             }
         }
 
-        // 2. 读取 CST836U 电容触控与屏下三键（空闲且无 INT 信号时零 I2C 访问，触控瞬间即刻读点）
+        // 2. 读取 CST836U 电容触控与屏下三键（空闲且无 TP_INT 信号时零 I2C 访问，不受 IOE_INT/SY_PGOOD 干扰）
         if (!s_hw->touch_ready || !s_hw->touch) continue;
-        bool need_read = s_down || woke_by_irq || !s_touch_irq_ready || cst836u_int_asserted(s_hw->touch);
+        bool need_read = s_down || woke_by_touch_irq || !s_touch_irq_ready || cst836u_int_asserted(s_hw->touch);
         if (!need_read) continue;
 
         cst836u_touch_t tp = { 0 };
@@ -895,11 +912,22 @@ static void input_monitor_task(void *arg) {
                 // 长按触发后的回弹锁定期屏蔽抬指毛刺（电容键 260ms、屏幕长按查词 350ms），不影响正常短按翻页。
                 // Block capacitive lift bounce after long-press (260ms chin keys, 350ms touch) without slowing taps.
                 if (cand_key != HAL_KEY_NONE && now < s_key_lockout_ms) {
-                    // 等待电容键长按回弹锁定期结束
+                    // 等待电容键长按回弹锁定期结束；同步锁存坐标防止回弹抬手被补录。
+                    // Wait out chin-key bounce lockout; latch coords so bounce lift cannot replay later.
+                    s_lift_consumed = true;
+                    s_lift_last_x   = tp.x;
+                    s_lift_last_y   = tp.y;
+                    s_lift_last_id  = tp.points[0].id;
                 } else if (cand_key == HAL_KEY_NONE && now < s_touch_lockout_ms) {
-                    // 等待屏幕长按查词抬指回弹锁定期结束
+                    // 等待屏幕长按查词抬指回弹锁定期结束；同步锁存坐标防止回弹抬手被补录。
+                    // Wait out touch-hold bounce lockout; latch coords so bounce lift cannot replay later.
+                    s_lift_consumed = true;
+                    s_lift_last_x   = tp.x;
+                    s_lift_last_y   = tp.y;
+                    s_lift_last_id  = tp.points[0].id;
                 } else {
                     s_down          = true;
+                    s_lift_consumed = false;
                     s_down_key      = cand_key;
                     s_start_raw_x   = tp.x;
                     s_start_raw_y   = tp.y;
@@ -909,6 +937,7 @@ static void input_monitor_task(void *arg) {
                     s_long_emitted  = false;
                 }
             } else {
+                s_lift_consumed = false;
                 s_last_raw_x = tp.x;
                 s_last_raw_y = tp.y;
                 if (!s_long_emitted) {
@@ -954,6 +983,15 @@ static void input_monitor_task(void *arg) {
             s_down            = false;
             s_release_streak  = 0;
             s_last_release_ms = now;
+            s_lift_consumed   = true;
+            if (tp.x != 0 || tp.y != 0) {
+                s_lift_last_x = tp.x;
+                s_lift_last_y = tp.y;
+            } else {
+                s_lift_last_x = s_last_raw_x;
+                s_lift_last_y = s_last_raw_y;
+            }
+            s_lift_last_id    = tp.points[0].id;
 
             if (s_long_emitted) {
                 if (s_down_key != HAL_KEY_NONE) {
@@ -988,14 +1026,23 @@ static void input_monitor_task(void *arg) {
                     push_input_event(&ev);
                 }
             }
-        } else if (woke_by_irq &&
+        } else if (woke_by_touch_irq &&
                    tp.points[0].event == 1 &&
                    tp.points[0].id <= 1 &&
                    (tp.x != 0 || tp.y != 0) &&
-                   (now - s_last_release_ms) >= 80ULL) {
-            // 极快轻触补录：若手指在首帧 I2C 读取完成前已抬起（event==1），直接按抬手点合成有效点击/按键。
-            // Ultra-fast tap recovery when finger lifted (event==1) before the first I2C read finished.
+                   now >= s_last_release_ms &&
+                   (now - s_last_release_ms) >= 80ULL &&
+                   (!s_lift_consumed || tp.x != s_lift_last_x || tp.y != s_lift_last_y ||
+                    tp.points[0].id != s_lift_last_id)) {
+            // 极快轻触补录：仅当真正由 TP_INT 唤醒且抬手坐标未消费过时补录，
+            // 严防 IOE_INT（SY_PGOOD/PMU）或刷屏高压耦合毛刺反复重放上一次锁存的抬手点击。
+            // Ultra-fast tap recovery: only fire on a genuine TP_INT wakeup with an unconsumed lift
+            // coordinate so IOE_INT (SY_PGOOD/PMU) or HV-coupled TP_INT glitches never replay the last tap.
             s_last_release_ms = now;
+            s_lift_consumed   = true;
+            s_lift_last_x     = tp.x;
+            s_lift_last_y     = tp.y;
+            s_lift_last_id    = tp.points[0].id;
             uint8_t cand_key = hit_chin_cap_key(tp.x, tp.y);
             if (cand_key != HAL_KEY_NONE) {
                 if (now >= s_key_lockout_ms) {
@@ -1602,7 +1649,7 @@ void hal_pmu_enter_sleep_ex(hal_sleep_mode_t mode, uint32_t hybrid_timeout_sec) 
         (void)gpio_intr_enable(s_touch_irq_gpio);
     }
     if (s_input_task) {
-        xTaskNotifyGive(s_input_task);
+        (void)xTaskNotify(s_input_task, INPUT_NOTIFY_CTRL, eSetBits);
     }
     (void)hal_storage_mount("/sdcard");
 }
