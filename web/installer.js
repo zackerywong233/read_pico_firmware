@@ -38,7 +38,7 @@ const state = {
   manifest: null,
   manifestReadyPromise: null,
   firmwareUrl: "./pico-os-merged.bin",
-  firmwareVersion: "v2.1.9",
+  firmwareVersion: "v2.2.3",
   expectedSha256: "",
   expectedSize: 0,
   installMode: "clean_erase", // "clean_erase" | "keep_settings"
@@ -388,6 +388,10 @@ async function connectAndIdentifyDevice(useFilteredPorts = true) {
       romBaudrate: 115200,
       terminal: espLoaderTerminal,
     });
+    // 在调用 loader.main() 前先登记 transport，确保握手异常进入 catch 时 cleanupConnection 能可靠释放串口锁。
+    // Record transport before loader.main() so cleanupConnection() always releases the WebSerial port lock on handshake failure.
+    state.transport = transport;
+    state.loader = loader;
 
     const chipDesc = await loader.main();
     const chipName = loader?.chip?.CHIP_NAME || chipDesc || "未知芯片";
@@ -571,6 +575,39 @@ export function splitSparseFlashSegments(
   return segments;
 }
 
+// 仅裁除分区首尾全 0xFF 空白扇区，保留程序内部所有 0xFF 对齐填充（如 ESP32-S3 64KB MMU 页对齐区），
+// 防止保留设置升级（未执行整片擦除）时跳过内部空白段导致旧版固件字节残留混入新镜像！
+// Trim only outer leading/trailing all-0xFF 4KB sectors while preserving interior 0xFF padding intact,
+// preventing stale bytes from surviving inside MMU alignment gaps during non-erasing keep_settings upgrades.
+export function trimOuterFfSegment(sliceBytes, baseAddress, labelPrefix = "固件段") {
+  const totalLen = sliceBytes.byteLength;
+  let start = 0;
+  while (start < totalLen) {
+    const secEnd = Math.min(start + FLASH_SECTOR_BYTES, totalLen);
+    if (!isAllFFRange(sliceBytes, start, secEnd)) break;
+    start = secEnd;
+  }
+  if (start >= totalLen) return [];
+
+  let end = totalLen;
+  while (end > start) {
+    const rem = (end - start) % FLASH_SECTOR_BYTES;
+    const step = rem === 0 ? FLASH_SECTOR_BYTES : rem;
+    const secStart = end - step;
+    if (!isAllFFRange(sliceBytes, secStart, end)) break;
+    end = secStart;
+  }
+  if (end <= start) return [];
+  const addr = baseAddress + start;
+  return [
+    {
+      label: `${labelPrefix} (0x${addr.toString(16)})`,
+      address: addr,
+      bytes: sliceBytes.subarray(start, end),
+    },
+  ];
+}
+
 export function buildFlashSegments(mergedBytes, installMode) {
   if (!(mergedBytes instanceof Uint8Array) || mergedBytes.byteLength < ASSETS_PARTITION_OFFSET + 0x1000) {
     throw new Error("固件镜像不完整（缺少内置资产分区），已中止写入");
@@ -631,7 +668,7 @@ export function buildFlashSegments(mergedBytes, installMode) {
       address: NVS_PARTITION_END,
       bytes: mergedBytes.subarray(NVS_PARTITION_END, OTADATA_PARTITION_END),
     },
-    ...splitSparseFlashSegments(
+    ...trimOuterFfSegment(
       mergedBytes.subarray(OTADATA_PARTITION_END, ASSETS_PARTITION_OFFSET),
       OTADATA_PARTITION_END,
       "墨简主程序"

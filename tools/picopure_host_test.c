@@ -2405,7 +2405,7 @@ static bool test_firmware_audit_fixes(void) {
              "malformed BMP with INT32_MIN height is safely rejected");
 
     // 2. 验证 PP_FW_VERSION 与当前发布版本一致
-    T_ASSERT(strcmp(PP_FW_VERSION, "v2.1.12") == 0, "PP_FW_VERSION updated to v2.1.12");
+    T_ASSERT(strcmp(PP_FW_VERSION, "v2.2.3") == 0, "PP_FW_VERSION updated to v2.2.3");
 
     // 3. 验证 pp_store_save_progress_and_activity 单次写入不重复累加时长/会话
     char clean_sd[256], clean_lfs[256], books_dir[280], prog_dir[280];
@@ -6132,6 +6132,397 @@ static bool test_security_and_hardening_regressions(void) {
     return true;
 }
 
+/* ---- 25. v2.2.3 全固件审查与交互闭环回归测试 / v2.2.3 Full Audit & UX Loop Regressions ---- */
+
+static bool test_v223_audit_and_ux_regressions(void) {
+    printf("[25/25] Testing v2.2.3 regressions (font I/O lock, custom presets, bare '<'/450KB FB2/TXT window/RTF \\uc2, cross-book undo, dict CJK search & 3-key closed loop)...\n");
+
+    char orig_state[256], orig_sd[256];
+    snprintf(orig_state, sizeof(orig_state), "%s", s_state_root);
+    snprintf(orig_sd,    sizeof(orig_sd),    "%s", s_sdcard_root);
+
+    char sub_root[320];
+    snprintf(sub_root, sizeof(sub_root), "%s/v223_reg", orig_sd);
+    snprintf(s_state_root,  sizeof(s_state_root),  "%s/lfs_state", sub_root);
+    snprintf(s_sdcard_root, sizeof(s_sdcard_root), "%s/sdcard",    sub_root);
+    mkdir_p(s_state_root);
+    mkdir_p(s_sdcard_root);
+    s_mock_sd_mounted = true;
+    s_mock_batt_pct   = 84;
+    s_mock_charging   = false;
+    pp_store_ensure_sd_dirs();
+
+    // 1. config.json 自定义三组预设（含外置字体文件名与字面索引）完整往返序列化 + epub_image_mode 越界钳位
+    {
+        pp_config_t c_in, c_out;
+        pp_config_set_defaults(&c_in);
+        strncpy(c_in.presets[1].name, "自定义宋刻", sizeof(c_in.presets[1].name) - 1);
+        strncpy(c_in.presets[1].font_file, "SongKe.ttc", sizeof(c_in.presets[1].font_file) - 1);
+        c_in.presets[1].face_index        = 2;
+        c_in.presets[1].font_size_px      = 40;
+        c_in.presets[1].weight_level      = 2;
+        c_in.presets[1].contrast_mode     = 3;
+        c_in.presets[1].letter_spacing_px = 2;
+        c_in.presets[1].line_height_x100  = 195;
+        c_in.presets[1].para_spacing_x100 = 80;
+        c_in.presets[1].margin_h_px       = 48;
+        c_in.epub_image_mode              = 3; // 越界值 3 读回时必须钳位至 0..2
+        T_ASSERT(pp_store_save_config(&c_in), "save custom presets to config.json");
+        pp_store_load_config(&c_out);
+        T_ASSERT(strcmp(c_out.presets[1].name, "自定义宋刻") == 0 &&
+                 strcmp(c_out.presets[1].font_file, "SongKe.ttc") == 0 &&
+                 c_out.presets[1].face_index == 2 &&
+                 c_out.presets[1].font_size_px == 40 &&
+                 c_out.presets[1].weight_level == 2 &&
+                 c_out.presets[1].line_height_x100 == 195,
+                 "custom preset slot (including font_file & face_index) round-trips through config.json");
+        T_ASSERT(c_out.epub_image_mode < 3U, "out-of-range epub_image_mode clamped safely (<3)");
+    }
+
+    // 2. 多格式解析边界：HTML 裸 '<' 不截断、>384KB FB2 + <body name="notes"> 跳过、TXT 26KB 窗口对齐无伪缩进、RTF \uc2 中途恢复
+    {
+        pp_psram_arenas_t arenas;
+        T_ASSERT(pp_arenas_init(&arenas), "arenas init for v2.2.3 format tests");
+        pp_image_bind_arena(arenas.image_decode_pool, arenas.image_decode_cap);
+        pp_book_bind_arenas(&arenas);
+        T_ASSERT(pp_encoding_init(hal_assets_root()), "encoding init");
+        T_ASSERT(pp_font_init(&arenas), "font init");
+
+        // 2a. 外置流式字体 I/O 硬锁验证（传书期间删除字体文件仍可由内置常驻字库无空白渲染）
+        char fonts_dir[320], ext_ttf[352], builtin_ttf[320];
+        snprintf(fonts_dir,   sizeof(fonts_dir),   "%s/Fonts", s_sdcard_root);
+        mkdir_p(fonts_dir);
+        snprintf(ext_ttf,     sizeof(ext_ttf),     "%s/BigStream.ttf", fonts_dir);
+        snprintf(builtin_ttf, sizeof(builtin_ttf), "%s/builtin_subset.ttf", hal_assets_root());
+        {
+            FILE *fi = fopen(builtin_ttf, "rb");
+            FILE *fo = fopen(ext_ttf, "wb");
+            T_ASSERT(fi != NULL && fo != NULL, "copy builtin font to >1.7MB streamed BigStream.ttf");
+            uint8_t buf[4096];
+            size_t n = 0, total = 0;
+            while ((n = fread(buf, 1, sizeof(buf), fi)) > 0) {
+                fwrite(buf, 1, n, fo);
+                total += n;
+            }
+            memset(buf, 0, sizeof(buf));
+            while (total < 1750U * 1024U) {
+                fwrite(buf, 1, sizeof(buf), fo);
+                total += sizeof(buf);
+            }
+            fclose(fi);
+            fclose(fo);
+        }
+        T_ASSERT(pp_font_select_body(fonts_dir, "BigStream.ttf", 0), "activate streamed BigStream.ttf");
+        pp_font_set_external_io_locked(true);
+        pp_font_clear_glyph_cache();
+        unlink(ext_ttf); // 模拟无线传书中途删除同名外置字体
+        pp_glyph_t gl;
+        T_ASSERT(pp_font_get_glyph(PP_FONT_ROLE_BODY, 32, 0, 2, 0x58A8U, &gl) && gl.width > 0,
+                 "pp_font_set_external_io_locked(true) blocks SD reopen and renders via resident builtin font");
+        pp_font_set_external_io_locked(false);
+        pp_font_reset_to_builtin();
+
+        pp_config_t cfg;
+        pp_config_set_defaults(&cfg);
+        pp_typeset_page_t *page = (pp_typeset_page_t *)calloc(1, sizeof(pp_typeset_page_t));
+        T_ASSERT(page != NULL, "alloc page");
+
+        // 2b. HTML 含数学不等号 'x < 5 && y < 10' 不截断后续正文
+        char html_p[320];
+        snprintf(html_p, sizeof(html_p), "%s/bare_lt.html", s_sdcard_root);
+        {
+            FILE *f = fopen(html_p, "wb");
+            T_ASSERT(f != NULL, "create bare_lt.html");
+            fputs("<html><body><p>条件 x < 5 且 y < 10 时不等号后正文完整保留。</p></body></html>", f);
+            fclose(f);
+            pp_book_doc_t *doc = pp_book_open(html_p, &cfg, NULL);
+            T_ASSERT(doc != NULL && pp_book_layout_current(doc, 684, 1216, &cfg, page), "open bare_lt.html");
+            char span[160] = { 0 };
+            pp_typeset_extract_span_text(page, 0, page->glyph_count, span, sizeof(span));
+            T_ASSERT(strstr(span, "不等号后正文完整保留") != NULL,
+                     "bare '<' in HTML/XHTML does not truncate paragraph text");
+            pp_book_close(doc);
+        }
+
+        // 2c. >384KB (450KB) FB2 弹性缓冲加载 + 跳过前置 <body name="notes"> 定位真正正文 <body>
+        char fb2_p[320];
+        snprintf(fb2_p, sizeof(fb2_p), "%s/large_notes.fb2", s_sdcard_root);
+        {
+            FILE *f = fopen(fb2_p, "wb");
+            T_ASSERT(f != NULL, "create 450KB large_notes.fb2");
+            fputs("<?xml version=\"1.0\" encoding=\"utf-8\"?><FictionBook>"
+                  "<description><title-info><book-title>巨型俄文小说</book-title></title-info></description>"
+                  "<body name=\"notes\"><section><p>注释体不应被当作正文首章</p></section></body>"
+                  "<body><section><title><p>第一章 真正开篇</p></title><p>四百五十千字节正文起点。", f);
+            for (int i = 0; i < 9500; ++i) {
+                fputs("春风拂槛露华浓，云想衣裳花想容。", f);
+            }
+            fputs("全书尾声收束句。</p></section></body></FictionBook>", f);
+            fclose(f);
+            pp_book_doc_t *doc = pp_book_open(fb2_p, &cfg, NULL);
+            T_ASSERT(doc != NULL && pp_book_layout_current(doc, 684, 1216, &cfg, page), "open 450KB FB2");
+            char span[200] = { 0 };
+            pp_typeset_extract_span_text(page, 0, page->glyph_count, span, sizeof(span));
+            T_ASSERT(strstr(span, "四百五十千字节正文起点") != NULL && strstr(span, "注释体不应") == NULL,
+                     ">384KB FB2 skips <body name=\"notes\"> and loads full main body cleanly");
+            pp_book_close(doc);
+        }
+
+        // 2d. TXT ~26KB 流式滑窗边界回对齐换行，杜绝长自然段中途重装窗口产生伪造 2em 首行缩进
+        char txt_p[320];
+        snprintf(txt_p, sizeof(txt_p), "%s/long_para_window.txt", s_sdcard_root);
+        {
+            FILE *f = fopen(txt_p, "wb");
+            T_ASSERT(f != NULL, "create >36KB single-paragraph TXT");
+            // 构造一段 ~38KB 无换行超长自然段（仅开头 1 次真实段首，后续翻过 26KB 窗口重装不得再出现 PARA_START）
+            for (int i = 0; i < 1600; ++i) {
+                fputs("墨简流式窗口边界对齐测试句，长段翻页不生伪缩进。", f);
+            }
+            fputs("\n", f);
+            fclose(f);
+            pp_book_doc_t *doc = pp_book_open(txt_p, &cfg, NULL);
+            T_ASSERT(doc != NULL && pp_book_layout_current(doc, 684, 1216, &cfg, page), "open 38KB single-para TXT");
+            int spurious_para_starts = 0;
+            int pages_turned = 0;
+            while (pp_book_next_page(doc, 684, 1216, &cfg, page) && pages_turned < 40) {
+                pages_turned++;
+                for (uint16_t gi = 0; gi < page->glyph_count; ++gi) {
+                    if ((page->glyphs[gi].flags & PP_GLYPH_FLAG_PARA_START) != 0U) {
+                        spurious_para_starts++;
+                    }
+                }
+            }
+            T_ASSERT(pages_turned >= 15 && spurious_para_starts == 0,
+                     "TXT ~26KB mid-paragraph stream reload aligns to paragraph start with zero spurious 2em indents");
+            pp_book_close(doc);
+        }
+
+        // 2e. RTF 文件头 \uc2 预扫描：即使从 >24KB 中段恢复进度也能正确跳过双字节 '??' 替换符
+        char rtf_p[320];
+        snprintf(rtf_p, sizeof(rtf_p), "%s/uc2_mid_resume.rtf", s_sdcard_root);
+        {
+            FILE *f = fopen(rtf_p, "wb");
+            T_ASSERT(f != NULL, "create >28KB uc2_mid_resume.rtf");
+            fputs("{\\rtf1\\ansi\\uc2 ", f);
+            for (int i = 0; i < 1200; ++i) {
+                fputs("\\u22696??\\u31616??\\par ", f); // "墨简" with \uc2 two-'?' fallback
+            }
+            fputs("}", f);
+            fclose(f);
+            pp_book_doc_t *doc = pp_book_open(rtf_p, &cfg, NULL);
+            T_ASSERT(doc != NULL, "open >28KB uc2_mid_resume.rtf");
+            pp_jump_anchor_t undo;
+            T_ASSERT(pp_book_jump_percent(doc, 75, 684, 1216, &cfg, &undo, page), "jump 75% into >28KB \\uc2 RTF");
+            char span[128] = { 0 };
+            pp_typeset_extract_span_text(page, 0, page->glyph_count, span, sizeof(span));
+            T_ASSERT(strstr(span, "墨简") != NULL && strchr(span, '?') == NULL,
+                     "RTF header \\uc2 pre-scan skips 2 fallback bytes cleanly even past 20KB mid-file seek");
+            pp_book_close(doc);
+        }
+
+        free(page);
+        pp_font_shutdown();
+        pp_arenas_free(&arenas);
+    }
+
+    // 3. UI 状态机与交互体验回归：删子目录回退、跨书摘录跳转保留原书撤回点、词典「搜本章」中文桥接、自定义预设长按保存与三键闭环退出
+    {
+        char books_dir[320], sub_read[352], sub_gone[352], bk_a[352], bk_b[352], bk_sub[384];
+        snprintf(books_dir, sizeof(books_dir), "%s/Books",    s_sdcard_root);
+        snprintf(sub_read,  sizeof(sub_read),  "%s/AllRead",  books_dir);
+        snprintf(sub_gone,  sizeof(sub_gone),  "%s/GoneDir",  books_dir);
+        mkdir_p(books_dir);
+        mkdir_p(sub_read);
+        mkdir_p(sub_gone);
+
+        snprintf(bk_a,   sizeof(bk_a),   "%s/BookA.txt", books_dir);
+        snprintf(bk_b,   sizeof(bk_b),   "%s/BookB.txt", books_dir);
+        snprintf(bk_sub, sizeof(bk_sub), "%s/SubDone.txt", sub_read);
+
+        // BookA: 足够多页，方便在 60% 处保存进度，并在首页埋入摘录与词条“墨简”
+        {
+            FILE *fa = fopen(bk_a, "wb");
+            T_ASSERT(fa != NULL, "write BookA.txt");
+            fputs("第一章 起始\n墨简阅读器词典搜章测试首句。\n", fa);
+            for (int i = 0; i < 240; ++i) {
+                fprintf(fa, "第 %d 段：清风徐来水波不兴，举酒属客诵明月之诗歌窈窕之章。\n", i + 1);
+            }
+            fputs("第二章 远方\n墨简在章节深处的第二次命中位置。\n", fa);
+            fclose(fa);
+        }
+        {
+            FILE *fb = fopen(bk_b, "wb");
+            T_ASSERT(fb != NULL, "write BookB.txt");
+            fputs("第一章 另一本书\n这是第二本书的正文内容。\n", fb);
+            fclose(fb);
+        }
+        {
+            FILE *fs = fopen(bk_sub, "wb");
+            T_ASSERT(fs != NULL, "write SubDone.txt");
+            fputs("已读子目录书籍。\n", fs);
+            fclose(fs);
+        }
+
+        // 为 SubDone.txt 预置 100% 已读记录，验证「仅未读」筛选自动隐藏无未读书的文件夹 AllRead
+        pp_reading_anchor_t sub_anc;
+        memset(&sub_anc, 0, sizeof(sub_anc));
+        sub_anc.book_crc32   = pp_store_book_crc32(bk_sub);
+        sub_anc.progress_pct = 100;
+        snprintf(sub_anc.book_path,  sizeof(sub_anc.book_path),  "%s", bk_sub);
+        snprintf(sub_anc.book_title, sizeof(sub_anc.book_title), "SubDone");
+        snprintf(sub_anc.format,     sizeof(sub_anc.format),     "TXT");
+        T_ASSERT(pp_store_save_progress(&sub_anc), "seed SubDone.txt 100% read");
+
+        // 为 BookA 预置 ~60% 阅读进度与一条指向 BookA 开头 (offset=0) 的金句摘录
+        uint32_t crc_a = pp_store_book_crc32(bk_a);
+        pp_reading_anchor_t anc_a;
+        memset(&anc_a, 0, sizeof(anc_a));
+        anc_a.book_crc32   = crc_a;
+        anc_a.byte_offset  = 9000U;
+        anc_a.progress_pct = 60;
+        snprintf(anc_a.book_path,  sizeof(anc_a.book_path),  "%s", bk_a);
+        snprintf(anc_a.book_title, sizeof(anc_a.book_title), "BookA");
+        snprintf(anc_a.format,     sizeof(anc_a.format),     "TXT");
+        T_ASSERT(pp_store_save_progress(&anc_a), "seed BookA at byte_offset=9000 (60%)");
+
+        pp_excerpt_t ex_a;
+        memset(&ex_a, 0, sizeof(ex_a));
+        snprintf(ex_a.id, sizeof(ex_a.id), "ex_v223_a");
+        ex_a.book_crc32   = crc_a;
+        ex_a.offset       = 0U;
+        ex_a.progress_pct = 1;
+        snprintf(ex_a.title,   sizeof(ex_a.title),   "BookA");
+        snprintf(ex_a.chapter, sizeof(ex_a.chapter), "第一章 起始");
+        snprintf(ex_a.text,    sizeof(ex_a.text),    "墨简阅读器词典搜章测试首句。");
+        T_ASSERT(pp_store_save_excerpt(&ex_a, NULL), "save BookA head excerpt");
+
+        // 以 BookB 作为最后会话冷启动进入 BookB 阅读页
+        pp_reading_anchor_t anc_b;
+        memset(&anc_b, 0, sizeof(anc_b));
+        anc_b.book_crc32   = pp_store_book_crc32(bk_b);
+        anc_b.progress_pct = 10;
+        snprintf(anc_b.book_path,  sizeof(anc_b.book_path),  "%s", bk_b);
+        snprintf(anc_b.book_title, sizeof(anc_b.book_title), "BookB");
+        snprintf(anc_b.format,     sizeof(anc_b.format),     "TXT");
+        T_ASSERT(pp_store_save_progress(&anc_b), "seed BookB as active session");
+
+        pp_config_t ucfg;
+        pp_config_set_defaults(&ucfg);
+        ucfg.first_boot_done   = true;
+        ucfg.boot_anim_enabled = false;
+        ucfg.tz_offset_min     = 540; // UTC+9，用于严格检验重置确认超时后不会误重置为 480
+        T_ASSERT(pp_store_save_config(&ucfg), "save initial v2.2.3 UI config");
+
+        s_mock_now_ms = 10000ULL;
+        pp_startup_opts_t opts = { .factory_vcom_mv = -1620, .safe_mode_recovery = false };
+        T_ASSERT(pp_app_init(&opts), "init app into BookB");
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "booted into BookB reader");
+
+        // 3a. 回书架 -> 进入 GoneDir 子目录 -> 模拟外部删除 GoneDir -> 进出设置触发重扫自动回退根目录
+        send_key(HAL_KEY_2, true);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "escaped to Library");
+        // 焦点 0 是继续阅读卡片，焦点 1 是 AllRead，焦点 2 是 GoneDir
+        send_key(HAL_KEY_3, false);
+        send_key(HAL_KEY_3, false);
+        s_mock_now_ms += 500ULL;
+        send_key(HAL_KEY_2, false); // 进入 GoneDir
+        rmdir(sub_gone);            // 外部删除该空子目录
+        send_key(HAL_KEY_2, true);  // 进设置
+        T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "entered Settings");
+        // 纯三键闭环退出设置：按一次 KEY1 焦点绕至顶栏 [◀ 返回书架] (idx=7)，短按 KEY2 返回书架并触发根目录自愈回退！
+        send_key(HAL_KEY_1, false);
+        send_key(HAL_KEY_2, false);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY,
+                 "3-key topbar Back exits Settings and deleted subfolder auto-recovers to /Books root");
+
+        // 3b. 从书架长按 KEY1 进阅读数据 -> 长按 KEY1 切到摘录簿 -> 短按 KEY2 纯三键跨书跳入 BookA 摘录 (offset=0)
+        //     然后呼出阅读菜单点击「← 撤回跳转前原位置」必须恢复 BookA 原有的 9000 字节 (60%) 进度而非 0%！
+        send_key(HAL_KEY_1, true);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READING_STATS, "opened Reading Stats");
+        send_key(HAL_KEY_1, true); // 切到金句摘录簿 (stats_tab = 1)
+        send_key(HAL_KEY_2, false); // 纯三键跳入焦点摘录 (BookA offset=0)
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "3-key KEY2 in Excerpt Notebook jumped into BookA");
+        send_key(HAL_KEY_2, false); // 打开阅读菜单（此时有 jump_undo 横幅！）
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER_MENU, "opened Reader Menu after cross-book excerpt jump");
+        // 竖屏有 undo 时 M.mh = 54 + 66 + 4*74 + 36 + 22 = 474 -> M.my = 742, M.undo_y = 804..858
+        send_tap(342, 830); // 点击撤回横幅
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "undo banner returned to BookA prior reading page");
+        pp_reading_anchor_t restored_a;
+        T_ASSERT(pp_store_load_last_session(&restored_a) && restored_a.book_crc32 == crc_a &&
+                 restored_a.byte_offset >= 8000U,
+                 "cross-book excerpt jump preserves target book's real saved position in jump_undo (>=8000B)");
+
+        // 3c. 跳回第一章开头长按“墨简”查词 -> 边界点 -缩字/+扩词不误关弹窗 -> 点顶栏 [搜本章] 直达中文全文检索！
+        send_key(HAL_KEY_2, false);
+        // 此时无 undo，M.my = 808, row_y[3] = 1128 -> col 0 [目录] x=70, y=1155
+        send_tap(70, 1155);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_TOC, "opened TOC");
+        send_key(HAL_KEY_1, true);  // 跳至首章
+        send_key(HAL_KEY_2, false); // 进入第一章首页
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "jumped to Chapter 1 start");
+
+        // 长按第一章第 2 行“墨简”字形触发词典浮层
+        {
+            hal_input_event_t le = { .type = INPUT_EVT_TOUCH_LONG, .x = 120, .y = 140 };
+            pp_app_step_event(&le);
+        }
+        T_ASSERT(pp_app_current_view() == PP_VIEW_DICT_POPOVER, "opened PP_VIEW_DICT_POPOVER on CJK text");
+        s_mock_now_ms += 600ULL;
+        // 连续按 KEY3 (+扩词) 撞到最长词边界：必须保持在 PP_VIEW_DICT_POPOVER 绝不误关闭！
+        send_key(HAL_KEY_3, false);
+        send_key(HAL_KEY_3, false);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_DICT_POPOVER,
+                 "pressing Expand at max dictionary match boundary stays in PP_VIEW_DICT_POPOVER");
+        // 点击词典浮层顶栏新增的 [搜本章] 按钮 (竖屏 P.py = 1216 - 436 = 780, tab_y = 790..836, btn_search x=348..472)
+        send_tap(400, 812);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_CHAPTER_SEARCH,
+                 "tapping [搜本章] in Dictionary popover bridges CJK word directly into Chapter Search");
+        // 按 KEY2 跳转到第一章检索命中并回正文
+        send_key(HAL_KEY_2, false);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "KEY2 in Chapter Search returns to Reader");
+
+        // 3d. 打开字体面板：调整字号 -> 长按底栏预设 2 保存自定义版式 -> KEY1 + KEY2 纯三键应用返回正文（不关书！）
+        const uint8_t expected_sz = (uint8_t)(PP_BODY_FONT_DEF_PX + 4U);
+        send_key(HAL_KEY_2, false);
+        send_tap(250, 1075); // 打开 PP_VIEW_FONT_SETTINGS
+        T_ASSERT(pp_app_current_view() == PP_VIEW_FONT_SETTINGS, "entered Font Settings");
+        send_key(HAL_KEY_1, true);  // 切到 Tab 2 (间距与预设), focus_row=0 (正文字号)
+        send_key(HAL_KEY_2, false); // 字号 +4px
+        {
+            // 长按底栏中间预设 2 胶囊 (x=342, y=1175) 覆盖存入预设 2
+            hal_input_event_t lp = { .type = INPUT_EVT_TOUCH_LONG, .x = 342, .y = 1175 };
+            pp_app_step_event(&lp);
+        }
+        T_ASSERT(pp_app_config()->active_preset == 1 && pp_app_config()->presets[1].font_size_px == expected_sz,
+                 "long-pressing Preset 2 pill saves customized font_size_px into presets[1]");
+        // focus_row 当前为 0，按一次 KEY1 上移绕至顶栏 [◀ 应用并返回] (focus_row=5)，再短按 KEY2 返回阅读页！
+        send_key(HAL_KEY_1, false);
+        send_key(HAL_KEY_2, false);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER && pp_app_config()->style.font_size_px == expected_sz,
+                 "3-key topbar Back in Font Settings applies style and returns to Reader without closing book");
+
+        // 3e. 从阅读菜单进设置页 Page 3：严格验证「恢复默认偏好」超时自动解除武装（tz_offset_min=540 保持不变！）
+        send_key(HAL_KEY_2, false);
+        send_tap(470, 1155); // Row 4 col 3 [设置]
+        T_ASSERT(pp_app_current_view() == PP_VIEW_SETTINGS, "entered Settings from Reader Menu");
+        send_key(HAL_KEY_3, true); // Page 1 (显示 2/3)
+        send_key(HAL_KEY_3, true); // Page 2 (设备 3/3)
+        send_tap(340, 1080);       // 第 1 次点击 Row 5：武装恢复默认
+        s_mock_now_ms += 3500ULL;
+        hal_input_event_t idle_ev = { .type = INPUT_EVT_NONE };
+        pp_app_step_event(&idle_ev); // Toast 过期，必须真正将 reset_prefs_armed 归零！
+        send_tap(340, 1080);         // 超时后再次点击：只能重新武装，绝不重置 tz_offset_min (540)！
+        T_ASSERT(pp_app_config()->tz_offset_min == 540 && pp_app_config()->style.font_size_px == expected_sz,
+                 "expired reset toast genuinely disarms reset_prefs_armed (tz=540 & custom font_size preserved)");
+
+        pp_app_shutdown();
+    }
+
+    snprintf(s_state_root,  sizeof(s_state_root),  "%s", orig_state);
+    snprintf(s_sdcard_root, sizeof(s_sdcard_root), "%s", orig_sd);
+    return true;
+}
+
 int main(void) {
     char tmp_tpl[] = "/tmp/picopure_test_XXXXXX";
     char *base = mkdtemp(tmp_tpl);
@@ -6175,6 +6566,7 @@ ok = ok && test_streamed_font_sleep_resume_and_fallback();
     ok = ok && test_full_firmware_audit_round2();
     ok = ok && test_cold_boot_speed_optimizations();
     ok = ok && test_security_and_hardening_regressions();
+    ok = ok && test_v223_audit_and_ux_regressions();
 
     char cleanup[320];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", base);

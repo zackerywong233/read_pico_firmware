@@ -372,7 +372,10 @@ static void patch_synth_loca_entry(pp_font_slot_t *s, int glyph, uint32_t off, u
 
 // 重新打开流式字体文件并在首次 I/O 前合法配置 8KB stdio 缓冲（严守 ISO C99 setvbuf 时序）。
 // Reopen a streamed font FILE handle and attach an 8KB stdio buffer before any I/O (strict ISO C99).
+static bool s_external_io_locked = false;
+
 static bool reopen_streamed_slot_fp(pp_font_slot_t *s) {
+    if (s_external_io_locked) return false;
     if (!s || !s->ready || !s->streamed_glyf || !s->file_path[0]) return false;
     if (s->fp) {
         fclose(s->fp);
@@ -883,6 +886,7 @@ bool pp_font_init(pp_psram_arenas_t *arenas) {
         s_bank_cap   = 0;
     }
     memset(s_adv_cache, 0, sizeof(s_adv_cache));
+    s_external_io_locked = false;
     s_adv_gen      = 1;
     s_bank_used[0] = 0;
     s_bank_used[1] = 0;
@@ -912,6 +916,7 @@ bool pp_font_init(pp_psram_arenas_t *arenas) {
 }
 
 void pp_font_shutdown(void) {
+    s_external_io_locked = false;
     for (int i = 0; i < SLOT_COUNT; ++i) {
         close_slot(&s_slots[i]);
     }
@@ -933,6 +938,7 @@ void pp_font_shutdown(void) {
 }
 
 void pp_font_reset_to_builtin(void) {
+    s_external_io_locked = false;
     close_slot(&s_slots[SLOT_PRIMARY]);
     close_slot(&s_slots[SLOT_BOLD]);
     close_slot(&s_slots[SLOT_FALLBACK]);
@@ -940,6 +946,8 @@ void pp_font_reset_to_builtin(void) {
 }
 
 void pp_font_suspend_files(void) {
+    // 浅睡前关闭外置流式字体 FILE 句柄（保留常驻表与惰性重开自愈能力）。
+    // Close streamed external font FILE handles before sleep while preserving lazy self-heal reopen.
     for (int i = 0; i < SLOT_COUNT; ++i) {
         if (s_slots[i].streamed_glyf && s_slots[i].fp) {
             fclose(s_slots[i].fp);
@@ -948,7 +956,17 @@ void pp_font_suspend_files(void) {
     }
 }
 
+void pp_font_set_external_io_locked(bool locked) {
+    // 无线传书/独占挂载期间锁定外置字库 I/O，严防 UI 渲染重开正在被覆盖/删除的 TF 卡字体文件。
+    // Lock external font I/O during Wi-Fi transfer / exclusive mount so UI draws never reopen SD files.
+    s_external_io_locked = locked;
+    if (locked) {
+        pp_font_suspend_files();
+    }
+}
+
 void pp_font_resume_files(void) {
+    s_external_io_locked = false;
     for (int i = 0; i < SLOT_COUNT; ++i) {
         if (s_slots[i].ready && s_slots[i].streamed_glyf && !s_slots[i].fp) {
             (void)reopen_streamed_slot_fp(&s_slots[i]);
@@ -1031,6 +1049,7 @@ const pp_font_entry_t *pp_font_get_entry(int index) {
 }
 
 bool pp_font_select_body(const char *fonts_dir, const char *file_name, uint8_t face_index) {
+    s_external_io_locked = false;
     close_slot(&s_slots[SLOT_PRIMARY]);
     close_slot(&s_slots[SLOT_BOLD]);
     close_slot(&s_slots[SLOT_FALLBACK]);

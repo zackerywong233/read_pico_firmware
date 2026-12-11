@@ -256,7 +256,7 @@ def main() -> int:
     parser.add_argument("--build-dir", type=Path, default=Path("build"))
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
-    parser.add_argument("--version", type=str, default="v2.1.4")
+    parser.add_argument("--version", type=str, default="v2.2.3")
     parser.add_argument(
         "--strict-s3",
         action="store_true",

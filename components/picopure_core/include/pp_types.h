@@ -57,7 +57,7 @@ extern "C" {
 #define PP_FW_NAME_EN       "PicoPure"
 #define PP_FW_NAME_FULL     "墨简 (PicoPure)"
 #ifndef PP_FW_VERSION
-#define PP_FW_VERSION       "v2.1.12"
+#define PP_FW_VERSION       "v2.2.3"
 #endif
 
 /// 矩形几何结构 / Integer rectangle

@@ -573,7 +573,7 @@ static void find_json_str(const char *json, const char *key, char *out, size_t c
 static bool read_config_file(const char *path, pp_config_t *cfg) {
     FILE *f = fopen_with_tmp_recovery(path);
     if (!f) return false;
-    const size_t buf_cap = 3072U;
+    const size_t buf_cap = 6144U;
     char *buf = (char *)hal_psram_alloc(buf_cap);
     if (!buf) { fclose(f); return false; }
     size_t n = fread(buf, 1, buf_cap - 1U, f);
@@ -604,7 +604,7 @@ static bool read_config_file(const char *path, pp_config_t *cfg) {
     }
     if (find_json_bool_ex(s, "landscape_two_column", &cfg->landscape_two_column, true)) matched_any = true;
     if (find_json_bool_ex(s, "ui_follow_reader_font", &cfg->ui_follow_reader_font, true)) matched_any = true;
-    v = cfg->epub_image_mode;    if (find_json_int_ex(s, "epub_image_mode", &v, true))    { matched_any = true; cfg->epub_image_mode = (uint8_t)(v & 3); }
+    v = cfg->epub_image_mode;    if (find_json_int_ex(s, "epub_image_mode", &v, true))    { matched_any = true; cfg->epub_image_mode = (uint8_t)((v >= 0 ? v : 0) % 3); }
     v = cfg->gc16_every_n_pages; if (find_json_int_ex(s, "gc16_every_n_pages", &v, true)) { matched_any = true; if (v >= 0 && v <= 100) cfg->gc16_every_n_pages = (uint8_t)v; }
     v = cfg->sleep_timeout_min;  if (find_json_int_ex(s, "sleep_timeout_min", &v, true))  { matched_any = true; if (v >= 0 && v <= 120) cfg->sleep_timeout_min = (uint8_t)v; }
     v = cfg->sleep_screen_style; if (find_json_int_ex(s, "sleep_screen_style", &v, true)) { matched_any = true; cfg->sleep_screen_style = (uint8_t)((v >= 0 ? v : 0) % PP_SLEEP_STYLE_COUNT); }
@@ -632,22 +632,51 @@ static bool read_config_file(const char *path, pp_config_t *cfg) {
         cfg->active_preset = (int8_t)v;
     }
 
-    if (find_json_str_ex(s, "font_file", cfg->style.font_file, sizeof(cfg->style.font_file), true)) matched_any = true;
-    v = cfg->style.face_index;        if (find_json_int_ex(s, "face_index", &v, true))        { matched_any = true; if (v >= 0 && v <= 15) cfg->style.face_index = (uint8_t)v; }
-    v = cfg->style.font_size_px;      if (find_json_int_ex(s, "font_size_px", &v, true))      { matched_any = true; if (v >= PP_BODY_FONT_MIN_PX && v <= PP_BODY_FONT_MAX_PX) cfg->style.font_size_px = (uint8_t)v; }
-    v = cfg->style.weight_level;      if (find_json_int_ex(s, "weight_level", &v, true))      { matched_any = true; cfg->style.weight_level = (uint8_t)(v & 3); }
-    v = cfg->style.contrast_mode;     if (find_json_int_ex(s, "contrast_mode", &v, true))     { matched_any = true; cfg->style.contrast_mode = (uint8_t)(v & 3); }
-    v = cfg->style.letter_spacing_px; if (find_json_int_ex(s, "letter_spacing_px", &v, true)) { matched_any = true; if (v >= -2 && v <= 6) cfg->style.letter_spacing_px = (int8_t)v; }
-    v = cfg->style.line_height_x100;  if (find_json_int_ex(s, "line_height_x100", &v, true))  { matched_any = true; if (v >= 120 && v <= 240) cfg->style.line_height_x100 = (uint16_t)v; }
-    v = cfg->style.para_spacing_x100; if (find_json_int_ex(s, "para_spacing_x100", &v, true)) { matched_any = true; if (v >= 0 && v <= 160) cfg->style.para_spacing_x100 = (uint16_t)v; }
-    if (find_json_bool_ex(s, "first_line_indent_2em", &cfg->style.first_line_indent_2em, true)) matched_any = true;
-    if (find_json_bool_ex(s, "cjk_kinsoku", &cfg->style.cjk_kinsoku, true)) matched_any = true;
-    if (find_json_bool_ex(s, "yakumono_squeeze", &cfg->style.yakumono_squeeze, true)) matched_any = true;
-    if (find_json_bool_ex(s, "pangu_auto_space", &cfg->style.pangu_auto_space, true)) matched_any = true;
-    if (find_json_bool_ex(s, "txt_unwrap_hard_breaks", &cfg->style.txt_unwrap_hard_breaks, true)) matched_any = true;
-    v = cfg->style.margin_h_px; if (find_json_int_ex(s, "margin_h_px", &v, true)) { matched_any = true; if (v >= 16 && v <= 96) cfg->style.margin_h_px = (uint8_t)v; }
-    v = cfg->style.margin_v_px; if (find_json_int_ex(s, "margin_v_px", &v, true)) { matched_any = true; if (v >= 16 && v <= 96) cfg->style.margin_v_px = (uint8_t)v; }
-    if (find_json_bool_ex(s, "show_footer", &cfg->style.show_footer, true)) matched_any = true;
+    const char *st_obj = json_find_key_value_rec(s, "current_style", 13U, false, 0);
+    const char *st_src = (st_obj && *st_obj == '{') ? st_obj : s;
+    const bool  st_rec = (st_src == s);
+
+    if (find_json_str_ex(st_src, "font_file", cfg->style.font_file, sizeof(cfg->style.font_file), st_rec)) matched_any = true;
+    v = cfg->style.face_index;        if (find_json_int_ex(st_src, "face_index", &v, st_rec))        { matched_any = true; if (v >= 0 && v <= 15) cfg->style.face_index = (uint8_t)v; }
+    v = cfg->style.font_size_px;      if (find_json_int_ex(st_src, "font_size_px", &v, st_rec))      { matched_any = true; if (v >= PP_BODY_FONT_MIN_PX && v <= PP_BODY_FONT_MAX_PX) cfg->style.font_size_px = (uint8_t)v; }
+    v = cfg->style.weight_level;      if (find_json_int_ex(st_src, "weight_level", &v, st_rec))      { matched_any = true; cfg->style.weight_level = (uint8_t)(v & 3); }
+    v = cfg->style.contrast_mode;     if (find_json_int_ex(st_src, "contrast_mode", &v, st_rec))     { matched_any = true; cfg->style.contrast_mode = (uint8_t)(v & 3); }
+    v = cfg->style.letter_spacing_px; if (find_json_int_ex(st_src, "letter_spacing_px", &v, st_rec)) { matched_any = true; if (v >= -2 && v <= 6) cfg->style.letter_spacing_px = (int8_t)v; }
+    v = cfg->style.line_height_x100;  if (find_json_int_ex(st_src, "line_height_x100", &v, st_rec))  { matched_any = true; if (v >= 120 && v <= 240) cfg->style.line_height_x100 = (uint16_t)v; }
+    v = cfg->style.para_spacing_x100; if (find_json_int_ex(st_src, "para_spacing_x100", &v, st_rec)) { matched_any = true; if (v >= 0 && v <= 160) cfg->style.para_spacing_x100 = (uint16_t)v; }
+    if (find_json_bool_ex(st_src, "first_line_indent_2em", &cfg->style.first_line_indent_2em, st_rec)) matched_any = true;
+    if (find_json_bool_ex(st_src, "cjk_kinsoku", &cfg->style.cjk_kinsoku, st_rec)) matched_any = true;
+    if (find_json_bool_ex(st_src, "yakumono_squeeze", &cfg->style.yakumono_squeeze, st_rec)) matched_any = true;
+    if (find_json_bool_ex(st_src, "pangu_auto_space", &cfg->style.pangu_auto_space, st_rec)) matched_any = true;
+    if (find_json_bool_ex(st_src, "txt_unwrap_hard_breaks", &cfg->style.txt_unwrap_hard_breaks, st_rec)) matched_any = true;
+    v = cfg->style.margin_h_px; if (find_json_int_ex(st_src, "margin_h_px", &v, st_rec)) { matched_any = true; if (v >= 16 && v <= 96) cfg->style.margin_h_px = (uint8_t)v; }
+    v = cfg->style.margin_v_px; if (find_json_int_ex(st_src, "margin_v_px", &v, st_rec)) { matched_any = true; if (v >= 16 && v <= 96) cfg->style.margin_v_px = (uint8_t)v; }
+    if (find_json_bool_ex(st_src, "show_footer", &cfg->style.show_footer, st_rec)) matched_any = true;
+
+    // 读取用户可覆盖保存的 3 个版式预设槽位（兼容旧版不含 presets 字段的 config.json）。
+    // Load the 3 user-customizable typography preset slots (backwards-compatible with older config.json files).
+    for (int pi = 0; pi < PP_PRESET_COUNT; ++pi) {
+        char skey[16];
+        snprintf(skey, sizeof(skey), "slot_%d", pi);
+        const char *p_obj = json_find_key_value_rec(s, skey, strlen(skey), true, 0);
+        if (!p_obj || *p_obj != '{') continue;
+        pp_style_preset_t *pr = &cfg->presets[pi];
+        char tmp_name[sizeof(pr->name)] = { 0 };
+        if (find_json_str_ex(p_obj, "name", tmp_name, sizeof(tmp_name), false) && tmp_name[0]) {
+            snprintf(pr->name, sizeof(pr->name), "%s", tmp_name);
+            matched_any = true;
+        }
+        if (find_json_str_ex(p_obj, "font_file", pr->font_file, sizeof(pr->font_file), false)) matched_any = true;
+        v = pr->face_index;        if (find_json_int_ex(p_obj, "face_index", &v, false))        { matched_any = true; if (v >= 0 && v <= 15) pr->face_index = (uint8_t)v; }
+        v = pr->font_size_px;      if (find_json_int_ex(p_obj, "font_size_px", &v, false))      { matched_any = true; if (v >= PP_BODY_FONT_MIN_PX && v <= PP_BODY_FONT_MAX_PX) pr->font_size_px = (uint8_t)v; }
+        v = pr->weight_level;      if (find_json_int_ex(p_obj, "weight_level", &v, false))      { matched_any = true; pr->weight_level = (uint8_t)(v & 3); }
+        v = pr->contrast_mode;     if (find_json_int_ex(p_obj, "contrast_mode", &v, false))     { matched_any = true; pr->contrast_mode = (uint8_t)(v & 3); }
+        v = pr->letter_spacing_px; if (find_json_int_ex(p_obj, "letter_spacing_px", &v, false)) { matched_any = true; if (v >= -2 && v <= 6) pr->letter_spacing_px = (int8_t)v; }
+        v = pr->line_height_x100;  if (find_json_int_ex(p_obj, "line_height_x100", &v, false))  { matched_any = true; if (v >= 120 && v <= 240) pr->line_height_x100 = (uint16_t)v; }
+        v = pr->para_spacing_x100; if (find_json_int_ex(p_obj, "para_spacing_x100", &v, false)) { matched_any = true; if (v >= 0 && v <= 160) pr->para_spacing_x100 = (uint16_t)v; }
+        v = pr->margin_h_px;       if (find_json_int_ex(p_obj, "margin_h_px", &v, false))       { matched_any = true; if (v >= 16 && v <= 96) pr->margin_h_px = (uint8_t)v; }
+    }
+
     hal_psram_free(buf);
     return matched_any;
 }
@@ -706,8 +735,8 @@ static bool write_config_file(const char *path, const pp_config_t *cfg) {
         "    \"margin_h_px\": %u,\n"
         "    \"margin_v_px\": %u,\n"
         "    \"show_footer\": %s\n"
-        "  }\n"
-        "}\n",
+        "  },\n"
+        "  \"presets\": {\n",
         cfg->first_boot_done ? "true" : "false",
         deg,
         cfg->landscape_two_column ? "true" : "false",
@@ -747,6 +776,41 @@ static bool write_config_file(const char *path, const pp_config_t *cfg) {
         (unsigned)cfg->style.margin_v_px,
         cfg->style.show_footer ? "true" : "false"
     ) >= 0;
+    for (int pi = 0; ok && pi < PP_PRESET_COUNT; ++pi) {
+        const pp_style_preset_t *pr = &cfg->presets[pi];
+        char esc_pname[sizeof(pr->name) * 2];
+        char esc_pfont[PP_MAX_NAME * 2];
+        json_escape_str(pr->name, esc_pname, sizeof(esc_pname));
+        json_escape_str(pr->font_file, esc_pfont, sizeof(esc_pfont));
+        if (fprintf(f,
+            "    \"slot_%d\": {\n"
+            "      \"name\": \"%s\",\n"
+            "      \"font_file\": \"%s\",\n"
+            "      \"face_index\": %u,\n"
+            "      \"font_size_px\": %u,\n"
+            "      \"weight_level\": %u,\n"
+            "      \"contrast_mode\": %u,\n"
+            "      \"letter_spacing_px\": %d,\n"
+            "      \"line_height_x100\": %u,\n"
+            "      \"para_spacing_x100\": %u,\n"
+            "      \"margin_h_px\": %u\n"
+            "    }%s\n",
+            pi,
+            esc_pname,
+            esc_pfont,
+            (unsigned)pr->face_index,
+            (unsigned)pr->font_size_px,
+            (unsigned)pr->weight_level,
+            (unsigned)pr->contrast_mode,
+            (int)pr->letter_spacing_px,
+            (unsigned)pr->line_height_x100,
+            (unsigned)pr->para_spacing_x100,
+            (unsigned)pr->margin_h_px,
+            (pi + 1 < PP_PRESET_COUNT) ? "," : "") < 0) {
+            ok = false;
+        }
+    }
+    if (ok && fprintf(f, "  }\n}\n") < 0) ok = false;
     return finish_atomic_file(f, tmp_path, path, ok);
 }
 
@@ -1509,7 +1573,7 @@ bool pp_store_load_stats_overview(const hal_pmu_status_t *pmu_opt, pp_stats_over
     }
 
     // 3. 统计 excerpts.jsonl 总摘录条数（大行安全排空，防折行重复计数）
-    FILE *fe = fopen(exc_p, "rb");
+    FILE *fe = fopen_with_tmp_recovery(exc_p);
     if (fe) {
         char *line = (char *)hal_psram_alloc(PP_EXCERPT_LINE_BUF_CAP);
         if (line) {
@@ -1755,7 +1819,7 @@ int pp_store_load_excerpts(uint32_t filter_book_crc32, pp_excerpt_t *out_list, i
     active_data_root(rd_dir, sizeof(rd_dir));
     snprintf(exc_path, sizeof(exc_path), "%s/excerpts.jsonl", rd_dir);
 
-    FILE *f = fopen(exc_path, "rb");
+    FILE *f = fopen_with_tmp_recovery(exc_path);
     if (!f) return 0;
 
     char *line = (char *)hal_psram_alloc(PP_EXCERPT_LINE_BUF_CAP);
@@ -1796,7 +1860,7 @@ bool pp_store_delete_excerpt(const char *excerpt_id) {
     snprintf(exc_path, sizeof(exc_path), "%s/excerpts.jsonl", rd_dir);
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", exc_path);
 
-    FILE *fr = fopen(exc_path, "rb");
+    FILE *fr = fopen_with_tmp_recovery(exc_path);
     if (!fr) return false;
     char *line = (char *)hal_psram_alloc(PP_EXCERPT_LINE_BUF_CAP);
     if (!line) { fclose(fr); return false; }
@@ -1885,7 +1949,7 @@ bool pp_store_get_or_build_mini_cover(uint32_t book_crc32, const char *clean_tit
         pp_store_ensure_sd_dirs();
         snprintf(cov_path, sizeof(cov_path), "%s/.picopure/covers/%08x.cov",
                  hal_sdcard_root(), (unsigned)book_crc32);
-        FILE *f = fopen(cov_path, "rb");
+        FILE *f = fopen_with_tmp_recovery(cov_path);
         if (f) {
             size_t got = fread(out_4bpp, 1, PP_COVER_THUMB_BYTES, f);
             fclose(f);
@@ -2198,7 +2262,7 @@ int pp_store_clear_visual_caches(void) {
 }
 
 static int read_favorites_file(const char *path, uint32_t *out_crcs, int max_count) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = fopen_with_tmp_recovery(path);
     if (!f) return -1;
     int cnt = 0;
     char line[64];

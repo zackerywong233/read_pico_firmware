@@ -17,7 +17,7 @@
       <header class="topline">
         <a class="brand" href="./">
           小纸 Pico <span>墨简 (PicoPure)</span>
-          <em class="ver-pill" data-fw-version>v2.1.12</em>
+          <em class="ver-pill" data-fw-version>v2.2.3</em>
         </a>
         <nav class="top-links">
           <a class="source" href="https://github.com/zackerywong233/read_pico_firmware" target="_blank" rel="noreferrer">GitHub ↗</a>
@@ -47,12 +47,12 @@
         <details class="release-notes">
           <summary>
             <span class="release-mark" aria-hidden="true">↗</span>
-            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.1.12</small><strong>每一次更新，都有迹可循</strong></span>
+            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.2.3</small><strong>每一次更新，都有迹可循</strong></span>
             <span class="release-action">展开日志 <i aria-hidden="true">＋</i></span>
           </summary>
           <div class="release-note-body">
-            <section class="note-fixed"><div class="note-heading"><span>01</span><div><h2>修复</h2><small>解决已知问题</small></div></div><ul><li>修复彻底关机或深睡断电后冷开机时，开屏「墨简」Logo 动画与关机前残留画面重叠看不清的问题：首帧先对居中卡片区域做局部全像素 GC16 洗白并同步浮现方印，后续两帧在干净纯白卡片上叠出横线、副标与外框。</li><li>卡片区域按面板 32px 物理列边界对齐，四向旋转与深色模式下均无溢出白边，且不影响正文/书架首屏的完整清屏流程。</li></ul></section>
-            <section class="note-added"><div class="note-heading"><span>02</span><div><h2>上版延续（v2.1.10）</h2><small>核心能力与稳定性</small></div></div><ul><li>流式低内存锁屏壁纸解码（支持 >1.5 MB JPG/PNG/BMP、1 级子目录、坏图自动跳过与白底黑框电量胶囊）及本章搜索多页触控翻页。</li><li>涵盖低电保护、浅睡唤醒、RTF/HTML/Markdown 排版解析、网页对时时区持久化与 USB U 盘拔线自动退出等全栈修复。</li></ul></section>
+            <section class="note-fixed"><div class="note-heading"><span>01</span><div><h2>修复与加固</h2><small>休眠唤醒 · 触控 · 刷机</small></div></div><ul><li>修复浅睡 IOE_INT 锁存唤醒死锁、USB 供电休眠同步、电源键唤醒回弹重锁、屏下电容键连续快按去重与 USB U 盘拔线自动退出；开屏首帧先做 32px 对齐局部 GC16 洗白消除冷启残影。</li><li>修复无线传书外置字体句柄隔离、SoftAP 随机密码明文展示、6 位配对码首次探测计数、无线 OTA 并发刷屏及保留设置升级内部空白段完整覆写。</li></ul></section>
+            <section class="note-added"><div class="note-heading"><span>02</span><div><h2>阅读与交互打磨</h2><small>八格式精排 · 四向三键闭环</small></div></div><ul><li>加固 EPUB/FB2/HTML/RTF/GB18030/TXT 边界解析与跨书摘录回跳进度保护，新增流式 JPEG/PNG/BMP 锁屏壁纸解码。</li><li>支持长按版式预设覆盖保存（含外置字体）、查词浮层一键「搜本章」定位中文词组、四向按键智能镜像与纯三键完整闭环返回。</li></ul></section>
           </div>
         </details>
 
@@ -147,7 +147,7 @@
 
           <div class="flash-trigger-bar">
             <button id="btn-start-flash" type="button" class="flash-cta-btn" disabled>开始全新安装</button>
-            <span class="flash-hint">目标版本：<code data-fw-version>v2.1.12</code></span>
+            <span class="flash-hint">目标版本：<code data-fw-version>v2.2.3</code></span>
           </div>
 
           <div id="progress-panel" class="progress-panel" hidden>

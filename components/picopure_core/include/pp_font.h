@@ -75,6 +75,10 @@ void pp_font_suspend_files(void);
 /// Reopen suspended streamed external font FILE handles after SD remount/wake.
 void pp_font_resume_files(void);
 
+/// 无线传书或 USB U 盘期间硬锁外置字体磁盘 I/O（立即关闭句柄并阻止后台惰性重开，回退内置常驻字库）。
+/// Hard-lock external font SD I/O during Wi-Fi transfer or USB MSC (closes handles and blocks lazy reopen).
+void pp_font_set_external_io_locked(bool locked);
+
 /// 扫描 /sdcard/Fonts 目录提取 .ttf/.otf/.ttc 中文名并更新可用字体列表。
 /// Scan /sdcard/Fonts, extract Chinese family names via fseek, and populate the face list.
 int pp_font_scan_directory(const char *fonts_dir);
