@@ -1,49 +1,74 @@
+# 墨简 (PicoPure) 产品默认配置（真机 Zbit 120MHz Flash HPM + 120MHz Octal PSRAM）
+# PicoPure product defaults (real hardware Zbit 120MHz Flash HPM + 120MHz Octal PSRAM)
+
 CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+CONFIG_FREERTOS_HZ=1000
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
+
+# 16MB Flash + 8MB Octal PSRAM @ 120MHz（保留板上 Zbit ZB25VQ128 时序约束）
+# 16MB Flash + 8MB Octal PSRAM @ 120MHz (preserve onboard Zbit ZB25VQ128 timing constraints)
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
-CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_16M.csv"
-CONFIG_SPIRAM=y
-CONFIG_SPIRAM_MODE_OCT=y
-# 实验性组合：MSPI 的 flash 与 PSRAM 共用时钟域，CPU 240MHz 下 IDF 只标定了
-# 模块时钟 120MHz，所以 PSRAM 想上 120MHz，flash 必须一起 120MHz。
-# 渲染线程逐行读 PSRAM 里的 framebuffer，80MHz 时的实效带宽（约 32MB/s）
-# 就是刷新速度的天花板。flash 侧靠 main/flash_hpm_zb.c 补上本机型号的高性能模式。
-# 已知风险：上电后温度漂移约 20℃ 会让 PSRAM 访问随机出错。IDF 的温度补偿
-# （SPIRAM_TIMING_TUNING_POINT_VIA_TEMPERATURE_SENSOR）只对 flash vendor
-# 0xC8/0x20 验证过，本机是 ZB25VQ128(Zbit)，开了会在 do_system_init_fn 里报
-# 「flash model has not been verified」直接 abort 并循环重启，所以必须关掉，
-# 等于没有这层保护。别改成 y。
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
 CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 CONFIG_ESPTOOLPY_FLASHFREQ_120M=y
-# 显式启用 HPM（AUTO 会因为"依赖具体 flash 型号"报 #warning，-Werror 下编不过）。
-# 本机 flash 靠写状态寄存器进入高性能模式，不需要调 dummy cycle，所以关掉 HPM-DC。
 CONFIG_SPI_FLASH_HPM_ENA=y
 CONFIG_SPI_FLASH_HPM_DC_DISABLE=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_120M=y
+CONFIG_SPIRAM_MEMTEST=n
 CONFIG_SPIRAM_TIMING_TUNING_POINT_VIA_TEMPERATURE_SENSOR=n
 CONFIG_SPIRAM_USE_MALLOC=y
-CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
-# 渲染线程逐行流式读 PSRAM 里的 framebuffer，cache 越大预取越不容易失效
 CONFIG_ESP32S3_DATA_CACHE_64KB=y
-# PNG 解码的有界局部缓冲需要额外栈空间。/ Bounded PNG decoder locals need additional stack space.
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
-CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
-CONFIG_COMPILER_OPTIMIZATION_PERF=y
-# 1ms tick：EPD 上电流程里按毫秒轮询 PGOOD，100Hz 的 tick 会把每次等待放大到 10ms
-CONFIG_FREERTOS_HZ=1000
-# 长文件名以 UTF-8 交给界面与 fopen；磁盘 LFN 保持 UTF-16，不需要增加 CP936 表。
-# Pass long filenames to UI and fopen as UTF-8; on-disk LFN stays UTF-16 without a CP936 table.
+
+# 精简 Bootloader 启动串口日志，缩短冷启动引导耗时
+# Quiet bootloader INFO logs to speed up cold boot
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+
+# 双 OTA 回滚保护与 LittleFS 自定义分区表
+# Dual OTA rollback protection and LittleFS custom partition table
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# FATFS 中文 UTF-8 长文件名支持
+# FATFS UTF-8 long filename support
 CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
 CONFIG_FATFS_API_ENCODING_UTF_8=y
 
-# 传书热点；优先把网络缓冲放PSRAM，避免占用显示所需内部内存。
-# Transfer AP prefers PSRAM network buffers, preserving internal display memory.
+# 蓝牙编译期彻底禁用；Wi-Fi 仅在进入“手机扫码传书”专页时按需动态拉起，平时 0mA 断电
+# Disable Bluetooth completely at compile time; Wi-Fi is initialized on-demand only on the QR portal page
+CONFIG_BT_ENABLED=n
+CONFIG_ESP_WIFI_ENABLED=y
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=y
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
 CONFIG_ESP_WIFI_IRAM_OPT=n
 CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 CONFIG_HTTPD_MAX_URI_LEN=1024
+
+# TinyUSB MSC 供 USB-C 免拔卡 U 盘传书使用
+# TinyUSB MSC for USB-C driverless mass storage mode
+CONFIG_TINYUSB_MSC_ENABLED=y
+
+# 激活预留的 coredump 分区与看门狗 Panic/轻量堆毒化检测，保障 Crash Guard 与事后排障
+# Enable ELF core dumps, task WDT panic (for Crash Guard), and light heap poisoning
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+CONFIG_HEAP_POISONING_LIGHT=y
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y

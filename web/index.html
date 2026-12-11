@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f4f1e9" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://unpkg.com; object-src 'none'; base-uri 'self'; form-action 'none'"
+    />
+    <title>小纸 Pico · 墨简 (PicoPure) 在线刷机</title>
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="installer.js"></script>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topline">
+        <a class="brand" href="./">
+          小纸 Pico <span>墨简 (PicoPure)</span>
+          <em class="ver-pill" data-fw-version>v2.2.3</em>
+        </a>
+        <nav class="top-links">
+          <a class="source" href="https://github.com/zackerywong233/read_pico_firmware" target="_blank" rel="noreferrer">GitHub ↗</a>
+        </nav>
+      </header>
+
+      <section class="hero">
+        <h1>小纸 Pico · 墨简 (PicoPure)</h1>
+        <p class="intro">纯粹本地优先的中文电子书阅读固件。使用桌面版 Chrome 或 Edge 连接 USB 数据线即可安装或升级。</p>
+
+        <section class="feature-showcase" aria-labelledby="feature-heading">
+          <div class="showcase-heading">
+            <span class="section-kicker">墨简的阅读体验 <i>·</i> 01—06</span>
+            <h2 id="feature-heading">让阅读回到纸面本身</h2>
+            <p>轻点卡片，了解墨简如何把复杂留给系统，把安静留给阅读。</p>
+          </div>
+          <div id="features" class="feature-grid" aria-label="墨简核心特性">
+            <details class="feature-item"><summary><span class="feature-meta"><i>01</i><small>阅读引擎</small></span><strong>8 格式直读</strong><span class="feature-toggle" aria-hidden="true"></span></summary><p>TXT、EPUB、Markdown、MOBI/AZW/PRC、FB2、CBZ、HTML、RTF 均可从 TF 卡直接打开；支持流式解析、章节导航与页内脚注。</p></details>
+            <details class="feature-item"><summary><span class="feature-meta"><i>02</i><small>中文排版</small></span><strong>W3C CLReq 精排</strong><span class="feature-toggle" aria-hidden="true"></span></summary><p>按中文排版规范处理标点避头尾、连续标点挤压与中西文间距，并支持横屏双栏阅读。</p></details>
+            <details class="feature-item"><summary><span class="feature-meta"><i>03</i><small>随读随记</small></span><strong>智能选句摘录</strong><span class="feature-toggle" aria-hidden="true"></span></summary><p>阅读时可快速选取完整句子或段落，摘录保存到本机并可跳回原文位置。</p></details>
+            <details class="feature-item"><summary><span class="feature-meta"><i>04</i><small>本地数据</small></span><strong>ORD-1 阅读热力图</strong><span class="feature-toggle" aria-hidden="true"></span></summary><p>本地记录逐书进度、阅读时长与连续阅读天数，并以 26 周热力图展示；数据遵循开放的 ORD-1 文件规范。</p></details>
+            <details class="feature-item"><summary><span class="feature-meta"><i>05</i><small>离线工具</small></span><strong>词典与页内注释</strong><span class="feature-toggle" aria-hidden="true"></span></summary><p>使用本地 .pdict 或 StarDict 词典查词，并在阅读页查看 EPUB 脚注，不需要联网。</p></details>
+            <details class="feature-item"><summary><span class="feature-meta"><i>06</i><small>低功耗设计</small></span><strong>0mA 射频静默</strong><span class="feature-toggle" aria-hidden="true"></span></summary><p>平时不启动 Wi-Fi 或蓝牙；仅在用户打开无线传书时按需启用，退出或闲置后自动关闭。</p></details>
+          </div>
+        </section>
+
+        <details class="release-notes">
+          <summary>
+            <span class="release-mark" aria-hidden="true">↗</span>
+            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.2.3</small><strong>每一次更新，都有迹可循</strong></span>
+            <span class="release-action">展开日志 <i aria-hidden="true">＋</i></span>
+          </summary>
+          <div class="release-note-body">
+            <section class="note-fixed"><div class="note-heading"><span>01</span><div><h2>修复与加固</h2><small>休眠唤醒 · 触控 · 刷机</small></div></div><ul><li>修复浅睡 IOE_INT 锁存唤醒死锁、USB 供电休眠同步、电源键唤醒回弹重锁、屏下电容键连续快按去重与 USB U 盘拔线自动退出；开屏首帧先做 32px 对齐局部 GC16 洗白消除冷启残影。</li><li>修复无线传书外置字体句柄隔离、SoftAP 随机密码明文展示、6 位配对码首次探测计数、无线 OTA 并发刷屏及保留设置升级内部空白段完整覆写。</li></ul></section>
+            <section class="note-added"><div class="note-heading"><span>02</span><div><h2>阅读与交互打磨</h2><small>八格式精排 · 四向三键闭环</small></div></div><ul><li>加固 EPUB/FB2/HTML/RTF/GB18030/TXT 边界解析与跨书摘录回跳进度保护，新增流式 JPEG/PNG/BMP 锁屏壁纸解码。</li><li>支持长按版式预设覆盖保存（含外置字体）、查词浮层一键「搜本章」定位中文词组、四向按键智能镜像与纯三键完整闭环返回。</li></ul></section>
+          </div>
+        </details>
+
+        <div id="browser-warning" class="browser-warning" hidden>
+          <strong>当前浏览器不支持 WebSerial USB 连接</strong>
+          <p>请使用电脑端最新版 <strong>Chrome</strong> 或 <strong>Edge</strong>，并通过 HTTPS 打开本页。</p>
+        </div>
+      </section>
+
+      <section id="flasher" class="workbench" aria-label="在线刷机">
+        <!-- 步骤 1 -->
+        <div class="step-box">
+          <div class="step-header">
+            <span class="step-num">01</span>
+            <div>
+              <h2>连接小纸 Pico</h2>
+              <p>请使用支持数据传输的 USB 线连接电脑；设备若处于休眠，先短按右侧电源键唤醒。</p>
+            </div>
+          </div>
+
+          <div class="connect-row">
+            <div class="connect-actions">
+              <button id="btn-connect-filtered" type="button" class="primary-btn">连接并识别设备</button>
+              <button id="btn-connect-all" type="button" class="link-btn">未看到设备？显示全部串口</button>
+            </div>
+
+            <div class="device-card" aria-live="polite">
+              <div id="device-empty-hint" class="device-empty">
+                <span class="dot-idle"></span>
+                <span>未连接设备 · 弹窗中选择 <code>USB JTAG/serial debug unit</code></span>
+              </div>
+
+              <div id="device-info-grid" class="device-grid" hidden>
+                <div class="device-top">
+                  <strong id="dev-model">小纸 Pico (ESP32-S3)</strong>
+                  <span id="dev-verify-badge" class="verify-badge is-ok">✓ 已就绪</span>
+                </div>
+                <dl class="device-specs">
+                  <div><dt>芯片</dt><dd id="dev-chip">—</dd></div>
+                  <div><dt>Flash</dt><dd id="dev-flash">—</dd></div>
+                  <div><dt>MAC</dt><dd id="dev-mac">—</dd></div>
+                  <div><dt>USB</dt><dd id="dev-usb">—</dd></div>
+                </dl>
+                <button id="btn-disconnect" type="button" class="mini-outline-btn" hidden>断开</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 步骤 2 -->
+        <div class="step-box">
+          <div class="step-header">
+            <span class="step-num">02</span>
+            <div>
+              <h2>选择安装方式</h2>
+              <p>两种方式均不影响 TF 卡内文件，也不修改主板 PMU 中的出厂 VCOM。</p>
+            </div>
+          </div>
+
+          <div class="mode-grid" role="radiogroup" aria-label="安装方式">
+            <label class="mode-card is-selected" data-mode-card="clean_erase">
+              <input type="radio" name="install-mode" value="clean_erase" checked />
+              <div class="mode-title-row">
+                <strong>全新安装（擦除内置存储）</strong>
+                <span class="mode-pill recommend">首次推荐</span>
+              </div>
+              <p>清空芯片旧分区残留并完整写入系统与内置字库，从原厂或其他固件刷入必选。</p>
+            </label>
+
+            <label class="mode-card" data-mode-card="keep_settings">
+              <input type="radio" name="install-mode" value="keep_settings" />
+              <div class="mode-title-row">
+                <strong>保留设置升级</strong>
+                <span class="mode-pill">同系升级</span>
+              </div>
+              <p>保留已保存的 Wi-Fi 凭据与机身排版设置，仅更新系统程序与内置资产。</p>
+            </label>
+          </div>
+        </div>
+
+        <!-- 步骤 3 -->
+        <div class="step-box">
+          <div class="step-header">
+            <span class="step-num">03</span>
+            <div>
+              <h2>开始刷写</h2>
+              <p>全程约 35–70 秒，期间请保持页面在前台且勿拔动数据线。</p>
+            </div>
+          </div>
+
+          <div id="status-banner" class="status-banner" hidden></div>
+
+          <div class="flash-trigger-bar">
+            <button id="btn-start-flash" type="button" class="flash-cta-btn" disabled>开始全新安装</button>
+            <span class="flash-hint">目标版本：<code data-fw-version>v2.2.3</code></span>
+          </div>
+
+          <div id="progress-panel" class="progress-panel" hidden>
+            <div class="stage-pills" aria-label="刷机阶段">
+              <span data-stage-step="1">① 握手</span>
+              <span data-stage-step="2">② 下载</span>
+              <span data-stage-step="3">③ 准备</span>
+              <span data-stage-step="4">④ 写入</span>
+              <span data-stage-step="5">⑤ 重启</span>
+            </div>
+
+            <div class="progress-head">
+              <strong id="progress-stage-title">准备就绪</strong>
+              <span id="progress-pct" class="progress-pct">0%</span>
+            </div>
+
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+              <div id="progress-bar-fill" class="progress-fill" style="width: 0%"></div>
+            </div>
+
+            <p id="progress-stage-detail" class="progress-detail"></p>
+
+            <details class="console-drawer">
+              <summary>查看串口烧录日志</summary>
+              <pre id="console-output" class="console-pre"></pre>
+            </details>
+          </div>
+        </div>
+
+        <!-- 刷机完成提示 -->
+        <section id="post-flash-guide" class="post-guide" hidden>
+          <div class="post-banner">
+            <span class="post-check">✓</span>
+            <div>
+              <h3>墨简 (PicoPure) 刷入完成</h3>
+              <p>设备已发送自动重启指令，屏幕将在数秒内刷新进入首页。</p>
+            </div>
+          </div>
+          <ul class="post-list">
+            <li><strong>首次唤醒：</strong>若拔线后屏幕未自动刷新，短按一次机身右侧电源键即可。</li>
+            <li><strong>传入书籍：</strong>TF 卡插入后自动建立 <code>/Books</code>（书籍）、<code>/Fonts</code>（字体）、<code>/Dicts</code>（词典）。</li>
+            <li><strong>后续升级：</strong>将新版 <code>update.bin</code>（或 <code>pico-os-app.bin</code>）放入 TF 卡根目录，在「设置 → 离线升级」一键更新。</li>
+          </ul>
+        </section>
+      </section>
+
+      <footer>
+        <span>小纸 Pico · 墨简 (PicoPure)</span>
+        <div class="footer-links">
+          <a href="https://github.com/zackerywong233/read_pico_firmware/releases" target="_blank" rel="noreferrer">Release 固件下载 ↗</a>
+          <a href="https://github.com/zackerywong233/read_pico_firmware/blob/main/docs/READING_DATA_SPEC.md" target="_blank" rel="noreferrer">ORD-1 阅读数据规范 ↗</a>
+        </div>
+      </footer>
+    </main>
+  </body>
+</html>
