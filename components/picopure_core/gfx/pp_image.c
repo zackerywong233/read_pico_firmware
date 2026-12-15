@@ -723,18 +723,258 @@ static int stbi_fs_eof(void *user) {
     return (fs->eof || fs->file_pos >= fs->slice_end || feof(fs->f)) ? 1 : 0;
 }
 
-// 统一流式图片数据源：无缝支持内存缓冲或已打开文件的有界切片，供 PNG / BMP 流式解码复用。
-// Unified image source supporting either an in-memory buffer or a bounded FILE* slice for PNG/BMP streaming.
+// 原始 ZIP DEFLATE 流式解压读取器：ESP32-S3 使用 ROM tinfl 32KB 环形窗口 + 4KB 读缓冲（共 ~47KB PSRAM），
+// 实现 >1MB 压缩封面/插图零整图缓冲边解压边解码。
+// Streaming raw ZIP DEFLATE reader (~47KB PSRAM via ROM tinfl 32KB ring + 4KB chunk buffer on ESP32-S3)
+// enabling zero full-file buffer decoding for >1MB DEFLATED EPUB covers and illustrations.
 typedef struct {
-    FILE          *f;
-    uint64_t       base_off;
-    const uint8_t *mem;
-    uint64_t       size;
-    uint64_t       pos;
+    FILE    *f;
+    uint64_t comp_off;
+    size_t   comp_len;
+    size_t   comp_rem;
+    size_t   uncomp_len;
+    uint8_t  peek_buf[16];
+    size_t   peek_len;
+    size_t   peek_pos;
+    bool     eof;
+    bool     err;
+#ifdef ESP_PLATFORM
+    tinfl_decompressor *decomp;
+    uint8_t            *in_buf;
+    size_t              in_cap;
+    size_t              in_avail;
+    size_t              in_pos;
+    uint8_t            *out_ring;
+    size_t              ring_write;
+    size_t              ring_read;
+    size_t              ring_avail;
+    bool                need_refill;
+    bool                inflate_done;
+    uint32_t            iter;
+#else
+    uint8_t *host_plain;
+    size_t   host_len;
+    size_t   host_pos;
+    uint8_t *budget_probe;
+#endif
+} deflate_stream_t;
+
+static void deflate_stream_close(deflate_stream_t *ds) {
+    if (!ds) return;
+#ifdef ESP_PLATFORM
+    hal_psram_free(ds->out_ring);
+    hal_psram_free(ds->in_buf);
+    hal_psram_free(ds->decomp);
+    ds->out_ring = NULL;
+    ds->in_buf   = NULL;
+    ds->decomp   = NULL;
+#else
+    if (ds->host_plain) {
+        free(ds->host_plain);
+        ds->host_plain = NULL;
+    }
+    hal_psram_free(ds->budget_probe);
+    ds->budget_probe = NULL;
+#endif
+}
+
+static bool deflate_stream_init(deflate_stream_t *ds, FILE *f, uint64_t comp_off,
+                                size_t comp_len, size_t uncomp_len) {
+    if (!ds || !f || comp_len == 0U || uncomp_len == 0U ||
+        comp_off > (uint64_t)LONG_MAX || comp_off + (uint64_t)comp_len > (uint64_t)LONG_MAX) {
+        return false;
+    }
+    memset(ds, 0, sizeof(*ds));
+    ds->f          = f;
+    ds->comp_off   = comp_off;
+    ds->comp_len   = comp_len;
+    ds->comp_rem   = comp_len;
+    ds->uncomp_len = uncomp_len;
+    if (fseek(f, (long)comp_off, SEEK_SET) != 0) return false;
+
+#ifdef ESP_PLATFORM
+    ds->in_cap   = (comp_len < 4096U) ? comp_len : 4096U;
+    ds->decomp   = (tinfl_decompressor *)hal_psram_alloc(sizeof(tinfl_decompressor));
+    ds->in_buf   = (uint8_t *)hal_psram_alloc(ds->in_cap);
+    ds->out_ring = (uint8_t *)hal_psram_alloc(TINFL_LZ_DICT_SIZE);
+    if (!ds->decomp || !ds->in_buf || !ds->out_ring) {
+        deflate_stream_close(ds);
+        return false;
+    }
+    tinfl_init(ds->decomp);
+    ds->need_refill = true;
+    return true;
+#else
+    // 宿主机无 ROM tinfl：按真机等量 48KB PSRAM 预算记账并验证同一流式读接口。
+    // Host has no ROM tinfl: reserve matching 48KB PSRAM budget and feed the exact same streaming reader API.
+    ds->budget_probe = (uint8_t *)hal_psram_alloc(48U * 1024U);
+    if (!ds->budget_probe) return false;
+    uint8_t *comp = (uint8_t *)malloc(comp_len);
+    ds->host_plain = (uint8_t *)malloc(uncomp_len);
+    if (!comp || !ds->host_plain) {
+        free(comp);
+        deflate_stream_close(ds);
+        return false;
+    }
+    bool ok = (fread(comp, 1, comp_len, f) == comp_len);
+    int got = ok ? stbi_zlib_decode_noheader_buffer((char *)ds->host_plain, (int)uncomp_len,
+                                                    (const char *)comp, (int)comp_len) : -1;
+    free(comp);
+    if (got <= 0) {
+        deflate_stream_close(ds);
+        return false;
+    }
+    ds->host_len = (size_t)got;
+    return true;
+#endif
+}
+
+static size_t deflate_stream_read(deflate_stream_t *ds, uint8_t *dst, size_t n) {
+    if (!ds || n == 0U) return 0U;
+    size_t got = 0U;
+    while (got < n) {
+        if (ds->peek_pos < ds->peek_len) {
+            size_t avail = ds->peek_len - ds->peek_pos;
+            size_t take  = (n - got < avail) ? (n - got) : avail;
+            if (dst) memcpy(dst + got, ds->peek_buf + ds->peek_pos, take);
+            ds->peek_pos += take;
+            got          += take;
+            continue;
+        }
+#ifdef ESP_PLATFORM
+        if (ds->ring_avail > 0U) {
+            size_t take = (n - got < ds->ring_avail) ? (n - got) : ds->ring_avail;
+            if (dst) memcpy(dst + got, ds->out_ring + ds->ring_read, take);
+            ds->ring_read  += take;
+            ds->ring_avail -= take;
+            got            += take;
+            continue;
+        }
+        if (ds->eof || ds->err) break;
+        if (ds->inflate_done) {
+            ds->eof = true;
+            break;
+        }
+        if ((++ds->iter & 15U) == 0U) hal_yield();
+        if (ds->need_refill && ds->comp_rem > 0U) {
+            size_t leftover = (ds->in_pos < ds->in_avail) ? (ds->in_avail - ds->in_pos) : 0U;
+            if (leftover > 0U && ds->in_pos > 0U) {
+                memmove(ds->in_buf, ds->in_buf + ds->in_pos, leftover);
+            }
+            ds->in_pos   = 0U;
+            ds->in_avail = leftover;
+            size_t space = ds->in_cap - ds->in_avail;
+            if (space > 0U) {
+                size_t want = (ds->comp_rem < space) ? ds->comp_rem : space;
+                size_t rd   = fread(ds->in_buf + ds->in_avail, 1, want, ds->f);
+                if (rd == 0U) {
+                    ds->comp_rem = 0U;
+                } else {
+                    ds->in_avail += rd;
+                    ds->comp_rem -= rd;
+                }
+            }
+            ds->need_refill = false;
+        }
+        size_t in_bytes  = ds->in_avail - ds->in_pos;
+        size_t out_bytes = TINFL_LZ_DICT_SIZE - ds->ring_write;
+        mz_uint32 flags  = (ds->comp_rem > 0U) ? TINFL_FLAG_HAS_MORE_INPUT : 0U;
+        tinfl_status st  = tinfl_decompress(ds->decomp, ds->in_buf + ds->in_pos, &in_bytes,
+                                            ds->out_ring, ds->out_ring + ds->ring_write, &out_bytes, flags);
+        ds->in_pos += in_bytes;
+        if (out_bytes > 0U) {
+            ds->ring_read  = ds->ring_write;
+            ds->ring_avail = out_bytes;
+            ds->ring_write = (ds->ring_write + out_bytes) & (TINFL_LZ_DICT_SIZE - 1U);
+        }
+        if (st == TINFL_STATUS_DONE) {
+            ds->inflate_done = true;
+            if (ds->ring_avail == 0U) {
+                ds->eof = true;
+                break;
+            }
+        } else if (st < 0) {
+            ds->err = true;
+            ds->eof = true;
+            break;
+        } else if (st == TINFL_STATUS_NEEDS_MORE_INPUT) {
+            if (ds->comp_rem == 0U) {
+                ds->eof = true;
+                if (ds->ring_avail == 0U) break;
+            } else if (in_bytes == 0U && out_bytes == 0U && ds->in_avail >= ds->in_cap && ds->in_pos == 0U) {
+                ds->err = true;
+                ds->eof = true;
+                break;
+            } else {
+                ds->need_refill = true;
+            }
+        } else if (ds->in_pos >= ds->in_avail && ds->comp_rem > 0U) {
+            ds->need_refill = true;
+        }
+#else
+        if (ds->host_pos >= ds->host_len) {
+            ds->eof = true;
+            break;
+        }
+        size_t avail = ds->host_len - ds->host_pos;
+        size_t take  = (n - got < avail) ? (n - got) : avail;
+        if (dst) memcpy(dst + got, ds->host_plain + ds->host_pos, take);
+        ds->host_pos += take;
+        got          += take;
+#endif
+    }
+    return got;
+}
+
+static int stbi_ds_read(void *user, char *data, int size) {
+    deflate_stream_t *ds = (deflate_stream_t *)user;
+    if (!ds || !data || size <= 0) return 0;
+    return (int)deflate_stream_read(ds, (uint8_t *)data, (size_t)size);
+}
+
+static void stbi_ds_skip(void *user, int n) {
+    deflate_stream_t *ds = (deflate_stream_t *)user;
+    if (!ds || n <= 0) return;
+    (void)deflate_stream_read(ds, NULL, (size_t)n);
+}
+
+static int stbi_ds_eof(void *user) {
+    deflate_stream_t *ds = (deflate_stream_t *)user;
+    if (!ds) return 1;
+    if (ds->peek_pos < ds->peek_len) return 0;
+#ifdef ESP_PLATFORM
+    if (ds->ring_avail > 0U) return 0;
+#else
+    if (ds->host_pos < ds->host_len) return 0;
+#endif
+    return (ds->eof || ds->err) ? 1 : 0;
+}
+
+// 统一流式图片数据源：无缝支持内存缓冲、文件切片或 DEFLATE 解压流，供 PNG / BMP 流式解码复用。
+// Unified image source supporting in-memory buffers, bounded FILE* slices, or DEFLATE streams.
+typedef struct {
+    FILE             *f;
+    uint64_t          base_off;
+    const uint8_t    *mem;
+    deflate_stream_t *ds;
+    uint64_t          size;
+    uint64_t          pos;
 } img_src_t;
 
 static bool img_src_seek(img_src_t *s, uint64_t off) {
     if (!s || off > s->size) return false;
+    if (s->ds) {
+        if (off < s->pos) return false;
+        uint64_t delta = off - s->pos;
+        while (delta > 0ULL) {
+            size_t step = (delta > 4096ULL) ? 4096U : (size_t)delta;
+            size_t skipped = deflate_stream_read(s->ds, NULL, step);
+            s->pos += (uint64_t)skipped;
+            if (skipped != step) return false;
+            delta -= (uint64_t)skipped;
+        }
+        return true;
+    }
     if (s->f) {
         uint64_t abs_off = s->base_off + off;
         if (abs_off > (uint64_t)LONG_MAX || fseek(s->f, (long)abs_off, SEEK_SET) != 0) {
@@ -754,6 +994,11 @@ static size_t img_src_read(img_src_t *s, uint8_t *dst, size_t n) {
     if (!s || !dst || n == 0U || s->pos >= s->size) return 0U;
     uint64_t rem = s->size - s->pos;
     if ((uint64_t)n > rem) n = (size_t)rem;
+    if (s->ds) {
+        size_t got = deflate_stream_read(s->ds, dst, n);
+        s->pos += (uint64_t)got;
+        return got;
+    }
     if (s->f) {
         size_t got = fread(dst, 1, n, s->f);
         s->pos += (uint64_t)got;
@@ -765,27 +1010,31 @@ static size_t img_src_read(img_src_t *s, uint8_t *dst, size_t n) {
 }
 
 typedef struct {
-    // 支持内存或磁盘双源流式输入 / Supports either in-memory or disk-streamed JPEG input
-    file_stream_t   *fs;
-    const uint8_t   *mem;
-    size_t           mem_len;
-    size_t           mem_pos;
-    uint8_t         *band_buf;
-    uint16_t         dst_w;
-    uint16_t         dst_h;
-    uint16_t         crop_x;
-    uint16_t         crop_y;
-    uint16_t         crop_w;
-    uint16_t         crop_h;
-    int              band_y0;
-    int              band_h;
-    int              next_dy;
-    bool             done_early;
-    stream_dither_t  dither;
+    // 支持内存、磁盘切片或 DEFLATE 流三源流式输入 / Supports memory, file slice, or DEFLATE stream JPEG input
+    file_stream_t    *fs;
+    deflate_stream_t *ds;
+    const uint8_t    *mem;
+    size_t            mem_len;
+    size_t            mem_pos;
+    uint8_t          *band_buf;
+    uint16_t          dst_w;
+    uint16_t          dst_h;
+    uint16_t          crop_x;
+    uint16_t          crop_y;
+    uint16_t          crop_w;
+    uint16_t          crop_h;
+    int               band_y0;
+    int               band_h;
+    int               next_dy;
+    bool              done_early;
+    stream_dither_t   dither;
 } tjpgd_stream_ctx_t;
 
 static size_t tjpgd_stream_in_func(JDEC *jd, uint8_t *buff, size_t nbyte) {
     tjpgd_stream_ctx_t *ctx = (tjpgd_stream_ctx_t *)jd->device;
+    if (ctx->ds) {
+        return deflate_stream_read(ctx->ds, buff, nbyte);
+    }
     if (ctx->fs) {
         return file_stream_read(ctx->fs, buff, nbyte);
     }
@@ -836,6 +1085,7 @@ static int tjpgd_stream_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
     }
 
     if (ctx->band_y0 < 0) {
+        hal_yield();
         ctx->band_y0 = (int)rect->top;
         ctx->band_h  = (bh > 16) ? 16 : bh;
         memset(ctx->band_buf, 0xFF, (size_t)ctx->dst_w * (size_t)ctx->band_h);
@@ -880,7 +1130,8 @@ static int tjpgd_stream_out_func(JDEC *jd, void *bitmap, JRECT *rect) {
     return 1;
 }
 
-static bool decode_jpeg_stream_4bpp(file_stream_t *fs, const uint8_t *mem, size_t mem_len,
+static bool decode_jpeg_stream_4bpp(file_stream_t *fs, deflate_stream_t *ds,
+                                    const uint8_t *mem, size_t mem_len,
                                     uint16_t max_w, uint16_t max_h,
                                     bool binary_halftone_only, bool cover_crop,
                                     pp_decoded_image_t *out_img) {
@@ -891,6 +1142,7 @@ static bool decode_jpeg_stream_4bpp(file_stream_t *fs, const uint8_t *mem, size_
     tjpgd_stream_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.fs      = fs;
+    ctx.ds      = ds;
     ctx.mem     = mem;
     ctx.mem_len = mem_len;
     ctx.band_y0 = -1;
@@ -1559,10 +1811,22 @@ static bool decode_png_stream_4bpp(img_src_t *src, uint16_t max_w, uint16_t max_
     if (decomp && in_buf && out_ring) {
         tinfl_init(decomp);
         size_t in_avail = 0U, in_pos = 0U, out_pos = 0U;
+        bool need_refill = true;
+        uint32_t iter = 0U;
         for (;;) {
-            if (in_pos >= in_avail && !ir.eof) {
-                in_avail = png_idat_read(&ir, in_buf, in_cap);
+            if ((++iter & 15U) == 0U) hal_yield();
+            if (need_refill && !ir.eof) {
+                size_t leftover = (in_pos < in_avail) ? (in_avail - in_pos) : 0U;
+                if (leftover > 0U && in_pos > 0U) {
+                    memmove(in_buf, in_buf + in_pos, leftover);
+                }
                 in_pos   = 0U;
+                in_avail = leftover;
+                if (in_avail < in_cap) {
+                    size_t rd = png_idat_read(&ir, in_buf + in_avail, in_cap - in_avail);
+                    in_avail += rd;
+                }
+                need_refill = false;
             }
             size_t in_bytes  = in_avail - in_pos;
             size_t out_bytes = TINFL_LZ_DICT_SIZE - out_pos;
@@ -1584,8 +1848,13 @@ static bool decode_png_stream_4bpp(img_src_t *src, uint16_t max_w, uint16_t max_
                 ok = (prs->next_dy >= prs->dst_h);
                 break;
             }
-            if (st < 0 || (st == TINFL_STATUS_NEEDS_MORE_INPUT && ir.eof && in_pos >= in_avail)) {
-                break;
+            if (st < 0) break;
+            if (st == TINFL_STATUS_NEEDS_MORE_INPUT) {
+                if (ir.eof) break;
+                if (in_bytes == 0U && out_bytes == 0U && in_avail >= in_cap && in_pos == 0U) break;
+                need_refill = true;
+            } else if (in_pos >= in_avail && !ir.eof) {
+                need_refill = true;
             }
         }
     }
@@ -1845,7 +2114,7 @@ static bool decode_image_to_4bpp_impl(const uint8_t *encoded, size_t encoded_len
         // 大图或 PSRAM 紧张时改走 ~28KB 流式带状解码直写 4bpp 静态池。
         // For large frames or tight PSRAM headroom, decode via ~28KB banded streaming into the 4bpp arena.
         if (!decoded_ok &&
-            decode_jpeg_stream_4bpp(NULL, encoded, encoded_len, max_w, max_h,
+            decode_jpeg_stream_4bpp(NULL, NULL, encoded, encoded_len, max_w, max_h,
                                     binary_halftone_only, cover_crop, out_img)) {
             return true;
         }
@@ -1971,7 +2240,7 @@ bool pp_image_decode_file_slice_4bpp(FILE *f, uint64_t offset, size_t len,
             file_stream_t fs;
             file_stream_init(&fs, f, fbuf, 2048U, offset, (uint64_t)len);
             if (!fs.eof) {
-                ok = decode_jpeg_stream_4bpp(&fs, NULL, 0U, max_w, max_h,
+                ok = decode_jpeg_stream_4bpp(&fs, NULL, NULL, 0U, max_w, max_h,
                                              binary_halftone_only, cover_crop, out_img);
             }
             hal_psram_free(fbuf);
@@ -1987,6 +2256,72 @@ bool pp_image_decode_file_slice_4bpp(FILE *f, uint64_t offset, size_t len,
     if (!ok) {
         ok = decode_stbi_file_fallback_4bpp(f, offset, len, is_jpeg, max_w, max_h,
                                             binary_halftone_only, cover_crop, out_img);
+    }
+    return ok;
+}
+
+bool pp_image_decode_deflate_slice_4bpp(FILE *f, uint64_t comp_offset, size_t comp_len, size_t uncomp_len,
+                                        uint16_t max_w, uint16_t max_h,
+                                        bool binary_halftone_only, bool cover_crop,
+                                        pp_decoded_image_t *out_img) {
+    if (!f || comp_len == 0U || uncomp_len < 16U || uncomp_len > 16U * 1024U * 1024U ||
+        comp_len > 16U * 1024U * 1024U || !out_img || !s_img_arena ||
+        s_img_cap < 4096 || max_w == 0 || max_h == 0 ||
+        comp_offset > (uint64_t)LONG_MAX || comp_offset + (uint64_t)comp_len > (uint64_t)LONG_MAX) {
+        return false;
+    }
+    memset(out_img, 0, sizeof(*out_img));
+
+    deflate_stream_t ds;
+    if (!deflate_stream_init(&ds, f, comp_offset, comp_len, uncomp_len)) {
+        return false;
+    }
+    uint8_t magic[16];
+    size_t mlen = deflate_stream_read(&ds, magic, sizeof(magic));
+    if (mlen < 16U) {
+        deflate_stream_close(&ds);
+        return false;
+    }
+    memcpy(ds.peek_buf, magic, mlen);
+    ds.peek_len = mlen;
+    ds.peek_pos = 0U;
+
+    const bool is_jpeg = (magic[0] == 0xFFU && magic[1] == 0xD8U);
+    const bool is_png  = (memcmp(magic, "\x89PNG\r\n\x1a\n", 8) == 0);
+    const bool is_bmp  = (magic[0] == 'B' && magic[1] == 'M');
+    bool ok = false;
+
+    if (is_jpeg) {
+        ok = decode_jpeg_stream_4bpp(NULL, &ds, NULL, 0U, max_w, max_h,
+                                     binary_halftone_only, cover_crop, out_img);
+    } else if (is_png) {
+        img_src_t src = { .f = NULL, .base_off = 0ULL, .mem = NULL, .ds = &ds,
+                          .size = (uint64_t)uncomp_len, .pos = 0ULL };
+        ok = decode_png_stream_4bpp(&src, max_w, max_h, binary_halftone_only, cover_crop, out_img);
+    } else if (is_bmp) {
+        img_src_t src = { .f = NULL, .base_off = 0ULL, .mem = NULL, .ds = &ds,
+                          .size = (uint64_t)uncomp_len, .pos = 0ULL };
+        ok = decode_bmp_stream_4bpp(&src, max_w, max_h, binary_halftone_only, cover_crop, out_img);
+    }
+    deflate_stream_close(&ds);
+
+    // 渐进式 JPEG / 交错 PNG / 自底向上 BMP 等回退至流式 stb_image 回调通道。
+    // Fallback for progressive JPEG / interlaced PNG / bottom-up BMP via streaming stb_image callbacks.
+    if (!ok && deflate_stream_init(&ds, f, comp_offset, comp_len, uncomp_len)) {
+        stbi_io_callbacks cbs = {
+            .read = stbi_ds_read,
+            .skip = stbi_ds_skip,
+            .eof  = stbi_ds_eof,
+        };
+        int sw = 0, sh = 0, comp = 0;
+        const int req_ch = is_jpeg ? 1 : 2;
+        stbi_uc *pix = stbi_load_from_callbacks(&cbs, &ds, &sw, &sh, &comp, req_ch);
+        deflate_stream_close(&ds);
+        if (pix && sw > 0 && sh > 0) {
+            ok = stream_dither_stbi_pixels(pix, sw, sh, req_ch, max_w, max_h,
+                                           binary_halftone_only, cover_crop, out_img);
+        }
+        if (pix) stbi_image_free(pix);
     }
     return ok;
 }

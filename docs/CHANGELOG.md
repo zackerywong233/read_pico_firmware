@@ -1,5 +1,12 @@
 # 版本变更 / Changelog
 
+## v2.2.5 · 墨简 (PicoPure) · 2026-12-15
+
+- **大部头多章 EPUB 看门狗重启修复与挂载提速**：重构 `toc.ncx` 解析器，改为循环外单次探测 `ncx:` 命名空间并将 `<content>` 查找限定在 `[np, next_np)` 区间，彻底消除 400KB+ 多千章 NCX 每条目 3 次全文 `strstr` 扫描引发的 10 秒 TWDT 复位进安全模式问题；将 `<dc:creator>` 与 `<meta name="cover">` 扫描限定在 `</metadata>` 内，挂载阶段优先复用空闲 512 KB `chapter_text_pool` 承接大 OPF/NCX，并在 ZIP CD 解析期规范化 Windows 反斜杠 `\` 与前导 `./` 路径；新增限频协作让步 `hal_yield()`（真机每 20ms 最多让出 1 tick）覆盖 ZIP/OPF/NCX/NAV/DEFLATE 与流式图片解码长循环，并修复真机 `tinfl_decompress` 残余字节未 `memmove` 补读及零进展循环隐患。
+  **Large multi-chapter EPUB TWDT fix & mount speedup**: refactor `toc.ncx` parsing to detect the `ncx:` namespace once up-front and bound `<content>` lookup to `[np, next_np)`, eliminating the 3× full-file `strstr()` scan per `<navPoint>` that triggered 10s TWDT safe-mode reboots on 400KB+ multi-thousand-chapter EPUBs; bound OPF metadata queries to `</metadata>`, reuse the idle 512 KB `chapter_text_pool` during mount for large OPF/NCX files, normalize Windows `\` and leading `./` ZIP entry names, add rate-limited `hal_yield()` across long parse/inflate/image loops, and fix ESP32-S3 `tinfl_decompress` leftover-byte `memmove` refill and zero-progress termination guards.
+- **DEFLATED 大封面与插图零整图缓冲流式解码**：新增 `pp_image_decode_deflate_slice_4bpp()`，在 ESP32-S3 上通过 ROM `tinfl_decompress` 32 KB 环形窗 + 4 KB 读缓冲（共 ~47 KB PSRAM）边解压边驱动 `tjpgd` / PNG / BMP 流式解码器，将 EPUB/CBZ 中 `method=8` 压缩且 `>384 KB`（如 1.7 MB+ 封面 JPEG/PNG）直接流式解入 4bpp 静态池，彻底消除 8 MB PSRAM 真机首页封面与锁屏书封 OOM 空白。宿主回归测试扩充至 1,060 项断言。
+  **Zero-full-buffer streaming decode for large DEFLATED EPUB covers & images**: add `pp_image_decode_deflate_slice_4bpp()` using a ~47 KB ROM `tinfl_decompress` 32 KB ring + 4 KB chunk reader feeding `tjpgd`/PNG/BMP streaming decoders on ESP32-S3, routing `method=8` EPUB/CBZ images `>384 KB` directly to streaming decode so 1.7 MB+ DEFLATED covers render reliably on 8 MB PSRAM hardware (1,060 host assertions).
+
 ## v2.2.4 · 墨简 (PicoPure) · 2026-12-15
 
 - **大字体流式加载与安全模式配置保护**：新增 OpenType CFF（`.otf` 与 CFF `.ttc`，含非 CID 与多 FD CID-keyed `FDArray`/`FDSelect`/全局与局部子程序）流式字体渲染引擎；优化大字数 TrueType（45,000–65,535 字形 `.ttf`/`.ttc`）流式装载，固定 256 槽 `synth_loca`（1 KB）、按需文件流式读取 `orig_loca`、仅保留单张最优 Unicode `cmap` 子表、按 `num_hmetrics * 4` 裁剪 `hmtx` 并动态紧缩分配主字体与 `fallback.ttf/.otf` 空间。修复安全模式休眠将临时清空的 `font_file` 覆写回 SD `config.json` 的问题，并在手动打开书籍或主动打开字体面板时恢复 `/Fonts` 扫描。

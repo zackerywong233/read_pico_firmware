@@ -158,6 +158,10 @@ uint64_t hal_uptime_ms(void);
 /// Arm or clear the RTC_NOINIT Crash Guard opening-in-progress sentinel.
 void hal_boot_set_opening_flag(bool opening);
 
+/// 长时间解析/解压循环中的协作让步（真机限频让出 1 tick 以喂狗，宿主空操作）。
+/// Cooperative yield for long parse/inflate loops (rate-limited 1-tick yield on MCU, no-op on host).
+void hal_yield(void);
+
 /* ---- 3. 输入事件队列（空闲自动进入 Light Sleep） / Input Event Wait ---- */
 
 /// 阻塞等待输入事件，最长等待 timeout_ms 毫秒；阅读静止期自动降频或进 Light Sleep。

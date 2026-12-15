@@ -74,6 +74,15 @@ bool pp_image_decode_file_slice_4bpp(FILE *f, uint64_t offset, size_t len,
                                      bool binary_halftone_only, bool cover_crop,
                                      pp_decoded_image_t *out_img);
 
+/// 从已打开 ZIP 文件的原始 DEFLATE 压缩切片边解压边流式解码 JPG / PNG / BMP 至 4bpp 静态池
+/// （全程仅占 ~47KB 解压窗口 + 流式解码缓冲，彻底消除 >1MB 压缩封面/插图的整图 PSRAM 分配失败）。
+/// Stream-inflate and decode a raw DEFLATE image slice from an open ZIP FILE* directly into 4bpp
+/// (~47KB inflate ring + streaming decoder; eliminates >1MB full-image PSRAM OOM on DEFLATED covers).
+bool pp_image_decode_deflate_slice_4bpp(FILE *f, uint64_t comp_offset, size_t comp_len, size_t uncomp_len,
+                                        uint16_t max_w, uint16_t max_h,
+                                        bool binary_halftone_only, bool cover_crop,
+                                        pp_decoded_image_t *out_img);
+
 /// 在当前画布上居中/对齐叠加半透明 PNG 图层（用于 /sdcard/Lockscreen 自定义定格休眠签名）。
 /// Alpha-composite a PNG file from disk onto the active 4bpp canvas (for Lockscreen overlays).
 bool pp_image_overlay_png_file(pp_canvas_t *c, const char *png_path);

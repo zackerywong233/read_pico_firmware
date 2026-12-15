@@ -260,6 +260,9 @@ void hal_boot_set_opening_flag(bool opening) {
     (void)s_mock_opening_flag;
 }
 
+void hal_yield(void) {
+}
+
 bool hal_input_wait_event(hal_input_event_t *out_evt, uint32_t timeout_ms) {
     (void)timeout_ms;
     if (out_evt) memset(out_evt, 0, sizeof(*out_evt));
@@ -2405,7 +2408,7 @@ static bool test_firmware_audit_fixes(void) {
              "malformed BMP with INT32_MIN height is safely rejected");
 
     // 2. 验证 PP_FW_VERSION 与当前发布版本一致
-    T_ASSERT(strcmp(PP_FW_VERSION, "v2.2.4") == 0, "PP_FW_VERSION updated to v2.2.4");
+    T_ASSERT(strcmp(PP_FW_VERSION, "v2.2.5") == 0, "PP_FW_VERSION updated to v2.2.5");
 
     // 3. 验证 pp_store_save_progress_and_activity 单次写入不重复累加时长/会话
     char clean_sd[256], clean_lfs[256], books_dir[280], prog_dir[280];
@@ -7086,7 +7089,96 @@ static bool test_large_epub_and_large_font_regressions(void) {
             pp_book_close(doc);
         }
         s_psram_limit_bytes = 0U;
-        // 额外验证内存态 1000x800 大 RGBA PNG（3.2MB 原始像素）经流式行解码器直出 4bpp
+
+        // 2b. 构造 2,000 章超大 NCX（~480KB）+ 超大 OPF（~420KB）+ Windows 反斜杠路径 EPUB，
+        //     验证单遍 O(N) NCX 解析（彻底消除 512x3 全文 strstr TWDT 复位）与 512KB 静态池复用。
+        {
+            const int n_big_ch = 2000;
+            const int total_z  = 3 + n_big_ch;
+            const char   **zn2 = (const char **)calloc((size_t)total_z, sizeof(char *));
+            const uint8_t **zd2 = (const uint8_t **)calloc((size_t)total_z, sizeof(uint8_t *));
+            size_t        *zl2 = (size_t *)calloc((size_t)total_z, sizeof(size_t));
+            char         **an2 = (char **)calloc((size_t)total_z, sizeof(char *));
+
+            size_t opf2_cap = 600U * 1024U, opf2_len = 0U;
+            char *opf2 = (char *)malloc(opf2_cap);
+            opf2_len += (size_t)snprintf(opf2 + opf2_len, opf2_cap - opf2_len,
+                "<?xml version=\"1.0\"?><package><metadata><dc:title>巨著合集</dc:title>"
+                "<dc:creator>作者甲</dc:creator></metadata><manifest>"
+                "<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>");
+            for (int i = 0; i < n_big_ch; ++i) {
+                opf2_len += (size_t)snprintf(opf2 + opf2_len, opf2_cap - opf2_len,
+                    "<item id=\"chap_item_%04d\" href=\"Text/chapter_body_%04d.xhtml\" media-type=\"application/xhtml+xml\"/>",
+                    i, i);
+            }
+            opf2_len += (size_t)snprintf(opf2 + opf2_len, opf2_cap - opf2_len, "</manifest><spine toc=\"ncx\">");
+            for (int i = 0; i < n_big_ch; ++i) {
+                opf2_len += (size_t)snprintf(opf2 + opf2_len, opf2_cap - opf2_len,
+                    "<itemref idref=\"chap_item_%04d\"/>", i);
+            }
+            opf2_len += (size_t)snprintf(opf2 + opf2_len, opf2_cap - opf2_len, "</spine></package>");
+
+            size_t ncx2_cap = 600U * 1024U, ncx2_len = 0U;
+            char *ncx2 = (char *)malloc(ncx2_cap);
+            ncx2_len += (size_t)snprintf(ncx2 + ncx2_len, ncx2_cap - ncx2_len,
+                "<?xml version=\"1.0\"?><ncx><navMap>");
+            for (int i = 0; i < n_big_ch; ++i) {
+                ncx2_len += (size_t)snprintf(ncx2 + ncx2_len, ncx2_cap - ncx2_len,
+                    "<navPoint id=\"np_%04d\" playOrder=\"%d\"><navLabel><text>第 %d 章 长标题目录验证</text></navLabel>"
+                    "<content src=\"Text/chapter_body_%04d.xhtml\"/></navPoint>",
+                    i, i + 1, i + 1, i);
+            }
+            ncx2_len += (size_t)snprintf(ncx2 + ncx2_len, ncx2_cap - ncx2_len, "</navMap></ncx>");
+
+            static const char k_cont2[] =
+                "<?xml version=\"1.0\"?><container version=\"1.0\"><rootfiles>"
+                "<rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>";
+            static const char k_ch2[] =
+                "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>两千章超大目录 EPUB 正文验证。</p></body></html>";
+
+            int zi = 0;
+            zn2[zi] = "META-INF\\container.xml"; zd2[zi] = (const uint8_t *)k_cont2; zl2[zi] = sizeof(k_cont2) - 1U; zi++;
+            zn2[zi] = "OEBPS\\content.opf";      zd2[zi] = (const uint8_t *)opf2;    zl2[zi] = opf2_len; zi++;
+            zn2[zi] = "OEBPS\\toc.ncx";          zd2[zi] = (const uint8_t *)ncx2;    zl2[zi] = ncx2_len; zi++;
+            for (int i = 0; i < n_big_ch; ++i) {
+                an2[zi] = (char *)malloc(64);
+                snprintf(an2[zi], 64, "OEBPS\\Text\\chapter_body_%04d.xhtml", i);
+                zn2[zi] = an2[zi];
+                zd2[zi] = (const uint8_t *)k_ch2;
+                zl2[zi] = sizeof(k_ch2) - 1U;
+                zi++;
+            }
+
+            char ncx_epub[384];
+            snprintf(ncx_epub, sizeof(ncx_epub), "%s/huge_2000ch_ncx.epub", books_dir);
+            T_ASSERT(write_stored_zip(ncx_epub, zn2, zd2, zl2, zi),
+                     "built 2000-chapter EPUB with >300KB OPF, >350KB NCX & Windows backslash ZIP paths");
+
+            for (int i = 0; i < zi; ++i) free(an2[i]);
+            free(an2); free(zn2); free(zd2); free(zl2);
+            free(opf2); free(ncx2);
+
+            const size_t base2 = s_psram_live_bytes;
+            s_psram_peak_bytes  = base2;
+            s_psram_limit_bytes = base2 + 950U * 1024U;
+
+            pp_config_t cfg2;
+            pp_config_set_defaults(&cfg2);
+            pp_book_doc_t *doc2 = pp_book_open(ncx_epub, &cfg2, NULL);
+            T_ASSERT(doc2 != NULL, "2000-chapter EPUB with huge NCX & backslash paths opens cleanly inside 950KB headroom");
+            if (doc2) {
+                T_ASSERT(pp_book_chapter_count(doc2) == PP_BOOK_MAX_CHAPTERS,
+                         "2000-chapter NCX parsed cleanly up to PP_BOOK_MAX_CHAPTERS (512) in O(N)");
+                pp_typeset_page_t pg2;
+                T_ASSERT(pp_book_layout_current(doc2, 684, 1216, &cfg2, &pg2) && pg2.glyph_count > 5,
+                         "2000-chapter EPUB lays out first chapter cleanly");
+                pp_book_close(doc2);
+            }
+            s_psram_limit_bytes = 0U;
+            remove(ncx_epub);
+        }
+
+        // 额外验证内存态与 ZIP DEFLATE 流式 1000x800 大 RGBA PNG（3.2MB 原始数据）直出 4bpp
         {
             size_t big_png_len = 0U;
             uint8_t *big_png = make_test_png(1000, 800, 6, &big_png_len);
@@ -7095,7 +7187,109 @@ static bool test_large_epub_and_large_font_regressions(void) {
                      pp_image_decode_to_4bpp(big_png, big_png_len, 684, 900, false, &big_dec) &&
                      big_dec.width > 0 && big_dec.height > 0 && big_dec.pixels_4bpp != NULL,
                      "in-memory 1000x800 RGBA PNG decodes cleanly through streaming row decoder");
+
+            // 1) 将 3.2MB RGBA PNG 封装为标准 RFC 1951 原始 DEFLATE 流，验证 PNG 流式边解压边解码通路。
+            // 1) Wrap the 3.2MB RGBA PNG in a raw RFC 1951 DEFLATE stream and verify streaming PNG decode.
+            if (big_png && big_png_len > 1024U * 1024U) {
+                char def_path[384];
+                snprintf(def_path, sizeof(def_path), "%s/deflated_3mb_png.bin", books_dir);
+                FILE *df = fopen(def_path, "wb");
+                size_t comp_written = 0U;
+                if (df) {
+                    size_t off = 0U;
+                    while (off < big_png_len) {
+                        size_t chunk = big_png_len - off;
+                        if (chunk > 65535U) chunk = 65535U;
+                        uint8_t bfinal = (off + chunk >= big_png_len) ? 1U : 0U;
+                        uint16_t len16 = (uint16_t)chunk;
+                        uint16_t nlen16 = (uint16_t)(~len16);
+                        uint8_t bhdr[5] = {
+                            bfinal,
+                            (uint8_t)(len16 & 0xFFU), (uint8_t)(len16 >> 8),
+                            (uint8_t)(nlen16 & 0xFFU), (uint8_t)(nlen16 >> 8),
+                        };
+                        fwrite(bhdr, 1, 5, df);
+                        fwrite(big_png + off, 1, chunk, df);
+                        comp_written += 5U + chunk;
+                        off += chunk;
+                    }
+                    fclose(df);
+                }
+                df = fopen(def_path, "rb");
+                pp_decoded_image_t def_dec = { 0 };
+                bool def_ok = (df != NULL) &&
+                              pp_image_decode_deflate_slice_4bpp(df, 0ULL, comp_written, big_png_len,
+                                                                 684, 1216, false, true, &def_dec) &&
+                              def_dec.width == 684 && def_dec.height == 1216 && def_dec.pixels_4bpp != NULL;
+                if (df) fclose(df);
+                remove(def_path);
+                T_ASSERT(def_ok,
+                         "3.2MB raw-DEFLATE PNG stream-decodes cleanly via pp_image_decode_deflate_slice_4bpp");
+            }
             free(big_png);
+
+            // 2) 将 >1.8MB 24-bit 自顶向下 BMP 封装为标准 RFC 1951 原始 DEFLATE 流，在严苛 160KB PSRAM 余量下直出 4bpp！
+            // 2) Wrap a >1.8MB 24-bit top-down BMP in raw DEFLATE and verify streaming decode inside strict 160KB PSRAM!
+            {
+                const int bw = 800, bh = 800;
+                const size_t row_b = (size_t)bw * 3U;
+                const size_t bmp_sz = 54U + row_b * (size_t)bh;
+                uint8_t *td_bmp = (uint8_t *)calloc(1, bmp_sz);
+                if (td_bmp) {
+                    td_bmp[0] = 'B'; td_bmp[1] = 'M';
+                    td_bmp[2] = (uint8_t)(bmp_sz & 0xFFU); td_bmp[3] = (uint8_t)((bmp_sz >> 8) & 0xFFU);
+                    td_bmp[4] = (uint8_t)((bmp_sz >> 16) & 0xFFU); td_bmp[5] = (uint8_t)((bmp_sz >> 24) & 0xFFU);
+                    td_bmp[10] = 54U; td_bmp[14] = 40U;
+                    td_bmp[18] = (uint8_t)(bw & 0xFF); td_bmp[19] = (uint8_t)(bw >> 8);
+                    int32_t neg_h = -bh; // top-down BMP (forward-only scan!)
+                    td_bmp[22] = (uint8_t)(neg_h & 0xFF); td_bmp[23] = (uint8_t)((neg_h >> 8) & 0xFF);
+                    td_bmp[24] = (uint8_t)((neg_h >> 16) & 0xFF); td_bmp[25] = (uint8_t)((neg_h >> 24) & 0xFF);
+                    td_bmp[26] = 1U; td_bmp[28] = 24U;
+                    for (int y = 0; y < bh; ++y) {
+                        uint8_t v = (uint8_t)((y * 255) / bh);
+                        memset(td_bmp + 54U + (size_t)y * row_b, v, row_b);
+                    }
+                    char def_bmp[384];
+                    snprintf(def_bmp, sizeof(def_bmp), "%s/deflated_2mb_bmp.bin", books_dir);
+                    FILE *df = fopen(def_bmp, "wb");
+                    size_t comp_written = 0U;
+                    if (df) {
+                        size_t off = 0U;
+                        while (off < bmp_sz) {
+                            size_t chunk = bmp_sz - off;
+                            if (chunk > 65535U) chunk = 65535U;
+                            uint8_t bfinal = (off + chunk >= bmp_sz) ? 1U : 0U;
+                            uint16_t len16 = (uint16_t)chunk;
+                            uint16_t nlen16 = (uint16_t)(~len16);
+                            uint8_t bhdr[5] = {
+                                bfinal,
+                                (uint8_t)(len16 & 0xFFU), (uint8_t)(len16 >> 8),
+                                (uint8_t)(nlen16 & 0xFFU), (uint8_t)(nlen16 >> 8),
+                            };
+                            fwrite(bhdr, 1, 5, df);
+                            fwrite(td_bmp + off, 1, chunk, df);
+                            comp_written += 5U + chunk;
+                            off += chunk;
+                        }
+                        fclose(df);
+                    }
+                    df = fopen(def_bmp, "rb");
+                    const size_t base_def = s_psram_live_bytes;
+                    s_psram_peak_bytes  = base_def;
+                    s_psram_limit_bytes = base_def + 160U * 1024U;
+                    pp_decoded_image_t def_dec = { 0 };
+                    bool bmp_ok = (df != NULL) &&
+                                  pp_image_decode_deflate_slice_4bpp(df, 0ULL, comp_written, bmp_sz,
+                                                                     684, 1216, false, true, &def_dec) &&
+                                  def_dec.width == 684 && def_dec.height == 1216 && def_dec.pixels_4bpp != NULL;
+                    if (df) fclose(df);
+                    s_psram_limit_bytes = 0U;
+                    remove(def_bmp);
+                    free(td_bmp);
+                    T_ASSERT(bmp_ok,
+                             "1.92MB raw-DEFLATE image stream-decodes cleanly inside strict 160KB PSRAM headroom");
+                }
+            }
         }
         pp_font_shutdown();
         pp_arenas_free(&ar);

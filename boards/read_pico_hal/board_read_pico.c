@@ -185,6 +185,15 @@ void hal_boot_set_opening_flag(bool opening) {
     g_pp_opening_in_progress = opening ? 1U : 0U;
 }
 
+void hal_yield(void) {
+    static uint64_t s_last_yield_ms = 0ULL;
+    uint64_t now = hal_uptime_ms();
+    if (now - s_last_yield_ms >= 20ULL) {
+        s_last_yield_ms = now;
+        vTaskDelay(1);
+    }
+}
+
 /* ---- LittleFS 挂载与板级绑定 / LittleFS Mounts & Hardware Binding ---- */
 
 // 当内置 /assets 分区缺失或损坏（如命令行仅刷写了单槽 app 未刷写合并镜像）时，

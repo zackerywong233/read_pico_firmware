@@ -312,6 +312,9 @@ void hal_boot_set_opening_flag(bool opening) {
     (void)opening;
 }
 
+void hal_yield(void) {
+}
+
 /* ---- 3. 输入事件队列 / Input Event Wait ---- */
 
 bool hal_input_wait_event(hal_input_event_t *out_ev, uint32_t timeout_ms) {

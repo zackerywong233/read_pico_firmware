@@ -17,7 +17,7 @@
       <header class="topline">
         <a class="brand" href="./">
           小纸 Pico <span>墨简 (PicoPure)</span>
-          <em class="ver-pill" data-fw-version>v2.2.4</em>
+          <em class="ver-pill" data-fw-version>v2.2.5</em>
         </a>
         <nav class="top-links">
           <a class="source" href="https://github.com/zackerywong233/read_pico_firmware" target="_blank" rel="noreferrer">GitHub ↗</a>
@@ -47,12 +47,12 @@
         <details class="release-notes">
           <summary>
             <span class="release-mark" aria-hidden="true">↗</span>
-            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.2.4</small><strong>每一次更新，都有迹可循</strong></span>
+            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.2.5</small><strong>每一次更新，都有迹可循</strong></span>
             <span class="release-action">展开日志 <i aria-hidden="true">＋</i></span>
           </summary>
           <div class="release-note-body">
-            <section class="note-fixed"><div class="note-heading"><span>01</span><div><h2>大字体流式支持与安全模式修复</h2><small>OTF/TTC · 6万字库 · 配置保留</small></div></div><ul><li>新增 OpenType CFF（.otf / CFF .ttc）流式字体渲染引擎，并重构大字数 TrueType（4.5 万–6.5 万字形）的按需 loca 流式读取与单子表 cmap 裁剪，修复思源宋体/黑体、苹方等大字库开机加载失败并回退安全模式的问题。</li><li>修复安全模式休眠误覆盖 SD 卡字体配置的问题；手动打开书籍或主动进入字体面板可恢复扫描 /Fonts，并补齐字体加载失败提示。</li></ul></section>
-            <section class="note-added"><div class="note-heading"><span>02</span><div><h2>大体积 EPUB 防重启与低内存加固</h2><small>防栈溢出 · 流式解压 · 哈希挂载</small></div></div><ul><li>移除 stb_image 内联 GIF 栈帧（35.8 KB → 1.9 KB）并将 EPUB 内嵌大图与 STORED 图片全面接入低内存流式解码，消除打开含 PNG/BMP/大图 EPUB 时的主任务栈溢出重启。</li><li>ZIP 目录解析与真机 DEFLATE 解压改为流式分块、目录与 manifest 升级为 O(1) 哈希索引、限制大块 PSRAM 分配不得抢占片上 SRAM，消除大体积全集类 EPUB 的内存耗尽与 10 秒看门狗复位。</li></ul></section>
+            <section class="note-fixed"><div class="note-heading"><span>01</span><div><h2>大部头多章 EPUB 防重启修复</h2><small>O(N) NCX · 协作喂狗 · 512KB 挂载池</small></div></div><ul><li>修复千章级大体积 EPUB 的 toc.ncx 解析对不存在命名空间标签重复 3 次全文 strstr 扫描引发的 10 秒看门狗（TWDT）复位进安全模式问题，改为单遍 O(N) 解析并挂载复用 512 KB 静态池；新增限频协作让步 hal_yield() 覆盖 ZIP/OPF/NCX/DEFLATE 与图片流式解码全路径。</li><li>修复真机流式 tinfl_decompress 在残余字节边界未补读或死循环的隐患，规范化 Windows 反斜杠与前导 ./ ZIP 路径，并将单条目流式压缩上限放宽至 32 MB。</li></ul></section>
+            <section class="note-added"><div class="note-heading"><span>02</span><div><h2>大体积压缩封面与插图流式直解</h2><small>47KB 环形解压 · 零整图缓冲</small></div></div><ul><li>新增原始 DEFLATE 切片流式图片解码器，将 Sigil/Calibre 等工具以 method=8 压缩的 >384 KB（如 1.7 MB+）EPUB 封面与插图直接经 ROM tinfl 32 KB 环形窗边解压边送入 JPEG/PNG/BMP 流式解码器，彻底消除 8 MB PSRAM 真机首页封面与锁屏书封空白。</li><li>同步完整保留 v2.2.4 的 OpenType CFF（.otf/.ttc）与 6 万字 TrueType 大字体流式渲染及安全模式配置保护。</li></ul></section>
           </div>
         </details>
 
@@ -147,7 +147,7 @@
 
           <div class="flash-trigger-bar">
             <button id="btn-start-flash" type="button" class="flash-cta-btn" disabled>开始全新安装</button>
-            <span class="flash-hint">目标版本：<code data-fw-version>v2.2.4</code></span>
+            <span class="flash-hint">目标版本：<code data-fw-version>v2.2.5</code></span>
           </div>
 
           <div id="progress-panel" class="progress-panel" hidden>
