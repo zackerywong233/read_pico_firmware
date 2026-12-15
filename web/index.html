@@ -17,7 +17,7 @@
       <header class="topline">
         <a class="brand" href="./">
           小纸 Pico <span>墨简 (PicoPure)</span>
-          <em class="ver-pill" data-fw-version>v2.2.3</em>
+          <em class="ver-pill" data-fw-version>v2.2.4</em>
         </a>
         <nav class="top-links">
           <a class="source" href="https://github.com/zackerywong233/read_pico_firmware" target="_blank" rel="noreferrer">GitHub ↗</a>
@@ -47,12 +47,12 @@
         <details class="release-notes">
           <summary>
             <span class="release-mark" aria-hidden="true">↗</span>
-            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.2.3</small><strong>每一次更新，都有迹可循</strong></span>
+            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.2.4</small><strong>每一次更新，都有迹可循</strong></span>
             <span class="release-action">展开日志 <i aria-hidden="true">＋</i></span>
           </summary>
           <div class="release-note-body">
-            <section class="note-fixed"><div class="note-heading"><span>01</span><div><h2>修复与加固</h2><small>休眠唤醒 · 触控 · 刷机</small></div></div><ul><li>修复浅睡 IOE_INT 锁存唤醒死锁、USB 供电休眠同步、电源键唤醒回弹重锁、屏下电容键连续快按去重与 USB U 盘拔线自动退出；开屏首帧先做 32px 对齐局部 GC16 洗白消除冷启残影。</li><li>修复无线传书外置字体句柄隔离、SoftAP 随机密码明文展示、6 位配对码首次探测计数、无线 OTA 并发刷屏及保留设置升级内部空白段完整覆写。</li></ul></section>
-            <section class="note-added"><div class="note-heading"><span>02</span><div><h2>阅读与交互打磨</h2><small>八格式精排 · 四向三键闭环</small></div></div><ul><li>加固 EPUB/FB2/HTML/RTF/GB18030/TXT 边界解析与跨书摘录回跳进度保护，新增流式 JPEG/PNG/BMP 锁屏壁纸解码。</li><li>支持长按版式预设覆盖保存（含外置字体）、查词浮层一键「搜本章」定位中文词组、四向按键智能镜像与纯三键完整闭环返回。</li></ul></section>
+            <section class="note-fixed"><div class="note-heading"><span>01</span><div><h2>大字体流式支持与安全模式修复</h2><small>OTF/TTC · 6万字库 · 配置保留</small></div></div><ul><li>新增 OpenType CFF（.otf / CFF .ttc）流式字体渲染引擎，并重构大字数 TrueType（4.5 万–6.5 万字形）的按需 loca 流式读取与单子表 cmap 裁剪，修复思源宋体/黑体、苹方等大字库开机加载失败并回退安全模式的问题。</li><li>修复安全模式休眠误覆盖 SD 卡字体配置的问题；手动打开书籍或主动进入字体面板可恢复扫描 /Fonts，并补齐字体加载失败提示。</li></ul></section>
+            <section class="note-added"><div class="note-heading"><span>02</span><div><h2>大体积 EPUB 防重启与低内存加固</h2><small>防栈溢出 · 流式解压 · 哈希挂载</small></div></div><ul><li>移除 stb_image 内联 GIF 栈帧（35.8 KB → 1.9 KB）并将 EPUB 内嵌大图与 STORED 图片全面接入低内存流式解码，消除打开含 PNG/BMP/大图 EPUB 时的主任务栈溢出重启。</li><li>ZIP 目录解析与真机 DEFLATE 解压改为流式分块、目录与 manifest 升级为 O(1) 哈希索引、限制大块 PSRAM 分配不得抢占片上 SRAM，消除大体积全集类 EPUB 的内存耗尽与 10 秒看门狗复位。</li></ul></section>
           </div>
         </details>
 
@@ -147,7 +147,7 @@
 
           <div class="flash-trigger-bar">
             <button id="btn-start-flash" type="button" class="flash-cta-btn" disabled>开始全新安装</button>
-            <span class="flash-hint">目标版本：<code data-fw-version>v2.2.3</code></span>
+            <span class="flash-hint">目标版本：<code data-fw-version>v2.2.4</code></span>
           </div>
 
           <div id="progress-panel" class="progress-panel" hidden>

@@ -16,6 +16,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -122,11 +123,15 @@ static void put_be32(uint8_t *p, uint32_t v) {
 /* ---- 字体槽句柄：支持整包驻留与超大字库常驻表+单字流式切片双模式 ---- */
 /* ---- Font Slot Handle: Full-in-RAM or Resident-Tables + Streamed-Glyf ---- */
 
-#define GLYF_SCRATCH_CAP (32U * 1024U)
+#define GLYF_SCRATCH_CAP       (32U * 1024U)
+#define SYNTH_LOCA_SLOTS       256
+#define CFF_MAX_FDS            64
+#define CFF_FDSEL_RESIDENT_CAP (16U * 1024U)
 
 typedef struct {
     bool           ready;
     bool           streamed_glyf;      ///< true: 超大 TTF/TTC 按需流式读 glyf / streamed glyf mode
+    bool           streamed_cff;       ///< true: 超大 CFF OTF/TTC 按需流式读 CharStrings / streamed CFF mode
     FILE          *fp;                 ///< 大字体保持打开的文件流 / Open file for streamed mode
     char           file_path[PP_MAX_PATH]; ///< 流式字体文件路径（供休眠恢复与断流自愈重开） / Path for sleep resume & self-heal reopen
     uint8_t       *buf;                ///< 内存缓冲（内置自管或指向 font_stream_pool） / Font data buffer
@@ -138,9 +143,28 @@ typedef struct {
     uint32_t       file_loca_len;
     uint16_t       num_glyphs;
     uint16_t       index_to_loc_fmt;   ///< 0 = short (u16*2), 1 = long (u32)
-    uint8_t       *orig_loca_copy;     ///< 常驻的原始 loca 表副本 / Resident original loca table
-    uint32_t       synth_loca_off;     ///< 合成缓冲内可补丁 loca 偏移 / Patched loca offset in buf
+    uint8_t       *orig_loca_copy;     ///< 常驻的原始 loca 表副本（NULL 时按需流式读取） / Resident orig loca (NULL = stream on demand)
+    uint32_t       synth_loca_off;     ///< 合成缓冲内紧凑 loca 偏移（256 槽仅 1KB） / Patched compact loca offset in buf
     uint32_t       synth_glyf_off;     ///< 合成缓冲内 32KB 临时字形槽偏移 / Scratch glyf offset in buf
+    // 流式 CFF (.otf / CFF .ttc) 状态 / Streamed CFF (.otf / CFF .ttc) state
+    uint32_t       cff_file_off;
+    uint32_t       cff_file_len;
+    uint32_t       cff_cs_offs_file_off;
+    uint32_t       cff_cs_data_file_off;
+    uint16_t       cff_cs_count;
+    uint8_t        cff_cs_offsize;
+    uint32_t       cff_synth_cs_off;
+    uint32_t       cff_synth_cs_cap;
+    uint8_t        cff_fd_count;
+    uint8_t        cff_fdsel_fmt;
+    uint32_t       cff_fdsel_file_off;
+    uint32_t       cff_fdsel_len;
+    uint8_t       *cff_fdsel_resident;
+    uint32_t       cff_fd_lsubr_off[CFF_MAX_FDS];
+    uint32_t       cff_fd_lsubr_len[CFF_MAX_FDS];
+    uint8_t       *cff_lsubr_buf;
+    uint32_t       cff_lsubr_cap;
+    int16_t        cff_loaded_fd;
     int            ascent_raw;         ///< 缓存的字体原始上行高度 / Cached raw font ascent
     float          scale_per_px;       ///< 缓存的 1px 对应缩放因子 / Cached 1px scale factor
     stbtt_fontinfo info;
@@ -352,31 +376,11 @@ static bool find_sfnt_tables(FILE *f, uint64_t fsize, uint8_t face_index, uint32
     return true;
 }
 
-static uint32_t orig_glyf_offset(const pp_font_slot_t *s, int glyph) {
-    if (!s || !s->orig_loca_copy || glyph < 0 || glyph > (int)s->num_glyphs) return 0;
-    if (s->index_to_loc_fmt == 0) {
-        size_t off = (size_t)glyph * 2U;
-        if (off + 2U > s->file_loca_len) return 0;
-        return (uint32_t)be16(s->orig_loca_copy + off) * 2U;
-    }
-    size_t off = (size_t)glyph * 4U;
-    if (off + 4U > s->file_loca_len) return 0;
-    return be32(s->orig_loca_copy + off);
-}
-
-static void patch_synth_loca_entry(pp_font_slot_t *s, int glyph, uint32_t off, uint32_t len) {
-    uint8_t *loca_p = s->buf + s->synth_loca_off;
-    put_be32(loca_p + (size_t)glyph * 4U, off);
-    put_be32(loca_p + (size_t)(glyph + 1) * 4U, off + len);
-}
-
-// 重新打开流式字体文件并在首次 I/O 前合法配置 8KB stdio 缓冲（严守 ISO C99 setvbuf 时序）。
-// Reopen a streamed font FILE handle and attach an 8KB stdio buffer before any I/O (strict ISO C99).
 static bool s_external_io_locked = false;
 
 static bool reopen_streamed_slot_fp(pp_font_slot_t *s) {
     if (s_external_io_locked) return false;
-    if (!s || !s->ready || !s->streamed_glyf || !s->file_path[0]) return false;
+    if (!s || !s->ready || (!s->streamed_glyf && !s->streamed_cff) || !s->file_path[0]) return false;
     if (s->fp) {
         fclose(s->fp);
         s->fp = NULL;
@@ -388,8 +392,52 @@ static bool reopen_streamed_slot_fp(pp_font_slot_t *s) {
     return true;
 }
 
-// 将目标字形（及其复合字形组件）装载至互不相邻的合成槽位 (0, 2, 4...)，彻底避免相邻 loca 覆盖。
-// Stage target glyph at synthetic slot 0 and any composite children at slots 2, 4, 6...
+// 统一按需文件读辅助：遇休眠重挂载或瞬态读错时自动重开流式句柄重试一次。
+// Streamed font read helper with one-shot handle reopen retry on stale handles or transient SD errors.
+static bool streamed_slot_pread(pp_font_slot_t *s, uint64_t file_off, uint8_t *dst, size_t len) {
+    if (!s || !dst || len == 0U || file_off > (uint64_t)LONG_MAX) return false;
+    if (!s->fp && !reopen_streamed_slot_fp(s)) return false;
+    if (fseek(s->fp, (long)file_off, SEEK_SET) == 0 && fread(dst, 1, len, s->fp) == len) {
+        return true;
+    }
+    if (!reopen_streamed_slot_fp(s)) return false;
+    return (fseek(s->fp, (long)file_off, SEEK_SET) == 0 && fread(dst, 1, len, s->fp) == len);
+}
+
+// 读取单个字形在原 glyf 表中的 [g0, g1) 跨度；若 orig_loca 未常驻则单次 4/8B 流式读取。
+// Read original glyf [g0, g1) span for a glyph from resident orig_loca or via a single 4/8-byte file read.
+static bool orig_glyf_span(pp_font_slot_t *s, int glyph, uint32_t *out_g0, uint32_t *out_g1) {
+    if (!s || glyph < 0 || glyph >= (int)s->num_glyphs || !out_g0 || !out_g1) return false;
+    const size_t esz = (s->index_to_loc_fmt == 0) ? 2U : 4U;
+    const size_t off = (size_t)glyph * esz;
+    if (off + esz * 2U > s->file_loca_len) return false;
+    uint8_t raw[8];
+    const uint8_t *src = NULL;
+    if (s->orig_loca_copy) {
+        src = s->orig_loca_copy + off;
+    } else {
+        if (!streamed_slot_pread(s, (uint64_t)s->file_loca_off + (uint64_t)off, raw, esz * 2U)) {
+            return false;
+        }
+        src = raw;
+    }
+    if (s->index_to_loc_fmt == 0) {
+        *out_g0 = (uint32_t)be16(src) * 2U;
+        *out_g1 = (uint32_t)be16(src + 2) * 2U;
+    } else {
+        *out_g0 = be32(src);
+        *out_g1 = be32(src + 4);
+    }
+    return true;
+}
+
+static void patch_synth_loca_entry(pp_font_slot_t *s, int glyph, uint32_t off, uint32_t len) {
+    if (glyph < 0 || glyph + 1 >= SYNTH_LOCA_SLOTS) return;
+    uint8_t *loca_p = s->buf + s->synth_loca_off;
+    put_be32(loca_p + (size_t)glyph * 4U, off);
+    put_be32(loca_p + (size_t)(glyph + 1) * 4U, off + len);
+}
+
 // 校验 TrueType 简单字形的轮廓头与指令长度，防止畸形 num_contours 令 stb_truetype 越界读。
 // Validate TrueType simple glyph contour headers & instruction length so corrupt glyphs never trigger OOB reads.
 static bool validate_simple_glyf_bounds(const uint8_t *dst, uint32_t glen) {
@@ -412,16 +460,16 @@ static bool validate_simple_glyf_bounds(const uint8_t *dst, uint32_t glen) {
     return true;
 }
 
-    // (helper end)
+// 将目标字形（及其复合字形组件）装载至互不相邻的紧凑合成槽位 (0, 2, 4...)，彻底避免相邻 loca 覆盖。
+// Stage target glyph at synthetic slot 0 and composite children at slots 2, 4, 6... inside compact synth_loca.
 static bool stage_streamed_glyph_into_slot(pp_font_slot_t *s, int orig_glyph, int synth_slot,
                                            int *io_next_child_slot, uint32_t *io_scratch_used, int depth) {
     if (!s || !s->streamed_glyf || depth > 5) return false;
-    if (!s->fp && !reopen_streamed_slot_fp(s)) return false;
     if (orig_glyph < 0 || orig_glyph >= (int)s->num_glyphs) return false;
-    if (synth_slot + 1 > (int)s->num_glyphs) return false;
+    if (synth_slot < 0 || synth_slot + 1 >= SYNTH_LOCA_SLOTS || synth_slot >= (int)s->num_glyphs) return false;
 
-    uint32_t g0 = orig_glyf_offset(s, orig_glyph);
-    uint32_t g1 = orig_glyf_offset(s, orig_glyph + 1);
+    uint32_t g0 = 0U, g1 = 0U;
+    if (!orig_glyf_span(s, orig_glyph, &g0, &g1)) return false;
     if (g1 <= g0) {
         patch_synth_loca_entry(s, synth_slot, *io_scratch_used, 0);
         return true;
@@ -441,17 +489,8 @@ static bool stage_streamed_glyph_into_slot(pp_font_slot_t *s, int orig_glyph, in
 
     uint32_t dst_rel = *io_scratch_used;
     uint8_t *dst = s->buf + s->synth_glyf_off + dst_rel;
-    const long glyph_file_pos = (long)((uint64_t)s->file_glyf_off + (uint64_t)g0);
-    bool rd_ok = (fseek(s->fp, glyph_file_pos, SEEK_SET) == 0 &&
-                  fread(dst, 1, glen, s->fp) == glen);
-    if (!rd_ok) {
-        // 遇 SD 卡重挂载/旧句柄失效或瞬态读错时自动重开句柄重试一次，杜绝整屏缺字。
-        // Auto-reopen and retry once on stale post-sleep handles or transient SD read errors.
-        if (!reopen_streamed_slot_fp(s) ||
-            fseek(s->fp, glyph_file_pos, SEEK_SET) != 0 ||
-            fread(dst, 1, glen, s->fp) != glen) {
-            return false;
-        }
+    if (!streamed_slot_pread(s, (uint64_t)s->file_glyf_off + (uint64_t)g0, dst, glen)) {
+        return false;
     }
     *io_scratch_used += aligned;
     patch_synth_loca_entry(s, synth_slot, dst_rel, glen);
@@ -474,7 +513,7 @@ static bool stage_streamed_glyph_into_slot(pp_font_slot_t *s, int orig_glyph, in
             flags = be16(dst + pos);
             uint16_t sub_g = be16(dst + pos + 2);
             int child_slot = *io_next_child_slot;
-            if (child_slot + 2 > (int)s->num_glyphs) {
+            if (child_slot + 1 >= SYNTH_LOCA_SLOTS || child_slot >= (int)s->num_glyphs) {
                 // 合成槽位不足时显式失败，绝不残留原始 sub_g 引发递归爆栈或读取脏槽位。
                 // Fail explicitly when synthetic slots are exhausted instead of leaving raw sub_g.
                 return false;
@@ -495,6 +534,629 @@ static bool stage_streamed_glyph_into_slot(pp_font_slot_t *s, int orig_glyph, in
             }
         }
     }
+    return true;
+}
+
+/* ---- 精简单子表 cmap 挑选与流式 CFF (.otf / CFF .ttc) 解析 ---- */
+/* ---- Single-Subtable cmap Picker & Streamed CFF (.otf / CFF .ttc) Engine ---- */
+
+typedef struct {
+    bool     valid;
+    uint16_t fmt;
+    uint32_t file_off;
+    uint32_t sub_len;
+} cmap_pick_t;
+
+// 从多平台 cmap 中精选 stb_truetype 支持的最优单子表（剔除冗余子表与巨大 Format 14 变体表，省 50~200KB）。
+// Pick the best Unicode subtable supported by stb_truetype (strips duplicate & huge Format 14 UVS subtables).
+static void probe_best_cmap_subtables(FILE *f, sfnt_tbl_t cmap, cmap_pick_t *out_full, cmap_pick_t *out_bmp) {
+    if (out_full) memset(out_full, 0, sizeof(*out_full));
+    if (out_bmp)  memset(out_bmp, 0, sizeof(*out_bmp));
+    if (!f || cmap.length < 12U) return;
+
+    uint8_t chdr[4];
+    if (fseek(f, (long)cmap.offset, SEEK_SET) != 0 || fread(chdr, 1, 4, f) != 4) return;
+    uint16_t nsub = be16(chdr + 2);
+    if (nsub == 0U || nsub > 64U || 4U + (uint32_t)nsub * 8U > cmap.length) return;
+
+    uint8_t recs[64 * 8];
+    if (fread(recs, 1, (size_t)nsub * 8U, f) != (size_t)nsub * 8U) return;
+
+    for (uint16_t i = 0; i < nsub; ++i) {
+        const uint8_t *r = recs + (size_t)i * 8U;
+        uint16_t pid    = be16(r + 0);
+        uint16_t eid    = be16(r + 2);
+        uint32_t suboff = be32(r + 4);
+        bool usable_enc = (pid == 3U && (eid == 1U || eid == 10U)) || (pid == 0U);
+        if (!usable_enc || suboff + 8U > cmap.length) continue;
+
+        uint8_t sh[8];
+        if (fseek(f, (long)(cmap.offset + suboff), SEEK_SET) != 0 || fread(sh, 1, 8, f) != 8) continue;
+        uint16_t fmt = be16(sh + 0);
+        uint32_t slen = 0U;
+        if (fmt == 12U || fmt == 13U) {
+            slen = be32(sh + 4);
+            if (slen < 16U) continue;
+        } else if (fmt == 4U || fmt == 6U || fmt == 0U) {
+            slen = be16(sh + 2);
+            if (slen < 6U) continue;
+        } else {
+            continue;
+        }
+        if ((uint64_t)suboff + (uint64_t)slen > (uint64_t)cmap.length) continue;
+
+        if (fmt == 12U || fmt == 13U) {
+            if (out_full && (!out_full->valid || (fmt == 12U && out_full->fmt != 12U) ||
+                             (fmt == out_full->fmt && slen < out_full->sub_len))) {
+                out_full->valid    = true;
+                out_full->fmt      = fmt;
+                out_full->file_off = cmap.offset + suboff;
+                out_full->sub_len  = slen;
+            }
+        } else {
+            if (out_bmp && (!out_bmp->valid || (fmt == 4U && out_bmp->fmt != 4U) ||
+                            (fmt == out_bmp->fmt && slen < out_bmp->sub_len))) {
+                out_bmp->valid    = true;
+                out_bmp->fmt      = fmt;
+                out_bmp->file_off = cmap.offset + suboff;
+                out_bmp->sub_len  = slen;
+            }
+        }
+    }
+}
+
+static bool write_cmap_table_to_buf(FILE *f, sfnt_tbl_t raw_cmap, const cmap_pick_t *pick,
+                                    uint8_t *dst, uint32_t *out_len) {
+    if (pick && pick->valid) {
+        const uint32_t total = 12U + pick->sub_len;
+        put_be16(dst + 0, 0U);
+        put_be16(dst + 2, 1U);
+        put_be16(dst + 4, 3U); // Platform 3 = Microsoft Unicode
+        put_be16(dst + 6, (pick->fmt >= 12U) ? 10U : 1U);
+        put_be32(dst + 8, 12U);
+        if (fseek(f, (long)pick->file_off, SEEK_SET) != 0 ||
+            fread(dst + 12, 1, pick->sub_len, f) != pick->sub_len) {
+            return false;
+        }
+        *out_len = total;
+        return true;
+    }
+    if (fseek(f, (long)raw_cmap.offset, SEEK_SET) != 0 ||
+        fread(dst, 1, raw_cmap.length, f) != raw_cmap.length) {
+        return false;
+    }
+    *out_len = raw_cmap.length;
+    return true;
+}
+
+static uint32_t cff_read_be_off(const uint8_t *p, uint8_t offsize) {
+    uint32_t v = 0U;
+    for (uint8_t i = 0; i < offsize; ++i) v = (v << 8) | p[i];
+    return v;
+}
+
+typedef struct {
+    uint16_t count;
+    uint8_t  offsize;
+    uint64_t offs_abs;
+    uint64_t data_abs;
+    uint64_t end_abs;
+} cff_index_info_t;
+
+static bool cff_probe_index(FILE *f, uint64_t abs_off, uint64_t cff_end, cff_index_info_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (abs_off + 2ULL > cff_end || abs_off > (uint64_t)LONG_MAX) return false;
+    uint8_t hdr[3];
+    if (fseek(f, (long)abs_off, SEEK_SET) != 0 || fread(hdr, 1, 2, f) != 2) return false;
+    uint16_t cnt = be16(hdr);
+    out->count = cnt;
+    if (cnt == 0U) {
+        out->offs_abs = abs_off + 2ULL;
+        out->data_abs = abs_off + 2ULL;
+        out->end_abs  = abs_off + 2ULL;
+        return true;
+    }
+    if (abs_off + 3ULL > cff_end || fread(hdr + 2, 1, 1, f) != 1) return false;
+    uint8_t os = hdr[2];
+    if (os < 1U || os > 4U) return false;
+    uint64_t offs_abs = abs_off + 3ULL;
+    uint64_t offs_end = offs_abs + ((uint64_t)cnt + 1ULL) * (uint64_t)os;
+    if (offs_end > cff_end || offs_end - os > (uint64_t)LONG_MAX) return false;
+    uint8_t last_raw[4] = { 0 };
+    if (fseek(f, (long)(offs_end - os), SEEK_SET) != 0 || fread(last_raw, 1, os, f) != os) return false;
+    uint32_t last_off = cff_read_be_off(last_raw, os);
+    if (last_off < 1U) return false;
+    uint64_t data_abs = offs_end - 1ULL;
+    uint64_t end_abs  = data_abs + (uint64_t)last_off;
+    if (end_abs > cff_end) return false;
+    out->offsize  = os;
+    out->offs_abs = offs_abs;
+    out->data_abs = data_abs;
+    out->end_abs  = end_abs;
+    return true;
+}
+
+static bool cff_read_index_entry_span(FILE *f, const cff_index_info_t *idx, uint16_t item,
+                                      uint64_t *out_abs, uint32_t *out_len) {
+    if (!idx || item >= idx->count) return false;
+    uint64_t pos = idx->offs_abs + (uint64_t)item * (uint64_t)idx->offsize;
+    if (pos > (uint64_t)LONG_MAX) return false;
+    uint8_t raw[8] = { 0 };
+    size_t rd = (size_t)idx->offsize * 2U;
+    if (fseek(f, (long)pos, SEEK_SET) != 0 || fread(raw, 1, rd, f) != rd) return false;
+    uint32_t o0 = cff_read_be_off(raw, idx->offsize);
+    uint32_t o1 = cff_read_be_off(raw + idx->offsize, idx->offsize);
+    if (o0 < 1U || o1 < o0) return false;
+    uint64_t a0 = idx->data_abs + (uint64_t)o0;
+    uint64_t a1 = idx->data_abs + (uint64_t)o1;
+    if (a1 > idx->end_abs) return false;
+    *out_abs = a0;
+    *out_len = o1 - o0;
+    return true;
+}
+
+typedef struct {
+    int32_t charstrings_off;
+    int32_t cstype;
+    int32_t fdarray_off;
+    int32_t fdselect_off;
+    int32_t private_len;
+    int32_t private_off;
+    int32_t subrs_rel_off;
+} cff_dict_vals_t;
+
+static void cff_parse_dict(const uint8_t *buf, size_t len, cff_dict_vals_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->cstype = 2;
+    int32_t vals[48];
+    int nvals = 0;
+    size_t i = 0U;
+    while (i < len) {
+        uint8_t b0 = buf[i++];
+        if (b0 == 28U) {
+            if (i + 2U > len) break;
+            int16_t v = (int16_t)be16(buf + i);
+            i += 2U;
+            if (nvals < 48) vals[nvals++] = (int32_t)v;
+        } else if (b0 == 29U) {
+            if (i + 4U > len) break;
+            int32_t v = (int32_t)be32(buf + i);
+            i += 4U;
+            if (nvals < 48) vals[nvals++] = v;
+        } else if (b0 == 30U) {
+            while (i < len) {
+                uint8_t nb = buf[i++];
+                if ((nb >> 4) == 0x0FU || (nb & 0x0FU) == 0x0FU) break;
+            }
+            if (nvals < 48) vals[nvals++] = 0;
+        } else if (b0 >= 32U && b0 <= 246U) {
+            if (nvals < 48) vals[nvals++] = (int32_t)b0 - 139;
+        } else if (b0 >= 247U && b0 <= 250U) {
+            if (i >= len) break;
+            uint8_t b1 = buf[i++];
+            if (nvals < 48) vals[nvals++] = ((int32_t)b0 - 247) * 256 + (int32_t)b1 + 108;
+        } else if (b0 >= 251U && b0 <= 254U) {
+            if (i >= len) break;
+            uint8_t b1 = buf[i++];
+            if (nvals < 48) vals[nvals++] = -((int32_t)b0 - 251) * 256 - (int32_t)b1 - 108;
+        } else {
+            uint16_t op = b0;
+            if (op == 12U) {
+                if (i >= len) break;
+                op = (uint16_t)(0x100U | buf[i++]);
+            }
+            if (op == 17U && nvals >= 1)         out->charstrings_off = vals[0];
+            else if (op == 18U && nvals >= 2)    { out->private_len = vals[0]; out->private_off = vals[1]; }
+            else if (op == 19U && nvals >= 1)    out->subrs_rel_off = vals[0];
+            else if (op == 0x106U && nvals >= 1) out->cstype = vals[0];
+            else if (op == 0x124U && nvals >= 1) out->fdarray_off = vals[0];
+            else if (op == 0x125U && nvals >= 1) out->fdselect_off = vals[0];
+            nvals = 0;
+        }
+    }
+}
+
+static int cff_resolve_fd(pp_font_slot_t *s, int glyph) {
+    if (!s || s->cff_fd_count == 0U || glyph < 0 || glyph >= (int)s->cff_cs_count) return -1;
+    if (s->cff_fdsel_fmt == 0U) {
+        if (s->cff_fdsel_resident && (uint32_t)(1 + glyph) < s->cff_fdsel_len) {
+            return (int)s->cff_fdsel_resident[1 + glyph];
+        }
+        uint8_t fd = 0U;
+        if (!streamed_slot_pread(s, (uint64_t)s->cff_fdsel_file_off + 1ULL + (uint64_t)glyph, &fd, 1U)) {
+            return -1;
+        }
+        return (int)fd;
+    }
+    if (s->cff_fdsel_fmt == 3U && s->cff_fdsel_resident && s->cff_fdsel_len >= 5U) {
+        const uint8_t *p = s->cff_fdsel_resident;
+        uint16_t nranges = be16(p + 1);
+        if (5U + (uint32_t)nranges * 3U > s->cff_fdsel_len) return -1;
+        uint16_t start = be16(p + 3);
+        size_t pos = 5U;
+        for (uint16_t r = 0; r < nranges; ++r) {
+            uint8_t  v   = p[pos];
+            uint16_t end = be16(p + pos + 1);
+            pos += 3U;
+            if (glyph >= (int)start && glyph < (int)end) return (int)v;
+            start = end;
+        }
+    }
+    return -1;
+}
+
+// 为流式 CFF 字体装填单字 CharString（写入 11B 单条目 CFF INDEX 头）及按需切换当前 FD Local Subrs。
+// Stage a single glyph's CharString (wrapped in an 11B 1-entry CFF INDEX) and lazy-load its FD Local Subrs.
+static bool stage_streamed_cff_glyph(pp_font_slot_t *s, int orig_glyph) {
+    if (!s || !s->streamed_cff || orig_glyph < 0 || orig_glyph >= (int)s->cff_cs_count) return false;
+    if (s->cff_cs_offsize < 1U || s->cff_cs_offsize > 4U) return false;
+
+    uint8_t off_raw[8] = { 0 };
+    const size_t rd_offs = (size_t)s->cff_cs_offsize * 2U;
+    uint64_t off_pos = (uint64_t)s->cff_cs_offs_file_off + (uint64_t)orig_glyph * (uint64_t)s->cff_cs_offsize;
+    if (!streamed_slot_pread(s, off_pos, off_raw, rd_offs)) return false;
+
+    uint32_t o0 = cff_read_be_off(off_raw, s->cff_cs_offsize);
+    uint32_t o1 = cff_read_be_off(off_raw + s->cff_cs_offsize, s->cff_cs_offsize);
+    if (o0 < 1U || o1 < o0) return false;
+
+    uint32_t cslen = o1 - o0;
+    uint8_t *synth_cs = s->buf + s->cff_synth_cs_off;
+    if (cslen == 0U) {
+        if (s->cff_synth_cs_cap < 12U) return false;
+        put_be16(synth_cs + 0, 1U);
+        synth_cs[2] = 4U;
+        put_be32(synth_cs + 3, 1U);
+        put_be32(synth_cs + 7, 2U);
+        synth_cs[11] = 0x0EU; // endchar
+        s->info.charstrings.data   = synth_cs;
+        s->info.charstrings.size   = 12;
+        s->info.charstrings.cursor = 0;
+        return true;
+    }
+
+    const uint64_t cff_end = (uint64_t)s->cff_file_off + (uint64_t)s->cff_file_len;
+    const uint64_t cs_abs  = (uint64_t)s->cff_cs_data_file_off + (uint64_t)o0;
+    if ((uint64_t)11U + (uint64_t)cslen > (uint64_t)s->cff_synth_cs_cap ||
+        cs_abs + (uint64_t)cslen > cff_end) {
+        return false;
+    }
+
+    if (!streamed_slot_pread(s, cs_abs, synth_cs + 11, cslen)) return false;
+    put_be16(synth_cs + 0, 1U);
+    synth_cs[2] = 4U;
+    put_be32(synth_cs + 3, 1U);
+    put_be32(synth_cs + 7, 1U + cslen);
+    s->info.charstrings.data   = synth_cs;
+    s->info.charstrings.size   = (int)(11U + cslen);
+    s->info.charstrings.cursor = 0;
+
+    if (s->cff_fd_count > 0U) {
+        int fd = cff_resolve_fd(s, orig_glyph);
+        if (fd < 0 || fd >= (int)s->cff_fd_count) return false;
+        if (fd != (int)s->cff_loaded_fd) {
+            uint32_t loff = s->cff_fd_lsubr_off[fd];
+            uint32_t llen = s->cff_fd_lsubr_len[fd];
+            if (loff == 0U || llen == 0U) {
+                s->info.subrs.data   = NULL;
+                s->info.subrs.size   = 0;
+                s->info.subrs.cursor = 0;
+            } else {
+                if (!s->cff_lsubr_buf || llen > s->cff_lsubr_cap) return false;
+                if (!streamed_slot_pread(s, (uint64_t)loff, s->cff_lsubr_buf, llen)) return false;
+                s->info.subrs.data   = s->cff_lsubr_buf;
+                s->info.subrs.size   = (int)llen;
+                s->info.subrs.cursor = 0;
+            }
+            s->cff_loaded_fd = (int16_t)fd;
+        }
+    }
+    return true;
+}
+
+static bool load_streamed_cff_slot(pp_font_slot_t *slot, FILE *f, const char *path,
+                                   sfnt_tbl_t head, sfnt_tbl_t maxp, sfnt_tbl_t hhea,
+                                   sfnt_tbl_t cmap, sfnt_tbl_t hmtx, sfnt_tbl_t cff,
+                                   uint16_t num_glyphs, uint16_t num_hmetrics,
+                                   uint8_t *arena_slice, size_t arena_cap) {
+    if (!slot || !f || !arena_slice || cff.length < 16U) return false;
+    const uint64_t cff_base = (uint64_t)cff.offset;
+    const uint64_t cff_end  = cff_base + (uint64_t)cff.length;
+
+    uint8_t chdr[4];
+    if (fseek(f, (long)cff_base, SEEK_SET) != 0 || fread(chdr, 1, 4, f) != 4) return false;
+    if (chdr[0] != 1U || chdr[2] < 4U || (uint64_t)chdr[2] >= (uint64_t)cff.length) return false;
+
+    cff_index_info_t name_idx, top_idx, str_idx, gsub_idx, cs_idx;
+    if (!cff_probe_index(f, cff_base + chdr[2], cff_end, &name_idx) ||
+        !cff_probe_index(f, name_idx.end_abs, cff_end, &top_idx) || top_idx.count == 0U ||
+        !cff_probe_index(f, top_idx.end_abs, cff_end, &str_idx) ||
+        !cff_probe_index(f, str_idx.end_abs, cff_end, &gsub_idx)) {
+        return false;
+    }
+
+    uint64_t td_abs = 0ULL;
+    uint32_t td_len = 0U;
+    // 探测阶段借用 arena_slice 首部 4KB 作临时 DICT 缓冲（正式写 SFNT 前尚未占用），零栈膨胀。
+    // Borrow the first 4KB of arena_slice during probing as dict scratch (before writing SFNT) for zero stack bloat.
+    uint8_t *dict_buf = arena_slice;
+    const size_t dict_cap = (arena_cap >= 4096U) ? 4096U : arena_cap;
+    if (!cff_read_index_entry_span(f, &top_idx, 0U, &td_abs, &td_len) || td_len == 0U || td_len > dict_cap) {
+        return false;
+    }
+    if (fseek(f, (long)td_abs, SEEK_SET) != 0 || fread(dict_buf, 1, td_len, f) != td_len) return false;
+    cff_dict_vals_t td;
+    cff_parse_dict(dict_buf, td_len, &td);
+    if (td.cstype != 2 || td.charstrings_off <= 0 || (uint32_t)td.charstrings_off >= cff.length) {
+        return false;
+    }
+    if (!cff_probe_index(f, cff_base + (uint64_t)td.charstrings_off, cff_end, &cs_idx) || cs_idx.count == 0U) {
+        return false;
+    }
+
+    uint32_t gsub_len = (uint32_t)(gsub_idx.end_abs - str_idx.end_abs);
+    if (gsub_len < 2U) gsub_len = 2U;
+
+    uint8_t  fd_count = 0U;
+    uint8_t  fdsel_fmt = 0U;
+    uint32_t fdsel_file_off = 0U;
+    uint32_t fdsel_len = 0U;
+    uint32_t fd_lsubr_off[CFF_MAX_FDS];
+    uint32_t fd_lsubr_len[CFF_MAX_FDS];
+    memset(fd_lsubr_off, 0, sizeof(fd_lsubr_off));
+    memset(fd_lsubr_len, 0, sizeof(fd_lsubr_len));
+    uint32_t max_lsubr_len = 0U;
+
+    if (td.fdarray_off > 0) {
+        if (td.fdselect_off <= 0 || (uint32_t)td.fdarray_off >= cff.length ||
+            (uint32_t)td.fdselect_off >= cff.length) {
+            return false;
+        }
+        cff_index_info_t fd_idx;
+        if (!cff_probe_index(f, cff_base + (uint64_t)td.fdarray_off, cff_end, &fd_idx) ||
+            fd_idx.count == 0U || fd_idx.count > CFF_MAX_FDS) {
+            return false;
+        }
+        fd_count = (uint8_t)fd_idx.count;
+        for (uint16_t fi = 0; fi < fd_idx.count; ++fi) {
+            uint64_t fa = 0ULL;
+            uint32_t fl = 0U;
+            if (!cff_read_index_entry_span(f, &fd_idx, fi, &fa, &fl) || fl > dict_cap) return false;
+            if (fl == 0U) continue;
+            if (fseek(f, (long)fa, SEEK_SET) != 0 || fread(dict_buf, 1, fl, f) != fl) return false;
+            cff_dict_vals_t fdv;
+            cff_parse_dict(dict_buf, fl, &fdv);
+            if (fdv.private_len > 0 && fdv.private_off > 0 &&
+                (uint64_t)fdv.private_off + (uint64_t)fdv.private_len <= (uint64_t)cff.length) {
+                uint32_t plen = (uint32_t)fdv.private_len;
+                if (plen > dict_cap) plen = (uint32_t)dict_cap;
+                if (fseek(f, (long)(cff_base + (uint64_t)fdv.private_off), SEEK_SET) != 0 ||
+                    fread(dict_buf, 1, plen, f) != plen) {
+                    return false;
+                }
+                cff_dict_vals_t pv;
+                cff_parse_dict(dict_buf, plen, &pv);
+                if (pv.subrs_rel_off > 0) {
+                    uint64_t sub_abs = cff_base + (uint64_t)fdv.private_off + (uint64_t)pv.subrs_rel_off;
+                    cff_index_info_t lsi;
+                    if (!cff_probe_index(f, sub_abs, cff_end, &lsi)) return false;
+                    uint32_t lsz = (uint32_t)(lsi.end_abs - sub_abs);
+                    if (lsi.count > 0U && lsz > 2U) {
+                        fd_lsubr_off[fi] = (uint32_t)sub_abs;
+                        fd_lsubr_len[fi] = lsz;
+                        if (lsz > max_lsubr_len) max_lsubr_len = lsz;
+                    }
+                }
+            }
+        }
+
+        // 解析 FDSelect（支持 Format 0 与 Format 3；Format 3 通常仅数百字节可直接常驻）。
+        // Probe FDSelect (Format 0 and Format 3; Format 3 is usually <1KB and stays resident in RAM).
+        uint64_t fds_abs = cff_base + (uint64_t)td.fdselect_off;
+        uint8_t fh[3];
+        if (fds_abs + 3ULL > cff_end || fseek(f, (long)fds_abs, SEEK_SET) != 0 ||
+            fread(fh, 1, 3, f) != 3) {
+            return false;
+        }
+        fdsel_fmt      = fh[0];
+        fdsel_file_off = (uint32_t)fds_abs;
+        if (fdsel_fmt == 0U) {
+            fdsel_len = 1U + (uint32_t)cs_idx.count;
+        } else if (fdsel_fmt == 3U) {
+            uint16_t nranges = be16(fh + 1);
+            fdsel_len = 5U + (uint32_t)nranges * 3U;
+        } else {
+            return false;
+        }
+        if (fds_abs + (uint64_t)fdsel_len > cff_end) return false;
+    } else if (td.private_len > 0 && td.private_off > 0 &&
+               (uint64_t)td.private_off + (uint64_t)td.private_len <= (uint64_t)cff.length) {
+        uint32_t plen = (uint32_t)td.private_len;
+        if (plen > dict_cap) plen = (uint32_t)dict_cap;
+        if (fseek(f, (long)(cff_base + (uint64_t)td.private_off), SEEK_SET) != 0 ||
+            fread(dict_buf, 1, plen, f) != plen) {
+            return false;
+        }
+        cff_dict_vals_t pv;
+        cff_parse_dict(dict_buf, plen, &pv);
+        if (pv.subrs_rel_off > 0) {
+            uint64_t sub_abs = cff_base + (uint64_t)td.private_off + (uint64_t)pv.subrs_rel_off;
+            cff_index_info_t lsi;
+            if (!cff_probe_index(f, sub_abs, cff_end, &lsi)) return false;
+            uint32_t lsz = (uint32_t)(lsi.end_abs - sub_abs);
+            if (lsi.count > 0U && lsz > 2U) {
+                fd_lsubr_off[0] = (uint32_t)sub_abs;
+                fd_lsubr_len[0] = lsz;
+                max_lsubr_len   = lsz;
+            }
+        }
+    }
+
+    // 挑选精简单子表 cmap（优先 Format 12 全字符集，超池时自动退选紧凑 Format 4 BMP 子表）。
+    // Pick compact single-subtable cmap (prefer Format 12 full Unicode, else Format 4 BMP if needed to fit).
+    cmap_pick_t cm_full, cm_bmp;
+    probe_best_cmap_subtables(f, cmap, &cm_full, &cm_bmp);
+    const cmap_pick_t *cm_use = cm_full.valid ? &cm_full : (cm_bmp.valid ? &cm_bmp : NULL);
+    uint32_t cmap_out_len = cm_use ? (12U + cm_use->sub_len) : cmap.length;
+    uint32_t hmtx_out_len = (uint32_t)num_hmetrics * 4U;
+    if (hmtx_out_len > hmtx.length) hmtx_out_len = hmtx.length;
+
+    const uint32_t synth_cff_cs_off = 4U + 6U + 11U + 2U + gsub_len;
+    const uint32_t synth_cff_len    = synth_cff_cs_off + 6U;
+    uint32_t cs_scratch_cap         = GLYF_SCRATCH_CAP;
+    uint32_t fdsel_res_bytes        = (fd_count > 0U && fdsel_len <= CFF_FDSEL_RESIDENT_CAP) ? fdsel_len : 0U;
+
+    uint64_t need = 12ULL + 6ULL * 16ULL +
+        align4_u64(synth_cff_len) + align4_u64(cmap_out_len) +
+        align4_u64(head.length) + align4_u64(hhea.length) +
+        align4_u64(hmtx_out_len) + align4_u64(maxp.length) +
+        (uint64_t)cs_scratch_cap + align4_u64(fdsel_res_bytes) + align4_u64(max_lsubr_len);
+    if (need > (uint64_t)arena_cap && cm_use == &cm_full && cm_bmp.valid && cm_bmp.sub_len < cm_full.sub_len) {
+        cm_use       = &cm_bmp;
+        cmap_out_len = 12U + cm_bmp.sub_len;
+        need = 12ULL + 6ULL * 16ULL +
+            align4_u64(synth_cff_len) + align4_u64(cmap_out_len) +
+            align4_u64(head.length) + align4_u64(hhea.length) +
+            align4_u64(hmtx_out_len) + align4_u64(maxp.length) +
+            (uint64_t)cs_scratch_cap + align4_u64(fdsel_res_bytes) + align4_u64(max_lsubr_len);
+    }
+    if (need > (uint64_t)arena_cap && cs_scratch_cap > 16384U) {
+        cs_scratch_cap = 16384U;
+        need -= 16384ULL;
+    }
+    if (need > (uint64_t)arena_cap || need > (uint64_t)UINT32_MAX) {
+        return false;
+    }
+    if (fd_count > 0U && fdsel_fmt == 3U && fdsel_res_bytes == 0U) {
+        return false;
+    }
+
+    // 组装紧凑内存 SFNT（OTTO）+ 极简合成 "CFF " 表（仅含真实 Global Subrs 与 6B 占位 CharStrings）。
+    // Assemble compact synthetic OTTO SFNT + minimal "CFF " table (real Global Subrs + 6B dummy CharStrings).
+    memcpy(arena_slice, "OTTO", 4);
+    put_be16(arena_slice + 4, 6U);
+    put_be16(arena_slice + 6, 64U);
+    put_be16(arena_slice + 8, 2U);
+    put_be16(arena_slice + 10, 32U);
+
+    uint32_t cur = 12U + 6U * 16U;
+
+    // Table 0: synthetic "CFF "
+    uint8_t *rec0 = arena_slice + 12;
+    memcpy(rec0, "CFF ", 4);
+    put_be32(rec0 + 4, 0U);
+    put_be32(rec0 + 8, cur);
+    put_be32(rec0 + 12, synth_cff_len);
+    uint8_t *cptr = arena_slice + cur;
+    cptr[0] = 1U; cptr[1] = 0U; cptr[2] = 4U; cptr[3] = 4U; // Header (4B)
+    cptr[4] = 0U; cptr[5] = 1U; cptr[6] = 1U; cptr[7] = 1U; cptr[8] = 2U; cptr[9] = 'A'; // Name INDEX (6B)
+    // TopDict INDEX (11B): 1 entry = [29, be32(synth_cff_cs_off), 17]
+    cptr[10] = 0U; cptr[11] = 1U; cptr[12] = 1U; cptr[13] = 1U; cptr[14] = 7U;
+    cptr[15] = 29U;
+    put_be32(cptr + 16, synth_cff_cs_off);
+    cptr[20] = 17U;
+    cptr[21] = 0U; cptr[22] = 0U; // Empty String INDEX (2B)
+    if (gsub_idx.count > 0U && gsub_len > 2U) {
+        if (fseek(f, (long)str_idx.end_abs, SEEK_SET) != 0 ||
+            fread(cptr + 23, 1, gsub_len, f) != gsub_len) {
+            return false;
+        }
+    } else {
+        cptr[23] = 0U; cptr[24] = 0U;
+    }
+    // Dummy 1-entry CharStrings INDEX (6B)
+    uint8_t *dcs = cptr + synth_cff_cs_off;
+    dcs[0] = 0U; dcs[1] = 1U; dcs[2] = 1U; dcs[3] = 1U; dcs[4] = 2U; dcs[5] = 0x0EU;
+    cur += (uint32_t)align4_u64(synth_cff_len);
+
+    // Table 1: compact "cmap"
+    uint32_t wrote_cmap = 0U;
+    if (!write_cmap_table_to_buf(f, cmap, cm_use, arena_slice + cur, &wrote_cmap)) return false;
+    uint8_t *rec1 = arena_slice + 12 + 16;
+    memcpy(rec1, "cmap", 4);
+    put_be32(rec1 + 4, 0U);
+    put_be32(rec1 + 8, cur);
+    put_be32(rec1 + 12, wrote_cmap);
+    cur += (uint32_t)align4_u64(wrote_cmap);
+
+    // Tables 2..5: head, hhea, hmtx (trimmed to num_hmetrics*4), maxp
+    const char *tags4[4]   = { "head", "hhea", "hmtx", "maxp" };
+    sfnt_tbl_t  srcs4[4]   = { head, hhea, { hmtx.offset, hmtx_out_len }, maxp };
+    for (int i = 0; i < 4; ++i) {
+        uint8_t *rec = arena_slice + 12 + (i + 2) * 16;
+        memcpy(rec, tags4[i], 4);
+        put_be32(rec + 4, 0U);
+        put_be32(rec + 8, cur);
+        put_be32(rec + 12, srcs4[i].length);
+        if (fseek(f, (long)srcs4[i].offset, SEEK_SET) != 0 ||
+            fread(arena_slice + cur, 1, srcs4[i].length, f) != srcs4[i].length) {
+            return false;
+        }
+        cur += (uint32_t)align4_u64(srcs4[i].length);
+    }
+
+    uint32_t synth_cs_off = cur;
+    memset(arena_slice + synth_cs_off, 0, cs_scratch_cap);
+    cur += cs_scratch_cap;
+
+    uint8_t *fdsel_ptr = NULL;
+    if (fdsel_res_bytes > 0U) {
+        fdsel_ptr = arena_slice + cur;
+        if (fseek(f, (long)fdsel_file_off, SEEK_SET) != 0 ||
+            fread(fdsel_ptr, 1, fdsel_res_bytes, f) != fdsel_res_bytes) {
+            return false;
+        }
+        cur += (uint32_t)align4_u64(fdsel_res_bytes);
+    }
+
+    uint8_t *lsubr_ptr = NULL;
+    if (max_lsubr_len > 0U) {
+        lsubr_ptr = arena_slice + cur;
+        cur += (uint32_t)align4_u64(max_lsubr_len);
+    }
+
+    if (!stbtt_InitFont(&slot->info, arena_slice, 0) || !cache_slot_vmetrics(slot)) {
+        return false;
+    }
+
+    // 非 CID 字体若有 Local Subrs，一次性常驻加载；CID 字体在渲染时按当前 FD 惰性切入。
+    // Preload Local Subrs once for non-CID OTF; CID fonts load the active FD's Local Subrs lazily.
+    if (fd_count == 0U && fd_lsubr_len[0] > 0U && lsubr_ptr) {
+        if (fseek(f, (long)fd_lsubr_off[0], SEEK_SET) != 0 ||
+            fread(lsubr_ptr, 1, fd_lsubr_len[0], f) != fd_lsubr_len[0]) {
+            return false;
+        }
+        slot->info.subrs.data   = lsubr_ptr;
+        slot->info.subrs.size   = (int)fd_lsubr_len[0];
+        slot->info.subrs.cursor = 0;
+    }
+
+    slot->ready                = true;
+    slot->streamed_cff         = true;
+    slot->fp                   = f;
+    copy_cstr(slot->file_path, sizeof(slot->file_path), path);
+    slot->buf                  = arena_slice;
+    slot->buf_len              = cur;
+    slot->owns_buf             = false;
+    slot->num_glyphs           = num_glyphs;
+    slot->cff_file_off         = cff.offset;
+    slot->cff_file_len         = cff.length;
+    slot->cff_cs_offs_file_off = (uint32_t)cs_idx.offs_abs;
+    slot->cff_cs_data_file_off = (uint32_t)cs_idx.data_abs;
+    slot->cff_cs_count         = cs_idx.count;
+    slot->cff_cs_offsize       = cs_idx.offsize;
+    slot->cff_synth_cs_off     = synth_cs_off;
+    slot->cff_synth_cs_cap     = cs_scratch_cap;
+    slot->cff_fd_count         = fd_count;
+    slot->cff_fdsel_fmt        = fdsel_fmt;
+    slot->cff_fdsel_file_off   = fdsel_file_off;
+    slot->cff_fdsel_len        = fdsel_len;
+    slot->cff_fdsel_resident   = fdsel_ptr;
+    memcpy(slot->cff_fd_lsubr_off, fd_lsubr_off, sizeof(fd_lsubr_off));
+    memcpy(slot->cff_fd_lsubr_len, fd_lsubr_len, sizeof(fd_lsubr_len));
+    slot->cff_lsubr_buf        = lsubr_ptr;
+    slot->cff_lsubr_cap        = max_lsubr_len;
+    slot->cff_loaded_fd        = -1;
     return true;
 }
 
@@ -539,8 +1201,9 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
         fclose(f);
         return false;
     }
-    uint64_t need_hmtx = (uint64_t)num_hmetrics * 4ULL +
-                         (uint64_t)(num_glyphs - num_hmetrics) * 2ULL;
+    // 仅查验 num_hmetrics*4 字节（运行期不读尾部 LSB 数组），兼容部分裁剪尾部 LSB 的中文字库。
+    // Require only num_hmetrics*4 bytes (unused trailing LSBs are never read), supporting trimmed CJK fonts.
+    uint64_t need_hmtx = (uint64_t)num_hmetrics * 4ULL;
     if ((uint64_t)hmtx.length < need_hmtx) {
         fclose(f);
         return false;
@@ -598,8 +1261,8 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
         return false;
     }
 
-    // 若为 OpenType CFF 且核心表+CFF 能放入池中，则直接组装内存 SFNT。
-    // If OpenType CFF fits inside arena_slice, pack tables + CFF into RAM directly.
+    // 若为 OpenType CFF (.otf / CFF .ttc)：优先整表入池（小字体零磁盘 I/O），超出池容量时启用流式 CFF 切片加载！
+    // OpenType CFF (.otf / CFF .ttc): load resident when small, else stream CharStrings & FD Local Subrs on demand!
     if (cff.length > 0 && glyf.length == 0) {
         const uint64_t total_need = 12ULL + 6ULL * 16ULL +
             align4_u64(head.length) + align4_u64(maxp.length) +
@@ -636,6 +1299,10 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
             }
             return false;
         }
+        if (load_streamed_cff_slot(slot, f, path, head, maxp, hhea, cmap, hmtx, cff,
+                                   num_glyphs, num_hmetrics, arena_slice, arena_cap)) {
+            return true;
+        }
         fclose(f);
         return false;
     }
@@ -644,22 +1311,43 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
         fclose(f);
         return false;
     }
-    uint64_t synth_loca_bytes64 = ((uint64_t)num_glyphs + 2ULL) * 4ULL;
-    uint32_t synth_loca_bytes   = (uint32_t)synth_loca_bytes64;
+    // 紧凑合成 loca 仅需 256 槽（~1KB，较 65535 字形全表 262KB 立省 261KB PSRAM）！
+    // Compact synth_loca needs only 256 slots (~1KB instead of 262KB for 65,535-glyph CJK fonts)!
+    const uint32_t synth_loca_bytes = (uint32_t)(SYNTH_LOCA_SLOTS + 1) * 4U;
 
-    const uint64_t synth_sfnt_bytes64 = 12ULL + 7ULL * 16ULL +
+    // 精简 cmap 为单一最优 Unicode 子表，且 hmtx 仅保留 num_hmetrics*4 有效字宽（省去冗余子表与未用 LSB）。
+    // Extract the single best Unicode cmap subtable and keep only num_hmetrics*4 advance entries in hmtx.
+    cmap_pick_t cm_full, cm_bmp;
+    probe_best_cmap_subtables(f, cmap, &cm_full, &cm_bmp);
+    const cmap_pick_t *cm_use = cm_full.valid ? &cm_full : (cm_bmp.valid ? &cm_bmp : NULL);
+    uint32_t cmap_out_len = cm_use ? (12U + cm_use->sub_len) : cmap.length;
+    uint32_t hmtx_out_len = (uint32_t)num_hmetrics * 4U;
+    if (hmtx_out_len > hmtx.length) hmtx_out_len = hmtx.length;
+
+    uint64_t synth_sfnt_bytes64 = 12ULL + 7ULL * 16ULL +
         align4_u64(head.length) + align4_u64(maxp.length) +
-        align4_u64(hhea.length) + align4_u64(cmap.length) +
-        align4_u64(hmtx.length) + align4_u64(synth_loca_bytes) +
+        align4_u64(hhea.length) + align4_u64(cmap_out_len) +
+        align4_u64(hmtx_out_len) + align4_u64(synth_loca_bytes) +
         (uint64_t)GLYF_SCRATCH_CAP;
-    const uint64_t orig_loca_aligned64 = align4_u64(loca.length);
-
-    if (synth_sfnt_bytes64 + orig_loca_aligned64 > (uint64_t)arena_cap ||
-        synth_sfnt_bytes64 + orig_loca_aligned64 > (uint64_t)UINT32_MAX) {
+    if (synth_sfnt_bytes64 > (uint64_t)arena_cap && cm_use == &cm_full &&
+        cm_bmp.valid && cm_bmp.sub_len < cm_full.sub_len) {
+        cm_use       = &cm_bmp;
+        cmap_out_len = 12U + cm_bmp.sub_len;
+        synth_sfnt_bytes64 = 12ULL + 7ULL * 16ULL +
+            align4_u64(head.length) + align4_u64(maxp.length) +
+            align4_u64(hhea.length) + align4_u64(cmap_out_len) +
+            align4_u64(hmtx_out_len) + align4_u64(synth_loca_bytes) +
+            (uint64_t)GLYF_SCRATCH_CAP;
+    }
+    if (synth_sfnt_bytes64 > (uint64_t)arena_cap || synth_sfnt_bytes64 > (uint64_t)UINT32_MAX) {
         fclose(f);
         return false;
     }
-    const size_t orig_loca_aligned = (size_t)orig_loca_aligned64;
+
+    const uint64_t orig_loca_aligned64 = align4_u64(loca.length);
+    const bool keep_orig_loca = (synth_sfnt_bytes64 + orig_loca_aligned64 <= (uint64_t)arena_cap &&
+                                 synth_sfnt_bytes64 + orig_loca_aligned64 <= (uint64_t)UINT32_MAX);
+    const size_t orig_loca_aligned = keep_orig_loca ? (size_t)orig_loca_aligned64 : 0U;
 
     // 在合成 SFNT 中统一采用 32-bit long loca (indexToLocFormat = 1) 指向 32KB 临时槽。
     // Normalize the synthetic SFNT to 32-bit long loca pointing into the 32KB glyf scratch window.
@@ -670,12 +1358,26 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
     put_be16(arena_slice + 10, 48);
 
     uint32_t cur = 12U + 7U * 16U;
-    const char *tags[5] = { "cmap", "head", "hhea", "hmtx", "maxp" };
-    sfnt_tbl_t srcs[5]  = { cmap, head, hhea, hmtx, maxp };
     uint32_t head_pos_in_buf = 0;
 
-    for (int i = 0; i < 5; ++i) {
-        uint8_t *rec = arena_slice + 12 + i * 16;
+    // Table 0: compact "cmap"
+    uint32_t wrote_cmap = 0U;
+    if (!write_cmap_table_to_buf(f, cmap, cm_use, arena_slice + cur, &wrote_cmap)) {
+        fclose(f);
+        return false;
+    }
+    uint8_t *rec_cmap = arena_slice + 12;
+    memcpy(rec_cmap, "cmap", 4);
+    put_be32(rec_cmap + 4, 0);
+    put_be32(rec_cmap + 8, cur);
+    put_be32(rec_cmap + 12, wrote_cmap);
+    cur += (uint32_t)align4_u64(wrote_cmap);
+
+    // Tables 1..4: head, hhea, hmtx, maxp
+    const char *tags[4] = { "head", "hhea", "hmtx", "maxp" };
+    sfnt_tbl_t srcs[4]  = { head, hhea, { hmtx.offset, hmtx_out_len }, maxp };
+    for (int i = 0; i < 4; ++i) {
+        uint8_t *rec = arena_slice + 12 + (i + 1) * 16;
         memcpy(rec, tags[i], 4);
         put_be32(rec + 4, 0);
         put_be32(rec + 8, cur);
@@ -685,12 +1387,12 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
             fclose(f);
             return false;
         }
-        if (i == 1) head_pos_in_buf = cur;
+        if (i == 0) head_pos_in_buf = cur;
         cur += (uint32_t)align4_u64(srcs[i].length);
     }
     put_be16(arena_slice + head_pos_in_buf + 50, 1); // Force long 32-bit loca format
 
-    // Table 5: synthetic 32-bit loca
+    // Table 5: compact synthetic 32-bit loca (256 slots = 1KB)
     uint8_t *rec_loca = arena_slice + 12 + 5 * 16;
     memcpy(rec_loca, "loca", 4);
     put_be32(rec_loca + 4, 0);
@@ -710,12 +1412,16 @@ static bool load_slot_from_path(pp_font_slot_t *slot, const char *path, uint8_t 
     uint32_t synth_glyf_off = cur;
     cur += GLYF_SCRATCH_CAP;
 
-    // Append original loca table right after scratch glyf in PSRAM.
-    uint8_t *orig_loca_ptr = arena_slice + cur;
-    if (fseek(f, (long)loca.offset, SEEK_SET) != 0 ||
-        fread(orig_loca_ptr, 1, loca.length, f) != loca.length) {
-        fclose(f);
-        return false;
+    // 余量充足时把原始 loca 表一并常驻 PSRAM；池紧凑时自动退化为按需 4/8B 单字读取。
+    // Keep original loca resident when it fits; otherwise fall back seamlessly to on-demand 4/8B reads.
+    uint8_t *orig_loca_ptr = NULL;
+    if (keep_orig_loca) {
+        orig_loca_ptr = arena_slice + cur;
+        if (fseek(f, (long)loca.offset, SEEK_SET) != 0 ||
+            fread(orig_loca_ptr, 1, loca.length, f) != loca.length) {
+            fclose(f);
+            return false;
+        }
     }
 
     if (!stbtt_InitFont(&slot->info, arena_slice, 0) || !cache_slot_vmetrics(slot)) {
@@ -946,10 +1652,10 @@ void pp_font_reset_to_builtin(void) {
 }
 
 void pp_font_suspend_files(void) {
-    // 浅睡前关闭外置流式字体 FILE 句柄（保留常驻表与惰性重开自愈能力）。
+    // 浅睡前关闭外置流式字体（TTF/TTC/OTF）FILE 句柄（保留常驻表与惰性重开自愈能力）。
     // Close streamed external font FILE handles before sleep while preserving lazy self-heal reopen.
     for (int i = 0; i < SLOT_COUNT; ++i) {
-        if (s_slots[i].streamed_glyf && s_slots[i].fp) {
+        if ((s_slots[i].streamed_glyf || s_slots[i].streamed_cff) && s_slots[i].fp) {
             fclose(s_slots[i].fp);
             s_slots[i].fp = NULL;
         }
@@ -968,7 +1674,7 @@ void pp_font_set_external_io_locked(bool locked) {
 void pp_font_resume_files(void) {
     s_external_io_locked = false;
     for (int i = 0; i < SLOT_COUNT; ++i) {
-        if (s_slots[i].ready && s_slots[i].streamed_glyf && !s_slots[i].fp) {
+        if (s_slots[i].ready && (s_slots[i].streamed_glyf || s_slots[i].streamed_cff) && !s_slots[i].fp) {
             (void)reopen_streamed_slot_fp(&s_slots[i]);
         }
     }
@@ -1057,33 +1763,48 @@ bool pp_font_select_body(const char *fonts_dir, const char *file_name, uint8_t f
 
     if (!fonts_dir || !fonts_dir[0]) return true;
 
-    // 先探测是否存在外置 fallback.ttf：无兜底字体时将整块 font_stream_pool 全额交给主字体。
-    // Probe optional fallback.ttf first; when absent, dedicate 100% of font_stream_pool to primary font.
-    char fb_path[PP_MAX_PATH];
-    snprintf(fb_path, sizeof(fb_path), "%s/fallback.ttf", fonts_dir);
+    // 探测可选外置全字集兜底字库（兼容 fallback.ttf 与 fallback.otf），并动态紧缩划分 font_stream_pool：
+    // 先按为 fallback 预留余量的上限试载主字体，若超大主字体装不下再开放 100% 池容量，
+    // 装完后将精确剩余空间（16B 对齐）全额移交给 fallback，既保大字体必载又不浪费一字节池内存！
+    // Probe optional fallback.ttf / fallback.otf and dynamically pack font_stream_pool (16-byte aligned):
+    // leave headroom for fallback when possible, retry primary with 100% pool if huge, then give all remaining bytes to fallback.
+    char fb_path[PP_MAX_PATH] = { 0 };
     bool has_fb = false;
-    FILE *fb_chk = fopen(fb_path, "rb");
-    if (fb_chk) {
-        has_fb = true;
-        fclose(fb_chk);
+    static const char *const k_fb_names[2] = { "fallback.ttf", "fallback.otf" };
+    for (int fi = 0; fi < 2 && !has_fb; ++fi) {
+        snprintf(fb_path, sizeof(fb_path), "%s/%s", fonts_dir, k_fb_names[fi]);
+        FILE *fb_chk = fopen(fb_path, "rb");
+        if (fb_chk) {
+            has_fb = true;
+            fclose(fb_chk);
+        }
     }
-
-    size_t prim_cap = has_fb ? ((s_stream_cap * 13U) / 20U) : s_stream_cap;
-    size_t fb_cap   = s_stream_cap - prim_cap;
 
     bool primary_ok = true;
     if (file_name && file_name[0] && s_stream_pool) {
         char full[PP_MAX_PATH];
         snprintf(full, sizeof(full), "%s/%s", fonts_dir, file_name);
+        size_t first_cap = s_stream_cap;
+        if (has_fb && s_stream_cap >= 768U * 1024U) {
+            first_cap = (s_stream_cap - 384U * 1024U) & ~(size_t)15U;
+        }
         primary_ok = load_slot_from_path(&s_slots[SLOT_PRIMARY], full, face_index,
-                                         s_stream_pool, prim_cap, false);
+                                         s_stream_pool, first_cap, false);
+        if (!primary_ok && first_cap < s_stream_cap) {
+            primary_ok = load_slot_from_path(&s_slots[SLOT_PRIMARY], full, face_index,
+                                             s_stream_pool, s_stream_cap, false);
+        }
     }
 
-    // 探测可选外置全字集兜底字库 /sdcard/Fonts/fallback.ttf。
-    // Load optional full-coverage CJK fallback font (/sdcard/Fonts/fallback.ttf) when present.
-    if (has_fb && s_stream_pool && fb_cap >= 128U * 1024U) {
+    size_t prim_used = 0U;
+    if (s_slots[SLOT_PRIMARY].ready && !s_slots[SLOT_PRIMARY].owns_buf) {
+        prim_used = (s_slots[SLOT_PRIMARY].buf_len + 15U) & ~(size_t)15U;
+        if (prim_used > s_stream_cap) prim_used = s_stream_cap;
+    }
+
+    if (has_fb && s_stream_pool && s_stream_cap - prim_used >= 128U * 1024U) {
         (void)load_slot_from_path(&s_slots[SLOT_FALLBACK], fb_path, 0,
-                                  s_stream_pool + prim_cap, fb_cap, false);
+                                  s_stream_pool + prim_used, s_stream_cap - prim_used, false);
     }
     return primary_ok;
 }
@@ -1176,8 +1897,8 @@ int pp_font_measure_advance(pp_font_role_t role, uint8_t font_size_px, uint32_t 
     if (!s_slots[sid].ready) return font_size_px;
 
     float scale = s_slots[sid].scale_per_px * (float)font_size_px;
-    int adv = 0, lsb = 0;
-    stbtt_GetGlyphHMetrics(&s_slots[sid].info, g, &adv, &lsb);
+    int adv = 0;
+    stbtt_GetGlyphHMetrics(&s_slots[sid].info, g, &adv, NULL);
     int px = (int)lroundf((float)adv * scale);
     if (px <= 0) {
         px = (codepoint >= 0x2E80U) ? font_size_px : (font_size_px / 2);
@@ -1259,8 +1980,8 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
     if (!slot->ready) return false;
 
     float scale = slot->scale_per_px * (float)font_size_px;
-    int adv_raw = 0, lsb_raw = 0;
-    stbtt_GetGlyphHMetrics(&slot->info, g_idx, &adv_raw, &lsb_raw);
+    int adv_raw = 0;
+    stbtt_GetGlyphHMetrics(&slot->info, g_idx, &adv_raw, NULL);
     int adv_px = (int)lroundf((float)adv_raw * scale);
     if (codepoint == 0x3000U) adv_px = font_size_px;
     else if (codepoint == ' ' && adv_px <= 0) adv_px = (font_size_px * 33 + 50) / 100;
@@ -1286,10 +2007,16 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
 
     int rast_glyph = g_idx;
     bool used_io_fallback = false;
-    if (slot->streamed_glyf) {
-        uint32_t scratch_used = 0;
-        int next_child_slot = 2;
-        if (!stage_streamed_glyph_into_slot(slot, g_idx, 0, &next_child_slot, &scratch_used, 0)) {
+    if (slot->streamed_glyf || slot->streamed_cff) {
+        bool staged_ok = false;
+        if (slot->streamed_glyf) {
+            uint32_t scratch_used = 0;
+            int next_child_slot = 2;
+            staged_ok = stage_streamed_glyph_into_slot(slot, g_idx, 0, &next_child_slot, &scratch_used, 0);
+        } else {
+            staged_ok = stage_streamed_cff_glyph(slot, g_idx);
+        }
+        if (!staged_ok) {
             // 流式外置字体读盘失败时自动降级到二级/内置常驻字体，绝不吐出空白洞导致页面缺字！
             // On streamed font read failure, fall back to resident SLOT_FALLBACK / SLOT_BUILTIN instead of blanks!
             bool recovered = false;
@@ -1303,6 +2030,11 @@ bool pp_font_get_glyph(pp_font_role_t role, uint8_t font_size_px,
                     uint32_t fb_scratch = 0;
                     int fb_child = 2;
                     if (!stage_streamed_glyph_into_slot(&s_slots[fsid], fg, 0, &fb_child, &fb_scratch, 0)) {
+                        continue;
+                    }
+                    rast_glyph = 0;
+                } else if (s_slots[fsid].streamed_cff) {
+                    if (!stage_streamed_cff_glyph(&s_slots[fsid], fg)) {
                         continue;
                     }
                     rast_glyph = 0;

@@ -94,6 +94,8 @@ struct pp_book_doc {
     uint16_t         zip_count;
     epub_zip_entry_t *zip_entries;
     char             *zip_names;       ///< 紧凑 NUL 分隔的条目名字符串池 / Compact NUL-separated entry name pool
+    uint16_t         *zip_ht;          ///< O(1) 开放寻址 ZIP 路径哈希表（空槽=0xFFFF） / O(1) open-addressing ZIP path hash table
+    uint32_t          zip_ht_mask;
     uint16_t         spine_count;
     uint16_t         spine_zip_idx[EPUB_MAX_SPINE];
     uint16_t         loaded_spine;
@@ -391,6 +393,61 @@ static bool epub_zip_find_eocd_window(FILE *fp, uint32_t file_size, size_t windo
     return ok;
 }
 
+// 16KB 滑窗流式读取 ZIP 中央目录，彻底消除大 EPUB 解析时同时驻留 up to 4MB cd_buf 与 entries+names 的峰值 PSRAM 尖峰。
+// Stream ZIP Central Directory through a 16KB chunk window so large EPUBs never allocate a multi-MB cd_buf alongside entries+names.
+typedef struct {
+    FILE    *fp;
+    uint8_t *buf;
+    size_t   cap;
+    size_t   pos;
+    size_t   len;
+    uint32_t base_off;
+    uint32_t total_sz;
+    uint32_t consumed;
+} cd_stream_t;
+
+static bool cd_stream_reset(cd_stream_t *cs, uint32_t base_off, uint32_t total_sz) {
+    cs->base_off = base_off;
+    cs->total_sz = total_sz;
+    cs->consumed = 0U;
+    cs->pos      = 0U;
+    cs->len      = 0U;
+#if LONG_MAX < UINT32_MAX
+    if (base_off > (uint32_t)LONG_MAX) return false;
+#endif
+    return fseek(cs->fp, (long)base_off, SEEK_SET) == 0;
+}
+
+static bool cd_stream_read(cd_stream_t *cs, uint8_t *dst, size_t n) {
+    if (n > (size_t)(cs->total_sz - cs->consumed)) return false;
+    size_t done = 0U;
+    while (done < n) {
+        size_t avail = cs->len - cs->pos;
+        if (avail > 0U) {
+            size_t take = (n - done < avail) ? (n - done) : avail;
+            if (dst) memcpy(dst + done, cs->buf + cs->pos, take);
+            cs->pos      += take;
+            cs->consumed += (uint32_t)take;
+            done         += take;
+            continue;
+        }
+        uint32_t file_rem = cs->total_sz - cs->consumed;
+        size_t rem = n - done;
+        if (!dst && rem >= cs->cap) {
+            uint64_t next_off = (uint64_t)cs->base_off + (uint64_t)cs->consumed + (uint64_t)rem;
+            if (next_off <= (uint64_t)LONG_MAX && fseek(cs->fp, (long)next_off, SEEK_SET) == 0) {
+                cs->consumed += (uint32_t)rem;
+                return true;
+            }
+        }
+        size_t to_rd = ((uint32_t)cs->cap < file_rem) ? cs->cap : (size_t)file_rem;
+        cs->pos = 0U;
+        cs->len = fread(cs->buf, 1, to_rd, cs->fp);
+        if (cs->len == 0U) return false;
+    }
+    return true;
+}
+
 static bool epub_zip_parse_cd(FILE *fp, uint32_t file_size,
                               epub_zip_entry_t **out_entries, char **out_names, uint16_t *out_count) {
     if (out_entries) *out_entries = NULL;
@@ -408,32 +465,36 @@ static bool epub_zip_parse_cd(FILE *fp, uint32_t file_size,
         }
     }
 
-    if (total == 0 || total > EPUB_MAX_ZIP_ENTRIES || cd_sz == 0 || cd_sz > 4U * 1024U * 1024U ||
+    if (total == 0 || total > EPUB_MAX_ZIP_ENTRIES || cd_sz == 0 || cd_sz > 8U * 1024U * 1024U ||
         (uint64_t)cd_off + (uint64_t)cd_sz > (uint64_t)file_size) return false;
 
-    uint8_t *cd_buf = (uint8_t *)hal_psram_alloc(cd_sz);
-    if (!cd_buf) return false;
+    const size_t chunk_cap = (cd_sz < 16384U) ? (size_t)cd_sz : 16384U;
+    uint8_t *chunk_buf = (uint8_t *)hal_psram_alloc(chunk_cap);
+    if (!chunk_buf) return false;
 
-    if (fseek(fp, (long)cd_off, SEEK_SET) != 0 || fread(cd_buf, 1, cd_sz, fp) != cd_sz) {
-        hal_psram_free(cd_buf);
+    cd_stream_t cs = { .fp = fp, .buf = chunk_buf, .cap = chunk_cap };
+    if (!cd_stream_reset(&cs, cd_off, cd_sz)) {
+        hal_psram_free(chunk_buf);
         return false;
     }
 
-    // 第一遍统计有效条目数与紧凑名称池总字节数（相比每条固定 192B 数组节省约 75% PSRAM）。
-    // Pass 1: count valid entries and exact NUL-terminated name pool bytes (~75% less PSRAM).
-    size_t pos = 0;
+    // 第一遍流式统计有效条目数与紧凑名称池总字节数（零大块 cd_buf 分配）。
+    // Pass 1: stream CD to count valid entries and exact NUL-terminated name pool bytes (zero cd_buf spike).
     uint16_t valid_cnt = 0;
     size_t names_bytes = 0;
-    for (uint16_t i = 0; i < total && pos + 46 <= cd_sz; ++i) {
-        if (le32(cd_buf + pos) != 0x02014B50U) break;
-        uint16_t method = le16(cd_buf + pos + 10);
-        uint32_t csize  = le32(cd_buf + pos + 20);
-        uint32_t usize  = le32(cd_buf + pos + 24);
-        uint16_t nlen   = le16(cd_buf + pos + 28);
-        uint16_t elen   = le16(cd_buf + pos + 30);
-        uint16_t clen   = le16(cd_buf + pos + 32);
-        uint32_t lhoff  = le32(cd_buf + pos + 42);
-        if (pos + 46U + nlen + elen + clen > cd_sz) break;
+    uint8_t hdr[46];
+    for (uint16_t i = 0; i < total && cs.total_sz - cs.consumed >= 46U; ++i) {
+        if (!cd_stream_read(&cs, hdr, 46U)) break;
+        if (le32(hdr) != 0x02014B50U) break;
+        uint16_t method = le16(hdr + 10);
+        uint32_t csize  = le32(hdr + 20);
+        uint32_t usize  = le32(hdr + 24);
+        uint16_t nlen   = le16(hdr + 28);
+        uint16_t elen   = le16(hdr + 30);
+        uint16_t clen   = le16(hdr + 32);
+        uint32_t lhoff  = le32(hdr + 42);
+        size_t tail_skip = (size_t)nlen + (size_t)elen + (size_t)clen;
+        if (tail_skip > (size_t)(cs.total_sz - cs.consumed)) break;
         bool bounds_ok = (lhoff < file_size && file_size - lhoff >= 30U &&
                           csize <= file_size - lhoff - 30U &&
                           (method != 0 || csize == usize));
@@ -441,57 +502,65 @@ static bool epub_zip_parse_cd(FILE *fp, uint32_t file_size,
             valid_cnt++;
             names_bytes += (size_t)nlen + 1U;
         }
-        pos += 46U + nlen + elen + clen;
+        if (tail_skip > 0U && !cd_stream_read(&cs, NULL, tail_skip)) break;
     }
 
     if (valid_cnt == 0 || names_bytes == 0) {
-        hal_psram_free(cd_buf);
+        hal_psram_free(chunk_buf);
         return false;
     }
 
     epub_zip_entry_t *ents = (epub_zip_entry_t *)hal_psram_alloc((size_t)valid_cnt * sizeof(epub_zip_entry_t));
     char *names = (char *)hal_psram_alloc(names_bytes);
-    if (!ents || !names) {
+    if (!ents || !names || !cd_stream_reset(&cs, cd_off, cd_sz)) {
         if (ents)  hal_psram_free(ents);
         if (names) hal_psram_free(names);
-        hal_psram_free(cd_buf);
+        hal_psram_free(chunk_buf);
         return false;
     }
 
-    // 第二遍填充 24B 紧凑条目表与扁平字符串池。
-    // Pass 2: populate compact 24-byte entries and flat string pool.
-    pos = 0;
+    // 第二遍流式填充 24B 紧凑条目表与扁平字符串池。
+    // Pass 2: stream CD again to populate compact 24-byte entries and flat string pool.
     uint16_t actual = 0;
     size_t name_cur = 0;
-    for (uint16_t i = 0; i < total && actual < valid_cnt && pos + 46 <= cd_sz; ++i) {
-        if (le32(cd_buf + pos) != 0x02014B50U) break;
-        uint16_t method = le16(cd_buf + pos + 10);
-        uint32_t csize  = le32(cd_buf + pos + 20);
-        uint32_t usize  = le32(cd_buf + pos + 24);
-        uint16_t nlen   = le16(cd_buf + pos + 28);
-        uint16_t elen   = le16(cd_buf + pos + 30);
-        uint16_t clen   = le16(cd_buf + pos + 32);
-        uint32_t lhoff  = le32(cd_buf + pos + 42);
-        if (pos + 46U + nlen + elen + clen > cd_sz) break;
+    for (uint16_t i = 0; i < total && actual < valid_cnt && cs.total_sz - cs.consumed >= 46U; ++i) {
+        if (!cd_stream_read(&cs, hdr, 46U)) break;
+        if (le32(hdr) != 0x02014B50U) break;
+        uint16_t method = le16(hdr + 10);
+        uint32_t csize  = le32(hdr + 20);
+        uint32_t usize  = le32(hdr + 24);
+        uint16_t nlen   = le16(hdr + 28);
+        uint16_t elen   = le16(hdr + 30);
+        uint16_t clen   = le16(hdr + 32);
+        uint32_t lhoff  = le32(hdr + 42);
+        size_t tail_skip = (size_t)nlen + (size_t)elen + (size_t)clen;
+        if (tail_skip > (size_t)(cs.total_sz - cs.consumed)) break;
 
         bool bounds_ok = (lhoff < file_size && file_size - lhoff >= 30U &&
                           csize <= file_size - lhoff - 30U &&
                           (method != 0 || csize == usize));
-        if ((method == 0 || method == 8) && nlen > 0 && nlen < 512U && bounds_ok) {
+        if ((method == 0 || method == 8) && nlen > 0 && nlen < 512U && bounds_ok &&
+            name_cur + (size_t)nlen + 1U <= names_bytes) {
             epub_zip_entry_t *dst = &ents[actual++];
             dst->local_hdr_off = lhoff;
             dst->comp_size     = csize;
             dst->uncomp_size   = usize;
             dst->method        = method;
             dst->name_off      = (uint32_t)name_cur;
-            memcpy(names + name_cur, cd_buf + pos + 46, nlen);
+            if (!cd_stream_read(&cs, (uint8_t *)(names + name_cur), nlen)) {
+                actual--;
+                break;
+            }
             names[name_cur + nlen] = '\0';
             dst->name_hash = fnv1a_lower(names + name_cur);
             name_cur += (size_t)nlen + 1U;
+            size_t rest_skip = (size_t)elen + (size_t)clen;
+            if (rest_skip > 0U && !cd_stream_read(&cs, NULL, rest_skip)) break;
+        } else if (tail_skip > 0U) {
+            if (!cd_stream_read(&cs, NULL, tail_skip)) break;
         }
-        pos += 46U + nlen + elen + clen;
     }
-    hal_psram_free(cd_buf);
+    hal_psram_free(chunk_buf);
     if (actual == 0) {
         hal_psram_free(ents);
         hal_psram_free(names);
@@ -503,10 +572,46 @@ static bool epub_zip_parse_cd(FILE *fp, uint32_t file_size,
     return true;
 }
 
-static int epub_zip_find(const epub_zip_entry_t *ents, const char *names, uint16_t count, const char *name) {
+// 为 ZIP 条目表构建 2 的幂次开放寻址哈希表（空槽=0xFFFF），将大 EPUB 解析从 O(N²) 降至 O(N)。
+// Build a power-of-two open-addressing hash table (empty=0xFFFF) over ZIP entries to turn O(N^2) mount into O(N).
+static uint16_t *epub_zip_build_ht(const epub_zip_entry_t *ents, uint16_t count, uint32_t *out_mask) {
+    if (out_mask) *out_mask = 0U;
+    if (!ents || count == 0 || count >= 0xFFFFU) return NULL;
+    uint32_t cap = 16U;
+    while (cap < (uint32_t)count * 2U && cap < 65536U) cap <<= 1;
+    uint16_t *ht = (uint16_t *)hal_psram_alloc((size_t)cap * sizeof(uint16_t));
+    if (!ht) return NULL;
+    memset(ht, 0xFF, (size_t)cap * sizeof(uint16_t));
+    const uint32_t mask = cap - 1U;
+    for (uint16_t i = 0; i < count; ++i) {
+        uint32_t slot = ents[i].name_hash & mask;
+        while (ht[slot] != 0xFFFFU) slot = (slot + 1U) & mask;
+        ht[slot] = i;
+    }
+    if (out_mask) *out_mask = mask;
+    return ht;
+}
+
+static int epub_zip_find_ht(const epub_zip_entry_t *ents, const char *names, uint16_t count,
+                            const uint16_t *ht, uint32_t ht_mask, const char *name) {
     if (!ents || !names || !name || !name[0]) return -1;
     while (*name == '/') name++;
     uint32_t h = fnv1a_lower(name);
+    if (ht && ht_mask > 0U) {
+        uint32_t slot = h & ht_mask;
+        for (uint32_t probe = 0; probe <= ht_mask; ++probe) {
+            uint16_t idx = ht[slot];
+            if (idx == 0xFFFFU) return -1;
+            if (idx < count && ents[idx].name_hash == h) {
+                const char *en = zip_entry_name(names, &ents[idx]);
+                if (strcmp(en, name) == 0 || strcasecmp(en, name) == 0) {
+                    return (int)idx;
+                }
+            }
+            slot = (slot + 1U) & ht_mask;
+        }
+        return -1;
+    }
     for (uint16_t i = 0; i < count; ++i) {
         const char *en = zip_entry_name(names, &ents[i]);
         if (ents[i].name_hash == h &&
@@ -517,8 +622,9 @@ static int epub_zip_find(const epub_zip_entry_t *ents, const char *names, uint16
     return -1;
 }
 
-static int epub_zip_find_image(const epub_zip_entry_t *ents, const char *names, uint16_t count, const char *path) {
-    int iz = epub_zip_find(ents, names, count, path);
+static int epub_zip_find_image_ht(const epub_zip_entry_t *ents, const char *names, uint16_t count,
+                                  const uint16_t *ht, uint32_t ht_mask, const char *path) {
+    int iz = epub_zip_find_ht(ents, names, count, ht, ht_mask, path);
     if (iz >= 0) return iz;
     // 部分非规范 EPUB 的 img 相对路径层级有误，按文件名兜底精确匹配唯一图片。
     // Fallback to basename match for EPUBs with malformed relative image paths.
@@ -534,11 +640,8 @@ static int epub_zip_find_image(const epub_zip_entry_t *ents, const char *names, 
     return -1;
 }
 
-static bool epub_zip_extract_to(FILE *fp, const epub_zip_entry_t *ent,
-                                uint8_t *dst, size_t dst_cap, size_t *out_len) {
-    if (!fp || !ent || !dst || ent->uncomp_size > dst_cap) return false;
-    if ((ent->method != 0 && ent->method != 8) || ent->comp_size > 6U * 1024U * 1024U) return false;
-    if (ent->method == 0 && ent->comp_size != ent->uncomp_size) return false;
+static bool epub_zip_locate_data_offset(FILE *fp, const epub_zip_entry_t *ent, uint64_t *out_off) {
+    if (!fp || !ent || !out_off) return false;
 #if LONG_MAX < UINT32_MAX
     if (ent->local_hdr_off > (uint32_t)LONG_MAX) return false;
 #endif
@@ -547,43 +650,165 @@ static bool epub_zip_extract_to(FILE *fp, const epub_zip_entry_t *ent,
     if (le32(lhdr) != 0x04034B50U) return false;
     uint64_t data_off64 = (uint64_t)ent->local_hdr_off + 30ULL + le16(lhdr + 26) + le16(lhdr + 28);
     if (data_off64 > (uint64_t)LONG_MAX) return false;
+    *out_off = data_off64;
+    return true;
+}
+
+static bool epub_zip_extract_ex(FILE *fp, const epub_zip_entry_t *ent,
+                                uint8_t *dst, size_t dst_cap, bool allow_truncate, size_t *out_len) {
+    if (!fp || !ent || !dst || dst_cap == 0U) return false;
+    if (!allow_truncate && ent->uncomp_size > dst_cap) return false;
+    if ((ent->method != 0 && ent->method != 8) || ent->comp_size > 8U * 1024U * 1024U) return false;
+    if (ent->method == 0 && ent->comp_size != ent->uncomp_size) return false;
+
+    uint64_t data_off64 = 0ULL;
+    if (!epub_zip_locate_data_offset(fp, ent, &data_off64)) return false;
     long data_off = (long)data_off64;
 
     if (ent->method == 0) {
-        if (fseek(fp, data_off, SEEK_SET) != 0 ||
-            fread(dst, 1, ent->uncomp_size, fp) != ent->uncomp_size) return false;
-        if (out_len) *out_len = ent->uncomp_size;
+        size_t to_rd = (ent->uncomp_size <= dst_cap) ? (size_t)ent->uncomp_size : dst_cap;
+        if (to_rd > 0U && (fseek(fp, data_off, SEEK_SET) != 0 || fread(dst, 1, to_rd, fp) != to_rd)) {
+            return false;
+        }
+        if (out_len) *out_len = to_rd;
         return true;
     }
 
+    if (ent->uncomp_size == 0U) {
+        if (out_len) *out_len = 0U;
+        return true;
+    }
+
+#ifdef ESP_PLATFORM
+    // ESP32-S3 真机使用 ROM tinfl 按 8KB 分块流式读取压缩流直解入 dst，彻底省去 up to 6MB 的整块 comp 分配！
+    // On ESP32-S3, stream compressed input in 8KB chunks through ROM tinfl directly into dst (saves up to 6MB RAM).
+    if (fseek(fp, data_off, SEEK_SET) == 0) {
+        tinfl_decompressor *decomp = (tinfl_decompressor *)hal_psram_alloc(sizeof(tinfl_decompressor));
+        const size_t in_cap = (ent->comp_size < 8192U) ? (ent->comp_size ? (size_t)ent->comp_size : 1U) : 8192U;
+        uint8_t *in_buf = (uint8_t *)hal_psram_alloc(in_cap);
+        if (decomp && in_buf) {
+            tinfl_init(decomp);
+            size_t comp_rem = ent->comp_size;
+            size_t in_avail = 0U, in_pos = 0U, out_pos = 0U;
+            bool stream_ok = false;
+            for (;;) {
+                if (in_pos >= in_avail && comp_rem > 0U) {
+                    size_t want = (comp_rem < in_cap) ? comp_rem : in_cap;
+                    in_avail = fread(in_buf, 1, want, fp);
+                    in_pos   = 0U;
+                    if (in_avail == 0U) break;
+                    comp_rem -= in_avail;
+                }
+                size_t in_bytes  = in_avail - in_pos;
+                size_t out_bytes = dst_cap - out_pos;
+                mz_uint32 flags  = TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF |
+                                   (comp_rem > 0U ? TINFL_FLAG_HAS_MORE_INPUT : 0U);
+                tinfl_status st  = tinfl_decompress(decomp, in_buf + in_pos, &in_bytes,
+                                                    dst, dst + out_pos, &out_bytes, flags);
+                in_pos  += in_bytes;
+                out_pos += out_bytes;
+                if (st == TINFL_STATUS_DONE) {
+                    stream_ok = (out_pos > 0U);
+                    break;
+                }
+                if (st == TINFL_STATUS_HAS_MORE_OUTPUT) {
+                    if (allow_truncate && out_pos > 0U) {
+                        stream_ok = true;
+                    }
+                    break;
+                }
+                if (st < 0 ||
+                    (st == TINFL_STATUS_NEEDS_MORE_INPUT &&
+                     ((comp_rem == 0U && in_pos >= in_avail) ||
+                      (in_bytes == 0U && out_bytes == 0U)))) {
+                    break;
+                }
+            }
+            hal_psram_free(in_buf);
+            hal_psram_free(decomp);
+            if (stream_ok) {
+                if (out_len) *out_len = out_pos;
+                return true;
+            }
+        } else {
+            hal_psram_free(in_buf);
+            hal_psram_free(decomp);
+        }
+    }
+    if (allow_truncate && ent->uncomp_size > dst_cap) return false;
+#endif
+
+    size_t target_cap = ent->uncomp_size;
+    uint8_t *tmp_full = NULL;
+    uint8_t *out_dst  = dst;
+    if (allow_truncate && ent->uncomp_size > dst_cap) {
+        if (ent->uncomp_size > 4U * 1024U * 1024U) return false;
+        tmp_full = (uint8_t *)hal_psram_alloc(ent->uncomp_size);
+        if (!tmp_full) return false;
+        out_dst = tmp_full;
+    } else {
+        target_cap = dst_cap;
+    }
+
     uint8_t *comp = (uint8_t *)hal_psram_alloc(ent->comp_size ? ent->comp_size : 1U);
-    if (!comp) return false;
+    if (!comp) {
+        if (tmp_full) hal_psram_free(tmp_full);
+        return false;
+    }
     size_t actual = 0;
     bool ok = (fseek(fp, data_off, SEEK_SET) == 0 &&
                fread(comp, 1, ent->comp_size, fp) == ent->comp_size &&
-               raw_inflate_buf(comp, ent->comp_size, dst, ent->uncomp_size, &actual));
+               raw_inflate_buf(comp, ent->comp_size, out_dst, target_cap, &actual));
     hal_psram_free(comp);
+    if (tmp_full) {
+        if (ok) {
+            size_t cp = (actual < dst_cap) ? actual : dst_cap;
+            memcpy(dst, tmp_full, cp);
+            actual = cp;
+        }
+        hal_psram_free(tmp_full);
+    }
     if (ok && out_len) *out_len = actual;
     return ok;
 }
 
-// 解压文本 XML/XHTML：优先复用静态 epub_inflate_pool，超大章节/超大 OPF/NCX 自动弹性借用临时 PSRAM（上限 3MB）。
-// Extract XML/XHTML using static inflate pool when it fits, or a bounded temporary PSRAM buffer (up to 3MB).
-static uint8_t *epub_extract_text_buf(FILE *fp, const epub_zip_entry_t *ent,
-                                      uint8_t *pool, size_t pool_cap,
-                                      size_t *out_len, bool *out_heap) {
+static bool epub_zip_extract_to(FILE *fp, const epub_zip_entry_t *ent,
+                                uint8_t *dst, size_t dst_cap, size_t *out_len) {
+    return epub_zip_extract_ex(fp, ent, dst, dst_cap, false, out_len);
+}
+
+// 解压文本 XML/XHTML：优先复用静态 epub_inflate_pool，超大章节/超大 OPF/NCX 自动弹性借用临时 PSRAM（上限 3MB）；
+// 当章节超出可用 PSRAM 且允许前缀截断时，安全回退到静态池前缀流式解压，杜绝单章超大导致整书打不开或崩溃。
+// Extract XML/XHTML using static inflate pool when it fits, or bounded temporary PSRAM (up to 3MB);
+// for huge XHTML chapters when PSRAM is tight and allow_truncate=true, fall back to prefix extraction into pool.
+static uint8_t *epub_extract_text_buf_ex(FILE *fp, const epub_zip_entry_t *ent,
+                                         uint8_t *pool, size_t pool_cap,
+                                         bool allow_truncate,
+                                         size_t *out_len, bool *out_heap) {
     *out_heap = false;
-    if (!fp || !ent || ent->uncomp_size > 3U * 1024U * 1024U) return NULL;
+    if (!fp || !ent || !pool || pool_cap < 2U) return NULL;
     uint8_t *dst = pool;
     size_t   cap = pool_cap;
+    bool trunc_fallback = false;
     if (ent->uncomp_size + 1U > pool_cap) {
-        dst = (uint8_t *)hal_psram_alloc(ent->uncomp_size + 1U);
-        if (!dst) return NULL;
-        cap = ent->uncomp_size + 1U;
-        *out_heap = true;
+        if (ent->uncomp_size <= 3U * 1024U * 1024U) {
+            dst = (uint8_t *)hal_psram_alloc(ent->uncomp_size + 1U);
+        } else {
+            dst = NULL;
+        }
+        if (dst) {
+            cap = ent->uncomp_size + 1U;
+            *out_heap = true;
+        } else if (allow_truncate) {
+            dst = pool;
+            cap = pool_cap;
+            trunc_fallback = true;
+        } else {
+            return NULL;
+        }
     }
     size_t got = 0;
-    if (!epub_zip_extract_to(fp, ent, dst, cap - 1U, &got)) {
+    if (!epub_zip_extract_ex(fp, ent, dst, cap - 1U, trunc_fallback, &got)) {
         if (*out_heap) hal_psram_free(dst);
         *out_heap = false;
         return NULL;
@@ -591,6 +816,12 @@ static uint8_t *epub_extract_text_buf(FILE *fp, const epub_zip_entry_t *ent,
     dst[got] = '\0';
     if (out_len) *out_len = got;
     return dst;
+}
+
+static uint8_t *epub_extract_text_buf(FILE *fp, const epub_zip_entry_t *ent,
+                                      uint8_t *pool, size_t pool_cap,
+                                      size_t *out_len, bool *out_heap) {
+    return epub_extract_text_buf_ex(fp, ent, pool, pool_cap, false, out_len, out_heap);
 }
 
 static int hex_nibble(char c) {
@@ -1156,7 +1387,8 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
                     if (doc->fmt == PP_FMT_EPUB && base_href) {
                         char img_path[PP_MAX_PATH];
                         resolve_epub_rel_path(base_href, src, img_path, sizeof(img_path));
-                        int iz = epub_zip_find_image(doc->zip_entries, doc->zip_names, doc->zip_count, img_path);
+                        int iz = epub_zip_find_image_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
+                                                        doc->zip_ht, doc->zip_ht_mask, img_path);
                         if (iz >= 0) {
                             uint16_t iw = 400, ih = 240;
                             (void)epub_probe_zip_image_dims(doc, (uint16_t)iz, &iw, &ih);
@@ -1408,20 +1640,54 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
 
 /* ---- 1. EPUB OPF / NCX 骨架与单章加载 / EPUB Skeleton & Spine Loader ---- */
 
+// 紧凑 12B OPF 清单项（较旧 72B 结构节省 6x PSRAM，ID 存入动态紧缩串池并以开放寻址表 O(1) 检索）。
+// Compact 12-byte OPF manifest item (6x smaller than 72B fixed struct; IDs live in a flat pool with O(1) hash lookup).
 typedef struct {
     uint32_t id_hash;
-    char     id[64];
-    int16_t  zip_idx;                  ///< manifest 阶段即解析好的 ZIP 索引（-1=未命中），较存 href[192] 省 3.7x PSRAM
-    bool     is_image;
+    uint32_t id_off;
+    int16_t  zip_idx;
+    uint8_t  is_image;
 } opf_item_t;
 
-static bool epub_load_opf_xml(FILE *fp, const epub_zip_entry_t *ents, const char *names, uint16_t zcount,
-                              uint8_t *work_buf, size_t work_cap,
-                              char *out_opf_path, size_t opf_path_cap,
-                              uint8_t **out_xml_buf, size_t *out_opf_len, bool *out_heap) {
+static int opf_item_find_ht(const opf_item_t *items, const char *id_pool, size_t n_items,
+                            const uint16_t *id_ht, uint32_t id_ht_mask,
+                            const char *id, bool case_insensitive) {
+    if (!items || !id_pool || !id || !id[0]) return -1;
+    uint32_t h = fnv1a_lower(id);
+    if (id_ht && id_ht_mask > 0U) {
+        uint32_t slot = h & id_ht_mask;
+        for (uint32_t probe = 0; probe <= id_ht_mask; ++probe) {
+            uint16_t idx = id_ht[slot];
+            if (idx == 0xFFFFU) return -1;
+            if ((size_t)idx < n_items && items[idx].id_hash == h) {
+                const char *cand = id_pool + items[idx].id_off;
+                if (case_insensitive ? (strcasecmp(cand, id) == 0) : (strcmp(cand, id) == 0)) {
+                    return (int)idx;
+                }
+            }
+            slot = (slot + 1U) & id_ht_mask;
+        }
+        return -1;
+    }
+    for (size_t i = 0; i < n_items; ++i) {
+        if (items[i].id_hash == h) {
+            const char *cand = id_pool + items[i].id_off;
+            if (case_insensitive ? (strcasecmp(cand, id) == 0) : (strcmp(cand, id) == 0)) {
+                return (int)i;
+            }
+        }
+    }
+    return -1;
+}
+
+static bool epub_load_opf_xml_ht(FILE *fp, const epub_zip_entry_t *ents, const char *names, uint16_t zcount,
+                                 const uint16_t *zip_ht, uint32_t zip_ht_mask,
+                                 uint8_t *work_buf, size_t work_cap,
+                                 char *out_opf_path, size_t opf_path_cap,
+                                 uint8_t **out_xml_buf, size_t *out_opf_len, bool *out_heap) {
     *out_xml_buf = NULL;
     *out_heap    = false;
-    int c_idx = epub_zip_find(ents, names, zcount, "META-INF/container.xml");
+    int c_idx = epub_zip_find_ht(ents, names, zcount, zip_ht, zip_ht_mask, "META-INF/container.xml");
     if (c_idx < 0) return false;
     size_t clen = 0;
     if (!epub_zip_extract_to(fp, &ents[c_idx], work_buf, work_cap - 1, &clen)) return false;
@@ -1442,13 +1708,22 @@ static bool epub_load_opf_xml(FILE *fp, const epub_zip_entry_t *ents, const char
     if (!got_opf) return false;
     resolve_epub_rel_path("", raw_opf, out_opf_path, opf_path_cap);
 
-    int opf_zidx = epub_zip_find(ents, names, zcount, out_opf_path);
+    int opf_zidx = epub_zip_find_ht(ents, names, zcount, zip_ht, zip_ht_mask, out_opf_path);
     if (opf_zidx < 0) return false;
     uint8_t *opf_buf = epub_extract_text_buf(fp, &ents[opf_zidx], work_buf, work_cap,
                                              out_opf_len, out_heap);
     if (!opf_buf) return false;
     *out_xml_buf = opf_buf;
     return true;
+}
+
+static bool epub_load_opf_xml(FILE *fp, const epub_zip_entry_t *ents, const char *names, uint16_t zcount,
+                              uint8_t *work_buf, size_t work_cap,
+                              char *out_opf_path, size_t opf_path_cap,
+                              uint8_t **out_xml_buf, size_t *out_opf_len, bool *out_heap) {
+    return epub_load_opf_xml_ht(fp, ents, names, zcount, NULL, 0U,
+                                work_buf, work_cap, out_opf_path, opf_path_cap,
+                                out_xml_buf, out_opf_len, out_heap);
 }
 
 static bool contains_ci(const char *hay, const char *needle) {
@@ -1473,8 +1748,10 @@ static bool is_raster_image_media(const char *media, const char *href) {
 }
 
 static int epub_find_cover_in_opf_xml(FILE *fp, const epub_zip_entry_t *ents, const char *names, uint16_t zcount,
+                                      const uint16_t *zip_ht, uint32_t zip_ht_mask,
                                       const char *opf_path, const char *xml,
-                                      const opf_item_t *items, size_t n_items,
+                                      const opf_item_t *items, const char *id_pool, size_t n_items,
+                                      const uint16_t *id_ht, uint32_t id_ht_mask,
                                       int32_t prop_cover_zidx, int32_t heuristic_cover_zidx,
                                       int32_t first_spine_zidx) {
     if (prop_cover_zidx >= 0) return (int)prop_cover_zidx;
@@ -1495,17 +1772,14 @@ static int epub_find_cover_in_opf_xml(FILE *fp, const epub_zip_entry_t *ents, co
         if (xml_extract_attr(tag, "name", mname, sizeof(mname)) &&
             strcasecmp(mname, "cover") == 0 &&
             xml_extract_attr(tag, "content", mcont, sizeof(mcont)) && mcont[0]) {
-            uint32_t ch = fnv1a_lower(mcont);
-            for (size_t i = 0; i < n_items; ++i) {
-                if (items[i].id_hash == ch && strcasecmp(items[i].id, mcont) == 0 &&
-                    items[i].is_image && items[i].zip_idx >= 0) {
-                    return (int)items[i].zip_idx;
-                }
+            int mi = opf_item_find_ht(items, id_pool, n_items, id_ht, id_ht_mask, mcont, true);
+            if (mi >= 0 && items[mi].is_image && items[mi].zip_idx >= 0) {
+                return (int)items[mi].zip_idx;
             }
             // 部分 EPUB 在 content 中直接写了封面路径
             char resolved[PP_MAX_PATH];
             resolve_epub_rel_path(opf_path, mcont, resolved, sizeof(resolved));
-            int iz = epub_zip_find_image(ents, names, zcount, resolved);
+            int iz = epub_zip_find_image_ht(ents, names, zcount, zip_ht, zip_ht_mask, resolved);
             if (iz >= 0 && is_raster_image_media(NULL, zip_entry_name(names, &ents[iz]))) return iz;
         }
         mp = end + 1;
@@ -1520,9 +1794,9 @@ static int epub_find_cover_in_opf_xml(FILE *fp, const epub_zip_entry_t *ents, co
         if (contains_ci(sp0_name, "cover") || contains_ci(sp0_name, "title")) {
             size_t xlen = 0;
             bool xheap = false;
-            uint8_t *xbuf = epub_extract_text_buf(fp, &ents[first_spine_zidx],
-                                                  s_arenas->epub_inflate_pool, s_arenas->epub_inflate_cap,
-                                                  &xlen, &xheap);
+            uint8_t *xbuf = epub_extract_text_buf_ex(fp, &ents[first_spine_zidx],
+                                                     s_arenas->epub_inflate_pool, s_arenas->epub_inflate_cap,
+                                                     true, &xlen, &xheap);
             int found = -1;
             if (xbuf) {
                 const char *q = (const char *)xbuf;
@@ -1540,7 +1814,7 @@ static int epub_find_cover_in_opf_xml(FILE *fp, const epub_zip_entry_t *ents, co
                             xml_extract_attr(tag, "href", src, sizeof(src))) {
                             char resolved[PP_MAX_PATH];
                             resolve_epub_rel_path(sp0_name, src, resolved, sizeof(resolved));
-                            int iz = epub_zip_find_image(ents, names, zcount, resolved);
+                            int iz = epub_zip_find_image_ht(ents, names, zcount, zip_ht, zip_ht_mask, resolved);
                             if (iz >= 0 && is_raster_image_media(NULL, zip_entry_name(names, &ents[iz]))) {
                                 found = iz;
                                 break;
@@ -1563,6 +1837,7 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
     if (!epub_zip_parse_cd(doc->fp, doc->file_size, &doc->zip_entries, &doc->zip_names, &doc->zip_count)) {
         return false;
     }
+    doc->zip_ht = epub_zip_build_ht(doc->zip_entries, doc->zip_count, &doc->zip_ht_mask);
     uint8_t *work = s_arenas->epub_inflate_pool;
     size_t   wcap = s_arenas->epub_inflate_cap;
 
@@ -1570,9 +1845,10 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
     uint8_t *opf_buf = NULL;
     size_t opf_len = 0;
     bool opf_heap = false;
-    if (!epub_load_opf_xml(doc->fp, doc->zip_entries, doc->zip_names, doc->zip_count,
-                           work, wcap, opf_path, sizeof(opf_path),
-                           &opf_buf, &opf_len, &opf_heap)) {
+    if (!epub_load_opf_xml_ht(doc->fp, doc->zip_entries, doc->zip_names, doc->zip_count,
+                              doc->zip_ht, doc->zip_ht_mask,
+                              work, wcap, opf_path, sizeof(opf_path),
+                              &opf_buf, &opf_len, &opf_heap)) {
         return false;
     }
     const char *xml = (const char *)opf_buf;
@@ -1584,11 +1860,15 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
     size_t max_items = (size_t)doc->zip_count + 64U;
     if (max_items > EPUB_MAX_ZIP_ENTRIES) max_items = EPUB_MAX_ZIP_ENTRIES;
     opf_item_t *items = (opf_item_t *)hal_psram_alloc(max_items * sizeof(opf_item_t));
-    if (!items) {
+    size_t id_pool_cap = 16384U;
+    size_t id_pool_used = 0U;
+    char *id_pool = (char *)hal_psram_alloc(id_pool_cap);
+    if (!items || !id_pool) {
+        if (items) hal_psram_free(items);
+        if (id_pool) hal_psram_free(id_pool);
         if (opf_heap) hal_psram_free(opf_buf);
         return false;
     }
-    memset(items, 0, max_items * sizeof(opf_item_t));
     size_t n_items = 0;
     char ncx_href[192] = { 0 };
     char nav_href[192] = { 0 };
@@ -1625,14 +1905,34 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
                 char resolved[PP_MAX_PATH];
                 resolve_epub_rel_path(opf_path, href, resolved, sizeof(resolved));
                 int zidx = is_img
-                    ? epub_zip_find_image(doc->zip_entries, doc->zip_names, doc->zip_count, resolved)
-                    : epub_zip_find(doc->zip_entries, doc->zip_names, doc->zip_count, resolved);
+                    ? epub_zip_find_image_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
+                                             doc->zip_ht, doc->zip_ht_mask, resolved)
+                    : epub_zip_find_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
+                                       doc->zip_ht, doc->zip_ht_mask, resolved);
 
-                items[n_items].id_hash  = fnv1a_lower(id);
-                items[n_items].zip_idx  = (zidx >= 0 && zidx < 32767) ? (int16_t)zidx : -1;
-                items[n_items].is_image = is_img;
-                strncpy(items[n_items].id, id, sizeof(items[n_items].id) - 1);
-                n_items++;
+                size_t id_len = strlen(id);
+                if (id_pool_used + id_len + 1U > id_pool_cap) {
+                    size_t next_cap = id_pool_cap * 2U;
+                    while (next_cap < id_pool_used + id_len + 1U) next_cap *= 2U;
+                    if (next_cap <= 1024U * 1024U) {
+                        char *np = (char *)hal_psram_alloc(next_cap);
+                        if (np) {
+                            memcpy(np, id_pool, id_pool_used);
+                            hal_psram_free(id_pool);
+                            id_pool     = np;
+                            id_pool_cap = next_cap;
+                        }
+                    }
+                }
+                if (id_pool_used + id_len + 1U <= id_pool_cap) {
+                    items[n_items].id_hash  = fnv1a_lower(id);
+                    items[n_items].id_off   = (uint32_t)id_pool_used;
+                    items[n_items].zip_idx  = (zidx >= 0 && zidx < 32767) ? (int16_t)zidx : -1;
+                    items[n_items].is_image = is_img ? 1U : 0U;
+                    memcpy(id_pool + id_pool_used, id, id_len + 1U);
+                    id_pool_used += id_len + 1U;
+                    n_items++;
+                }
 
                 if (contains_ci(media, "dtbncx")) {
                     strncpy(ncx_href, href, sizeof(ncx_href) - 1);
@@ -1655,8 +1955,27 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
         p++;
     }
 
-    // 解析 <spine>（用 32-bit 哈希加速 idref 匹配，直接取出已解析的 zip_idx）
-    // Parse <spine> using 32-bit FNV-1a hashes and pre-resolved zip_idx values.
+    // 为 OPF manifest item IDs 建 O(1) 开放寻址哈希表，避免大书 <spine> 2048×16384 线性扫描触发 10s 看门狗重启。
+    // Build an O(1) open-addressing hash table over manifest IDs so <spine> parsing never triggers 10s TWDT panics.
+    uint16_t *id_ht = NULL;
+    uint32_t  id_ht_mask = 0U;
+    if (n_items > 0U && n_items < 0xFFFFU) {
+        uint32_t ht_cap = 16U;
+        while (ht_cap < (uint32_t)n_items * 2U && ht_cap < 65536U) ht_cap <<= 1;
+        id_ht = (uint16_t *)hal_psram_alloc((size_t)ht_cap * sizeof(uint16_t));
+        if (id_ht) {
+            memset(id_ht, 0xFF, (size_t)ht_cap * sizeof(uint16_t));
+            id_ht_mask = ht_cap - 1U;
+            for (size_t i = 0; i < n_items; ++i) {
+                uint32_t slot = items[i].id_hash & id_ht_mask;
+                while (id_ht[slot] != 0xFFFFU) slot = (slot + 1U) & id_ht_mask;
+                id_ht[slot] = (uint16_t)i;
+            }
+        }
+    }
+
+    // 解析 <spine>（通过 O(1) 哈希表检索 idref，直接取出已解析的 zip_idx）
+    // Parse <spine> via O(1) idref hash lookup to populate spine_zip_idx.
     p = xml;
     doc->spine_count = 0;
     while ((p = strchr(p, '<')) != NULL && doc->spine_count < EPUB_MAX_SPINE) {
@@ -1680,14 +1999,9 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
 
             char idref[64];
             if (xml_extract_attr(tag, "idref", idref, sizeof(idref))) {
-                uint32_t ih = fnv1a_lower(idref);
-                for (size_t i = 0; i < n_items; ++i) {
-                    if (items[i].id_hash == ih && strcmp(items[i].id, idref) == 0) {
-                        if (items[i].zip_idx >= 0) {
-                            doc->spine_zip_idx[doc->spine_count++] = (uint16_t)items[i].zip_idx;
-                        }
-                        break;
-                    }
+                int ii = opf_item_find_ht(items, id_pool, n_items, id_ht, id_ht_mask, idref, false);
+                if (ii >= 0 && items[ii].zip_idx >= 0) {
+                    doc->spine_zip_idx[doc->spine_count++] = (uint16_t)items[ii].zip_idx;
                 }
             }
             p = end + 1;
@@ -1698,10 +2012,14 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
 
     int32_t first_spine_zidx = (doc->spine_count > 0) ? (int32_t)doc->spine_zip_idx[0] : -1;
     doc->cover_zip_idx = epub_find_cover_in_opf_xml(doc->fp, doc->zip_entries, doc->zip_names, doc->zip_count,
-                                                    opf_path, xml, items, n_items,
+                                                    doc->zip_ht, doc->zip_ht_mask,
+                                                    opf_path, xml, items, id_pool, n_items,
+                                                    id_ht, id_ht_mask,
                                                     prop_cover_zidx, heuristic_cover_zidx,
                                                     first_spine_zidx);
+    if (id_ht) hal_psram_free(id_ht);
     hal_psram_free(items);
+    hal_psram_free(id_pool);
     if (opf_heap) hal_psram_free(opf_buf);
     if (doc->spine_count == 0) return false;
 
@@ -1720,7 +2038,8 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
     if (ncx_href[0]) {
         char ncx_full[PP_MAX_PATH];
         resolve_epub_rel_path(opf_path, ncx_href, ncx_full, sizeof(ncx_full));
-        int nz = epub_zip_find(doc->zip_entries, doc->zip_names, doc->zip_count, ncx_full);
+        int nz = epub_zip_find_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
+                                  doc->zip_ht, doc->zip_ht_mask, ncx_full);
         size_t nlen = 0;
         bool nheap = false;
         uint8_t *nbuf = (nz >= 0) ? epub_extract_text_buf(doc->fp, &doc->zip_entries[nz],
@@ -1758,7 +2077,8 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
                         if (xml_extract_attr(tag, "src", src, sizeof(src))) {
                             char target[PP_MAX_PATH];
                             resolve_epub_rel_path(ncx_full, src, target, sizeof(target));
-                            int tz = epub_zip_find(doc->zip_entries, doc->zip_names, doc->zip_count, target);
+                            int tz = epub_zip_find_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
+                                                      doc->zip_ht, doc->zip_ht_mask, target);
                             int sp = -1;
                             if (tz >= 0 && zip_to_spine) {
                                 sp = zip_to_spine[tz];
@@ -1788,7 +2108,8 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
     if (doc->chapter_count == 0 && nav_href[0]) {
         char nav_full[PP_MAX_PATH];
         resolve_epub_rel_path(opf_path, nav_href, nav_full, sizeof(nav_full));
-        int nz = epub_zip_find(doc->zip_entries, doc->zip_names, doc->zip_count, nav_full);
+        int nz = epub_zip_find_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
+                                  doc->zip_ht, doc->zip_ht_mask, nav_full);
         size_t nlen = 0;
         bool nheap = false;
         uint8_t *nbuf = (nz >= 0) ? epub_extract_text_buf(doc->fp, &doc->zip_entries[nz],
@@ -1835,7 +2156,8 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
                 if (xml_extract_attr(tag, "href", href, sizeof(href))) {
                     char target[PP_MAX_PATH];
                     resolve_epub_rel_path(nav_full, href, target, sizeof(target));
-                    int tz = epub_zip_find(doc->zip_entries, doc->zip_names, doc->zip_count, target);
+                    int tz = epub_zip_find_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
+                                              doc->zip_ht, doc->zip_ht_mask, target);
                     int sp = -1;
                     if (tz >= 0 && zip_to_spine) {
                         sp = zip_to_spine[tz];
@@ -1874,12 +2196,18 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
 
 static bool epub_load_spine(pp_book_doc_t *doc, uint16_t spine_idx) {
     const epub_zip_entry_t *ent = &doc->zip_entries[doc->spine_zip_idx[spine_idx]];
+    // 先预留初始块数组（128 块 ≈ 24KB），防止随后申请大章临时 xhtml_buf 耗尽最后余量导致 doc_push_block 失败。
+    // Pre-allocate the initial block array (~24KB) before any large temporary xhtml_buf so doc_push_block isn't starved.
+    if (!doc->blocks) {
+        doc->blocks = (pp_rich_block_t *)hal_psram_alloc(128U * sizeof(pp_rich_block_t));
+        if (doc->blocks) doc->block_cap = 128U;
+    }
     size_t xlen = 0;
     bool xheap = false;
-    uint8_t *xhtml_buf = epub_extract_text_buf(doc->fp, ent,
-                                               s_arenas->epub_inflate_pool,
-                                               s_arenas->epub_inflate_cap,
-                                               &xlen, &xheap);
+    uint8_t *xhtml_buf = epub_extract_text_buf_ex(doc->fp, ent,
+                                                  s_arenas->epub_inflate_pool,
+                                                  s_arenas->epub_inflate_cap,
+                                                  true, &xlen, &xheap);
     if (!xhtml_buf) {
         return false;
     }
@@ -1888,6 +2216,19 @@ static bool epub_load_spine(pp_book_doc_t *doc, uint16_t spine_idx) {
     bool ok = parse_markup_into_blocks(doc, (const char *)xhtml_buf,
                                        zip_entry_name(doc->zip_names, ent), false);
     if (xheap) hal_psram_free(xhtml_buf);
+    if (!ok && xheap) {
+        // 堆上超大章节解压挤占块数组增长时，释放堆缓冲并回退到 384KB 静态池前缀解析。
+        // If a large heap XHTML buffer starved block growth, release it and retry with static pool prefix.
+        size_t got = 0;
+        if (epub_zip_extract_ex(doc->fp, ent, s_arenas->epub_inflate_pool,
+                                s_arenas->epub_inflate_cap - 1U, true, &got)) {
+            s_arenas->epub_inflate_pool[got] = '\0';
+            doc->footnote_count = 0;
+            precollect_aside_footnotes(doc, (const char *)s_arenas->epub_inflate_pool);
+            ok = parse_markup_into_blocks(doc, (const char *)s_arenas->epub_inflate_pool,
+                                          zip_entry_name(doc->zip_names, ent), false);
+        }
+    }
     return ok;
 }
 
@@ -3678,8 +4019,21 @@ pp_book_doc_t *pp_book_open(const char *path, const pp_config_t *cfg,
             init_cp    = opt_resume->byte_offset;
         }
         if (!book_load_spine_section(doc, init_spine)) {
-            pp_book_close(doc);
-            return NULL;
+            bool recovered = false;
+            for (uint16_t ns = (uint16_t)(init_spine + 1U);
+                 ns < doc->spine_count && ns < (uint16_t)(init_spine + 9U); ++ns) {
+                if (book_load_spine_section(doc, ns)) {
+                    init_spine = ns;
+                    init_blk   = 0;
+                    init_cp    = 0;
+                    recovered  = true;
+                    break;
+                }
+            }
+            if (!recovered) {
+                pp_book_close(doc);
+                return NULL;
+            }
         }
         if (init_blk >= doc->block_count) { init_blk = 0; init_cp = 0; }
         else if (init_cp >= doc->blocks[init_blk].cp_count) { init_cp = 0; }
@@ -3747,6 +4101,7 @@ void pp_book_close(pp_book_doc_t *doc) {
     if (doc->fp) fclose(doc->fp);
     if (doc->zip_entries) hal_psram_free(doc->zip_entries);
     if (doc->zip_names) hal_psram_free(doc->zip_names);
+    if (doc->zip_ht) hal_psram_free(doc->zip_ht);
     if (doc->mobi_rec_offs) hal_psram_free(doc->mobi_rec_offs);
     if (doc->sec_spans) hal_psram_free(doc->sec_spans);
     if (doc->blocks) hal_psram_free(doc->blocks);
@@ -4601,16 +4956,29 @@ static bool book_fetch_image_impl(pp_book_doc_t *doc, uint16_t zip_entry_idx,
         return false;
     }
     const epub_zip_entry_t *ent = &doc->zip_entries[zip_entry_idx];
-    if (ent->uncomp_size == 0 || ent->uncomp_size > 6U * 1024U * 1024U) return false;
+    if (ent->uncomp_size == 0 || ent->uncomp_size > 16U * 1024U * 1024U) return false;
 
-    uint8_t *enc = (uint8_t *)hal_psram_alloc(ent->uncomp_size);
+    // 路径 1：无压缩 STORED 图片条目（EPUB/CBZ 中 JPEG/PNG 占绝大多数）直接按文件切片流式解码，0 额外整图缓冲！
+    // Path 1: STORED (method=0) images stream directly from the ZIP file slice with zero full-file PSRAM buffer!
+    if (ent->method == 0) {
+        uint64_t data_off = 0ULL;
+        if (!epub_zip_locate_data_offset(doc->fp, ent, &data_off)) return false;
+        return pp_image_decode_file_slice_4bpp(doc->fp, data_off, (size_t)ent->uncomp_size,
+                                               target_w, target_h, binary_only, cover_crop, out_img);
+    }
+
+    // 路径 2：DEFLATED 图片条目优先复用静态 epub_inflate_pool（<=384KB 零堆分配），否则弹性申请临时缓冲。
+    // Path 2: DEFLATED images reuse static epub_inflate_pool when <=384KB, else bounded temporary PSRAM.
+    if (ent->uncomp_size > 6U * 1024U * 1024U) return false;
+    bool use_pool = (ent->uncomp_size <= s_arenas->epub_inflate_cap);
+    uint8_t *enc  = use_pool ? s_arenas->epub_inflate_pool : (uint8_t *)hal_psram_alloc(ent->uncomp_size);
     if (!enc) return false;
     size_t len = 0;
     bool ok = epub_zip_extract_to(doc->fp, ent, enc, ent->uncomp_size, &len) &&
               (cover_crop
                    ? pp_image_decode_cover_4bpp(enc, len, target_w, target_h, binary_only, out_img)
                    : pp_image_decode_to_4bpp(enc, len, target_w, target_h, binary_only, out_img));
-    hal_psram_free(enc);
+    if (!use_pool) hal_psram_free(enc);
     return ok;
 }
 

@@ -2405,7 +2405,7 @@ static bool test_firmware_audit_fixes(void) {
              "malformed BMP with INT32_MIN height is safely rejected");
 
     // 2. 验证 PP_FW_VERSION 与当前发布版本一致
-    T_ASSERT(strcmp(PP_FW_VERSION, "v2.2.3") == 0, "PP_FW_VERSION updated to v2.2.3");
+    T_ASSERT(strcmp(PP_FW_VERSION, "v2.2.4") == 0, "PP_FW_VERSION updated to v2.2.4");
 
     // 3. 验证 pp_store_save_progress_and_activity 单次写入不重复累加时长/会话
     char clean_sd[256], clean_lfs[256], books_dir[280], prog_dir[280];
@@ -6523,6 +6523,638 @@ static bool test_v223_audit_and_ux_regressions(void) {
     return true;
 }
 
+static uint16_t rd_be16_t(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
+static uint32_t rd_be32_t(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+// 从 builtin_subset.ttf 合成 60,000 字形 >2MB 超大 TTF（带 240KB loca、精简无尾 LSB 的 hmtx 与冗余 Format 14 cmap）。
+// Synthesize a >2MB 60,000-glyph TTF from builtin_subset.ttf (240KB loca, trimmed hmtx, and extra Format 14 cmap).
+static bool build_huge_60k_glyph_ttf(const char *src_ttf, const char *dst_ttf) {
+    FILE *fi = fopen(src_ttf, "rb");
+    if (!fi) return false;
+    if (fseek(fi, 0, SEEK_END) != 0) { fclose(fi); return false; }
+    long sz = ftell(fi);
+    if (sz < 256L || fseek(fi, 0, SEEK_SET) != 0) { fclose(fi); return false; }
+    uint8_t *src = (uint8_t *)malloc((size_t)sz);
+    if (!src || fread(src, 1, (size_t)sz, fi) != (size_t)sz) {
+        free(src);
+        fclose(fi);
+        return false;
+    }
+    fclose(fi);
+
+    uint16_t ntbl = rd_be16_t(src + 4);
+    uint32_t offs[7] = { 0 }, lens[7] = { 0 };
+    static const char *const k_tags[7] = { "cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp" };
+    for (uint16_t i = 0; i < ntbl; ++i) {
+        const uint8_t *r = src + 12 + (size_t)i * 16U;
+        for (int k = 0; k < 7; ++k) {
+            if (memcmp(r, k_tags[k], 4) == 0) {
+                offs[k] = rd_be32_t(r + 8);
+                lens[k] = rd_be32_t(r + 12);
+            }
+        }
+    }
+    for (int k = 0; k < 7; ++k) {
+        if (lens[k] == 0U || (uint64_t)offs[k] + lens[k] > (uint64_t)sz) {
+            free(src);
+            return false;
+        }
+    }
+
+    const uint16_t orig_ng  = rd_be16_t(src + offs[6] + 4);
+    const uint16_t loc_fmt  = rd_be16_t(src + offs[2] + 50);
+    const uint16_t nhm      = rd_be16_t(src + offs[3] + 34);
+    const uint16_t big_ng   = 60000U;
+
+    // 1. 扩展 cmap：在尾部附带一个 64KB 伪 Format 14 (pid=0, eid=5) 子表检验精简提取逻辑
+    uint16_t old_nsub = rd_be16_t(src + offs[0] + 2);
+    const uint32_t dummy_f14_len = 65536U;
+    uint32_t new_cmap_len = lens[0] + 8U + dummy_f14_len;
+    uint8_t *new_cmap = (uint8_t *)calloc(1, new_cmap_len);
+    wr_be16(new_cmap + 0, 0U);
+    wr_be16(new_cmap + 2, (uint16_t)(old_nsub + 1U));
+    for (uint16_t i = 0; i < old_nsub; ++i) {
+        const uint8_t *or_rec = src + offs[0] + 4 + (size_t)i * 8U;
+        uint8_t *nr_rec = new_cmap + 4 + (size_t)i * 8U;
+        memcpy(nr_rec, or_rec, 4U);
+        wr_be32(nr_rec + 4, rd_be32_t(or_rec + 4) + 8U);
+    }
+    // 末尾插入 Format 14 (pid=0, eid=5) 记录
+    uint8_t *f14_rec = new_cmap + 4 + (size_t)old_nsub * 8U;
+    wr_be16(f14_rec + 0, 0U);
+    wr_be16(f14_rec + 2, 5U);
+    wr_be32(f14_rec + 4, lens[0] + 8U);
+    memcpy(new_cmap + 4 + (size_t)(old_nsub + 1U) * 8U,
+           src + offs[0] + 4 + (size_t)old_nsub * 8U,
+           lens[0] - (4U + (uint32_t)old_nsub * 8U));
+    wr_be16(new_cmap + lens[0] + 8U, 14U);
+    wr_be32(new_cmap + lens[0] + 10U, dummy_f14_len);
+
+    // 2. 扩充 head (loca=long) / maxp (numGlyphs=60000) / hmtx (精简为 nhm*4 字节，无尾 LSB)
+    uint8_t *new_head = (uint8_t *)malloc(lens[2]);
+    memcpy(new_head, src + offs[2], lens[2]);
+    wr_be16(new_head + 50, 1U);
+
+    uint8_t *new_maxp = (uint8_t *)malloc(lens[6]);
+    memcpy(new_maxp, src + offs[6], lens[6]);
+    wr_be16(new_maxp + 4, big_ng);
+
+    uint32_t new_hmtx_len = (uint32_t)nhm * 4U;
+    if (new_hmtx_len > lens[4]) new_hmtx_len = lens[4];
+
+    // 3. 构造 60,000 字形 32-bit long loca (240,004 字节) 与 1.8MB 填充 glyf
+    uint32_t new_loca_len = ((uint32_t)big_ng + 1U) * 4U;
+    uint8_t *new_loca = (uint8_t *)calloc(1, new_loca_len);
+    uint32_t last_off = 0U;
+    for (uint32_t g = 0; g <= orig_ng && g <= big_ng; ++g) {
+        uint32_t go = (loc_fmt == 0U)
+            ? ((uint32_t)rd_be16_t(src + offs[5] + g * 2U) * 2U)
+            : rd_be32_t(src + offs[5] + g * 4U);
+        wr_be32(new_loca + g * 4U, go);
+        last_off = go;
+    }
+    for (uint32_t g = (uint32_t)orig_ng + 1U; g <= big_ng; ++g) {
+        wr_be32(new_loca + g * 4U, last_off);
+    }
+
+    uint32_t new_glyf_len = (lens[1] > 1800000U) ? lens[1] : 1800000U;
+    uint8_t *new_glyf = (uint8_t *)calloc(1, new_glyf_len);
+    memcpy(new_glyf, src + offs[1], lens[1]);
+
+    const uint8_t *t_ptrs[7] = {
+        new_cmap, new_glyf, new_head, src + offs[3], src + offs[4], new_loca, new_maxp
+    };
+    const uint32_t t_lens[7] = {
+        new_cmap_len, new_glyf_len, lens[2], lens[3], new_hmtx_len, new_loca_len, lens[6]
+    };
+
+    FILE *fo = fopen(dst_ttf, "wb");
+    bool ok = (fo != NULL);
+    if (ok) {
+        uint8_t sfnt_hdr[12 + 7 * 16];
+        memset(sfnt_hdr, 0, sizeof(sfnt_hdr));
+        wr_be32(sfnt_hdr + 0, 0x00010000U);
+        wr_be16(sfnt_hdr + 4, 7U);
+        wr_be16(sfnt_hdr + 6, 64U);
+        wr_be16(sfnt_hdr + 8, 2U);
+        wr_be16(sfnt_hdr + 10, 48U);
+        uint32_t cur = (uint32_t)sizeof(sfnt_hdr);
+        for (int k = 0; k < 7; ++k) {
+            uint8_t *r = sfnt_hdr + 12 + k * 16;
+            memcpy(r, k_tags[k], 4);
+            wr_be32(r + 8, cur);
+            wr_be32(r + 12, t_lens[k]);
+            cur += (t_lens[k] + 3U) & ~3U;
+        }
+        if (fwrite(sfnt_hdr, 1, sizeof(sfnt_hdr), fo) != sizeof(sfnt_hdr)) ok = false;
+        static const uint8_t zpad[4] = { 0, 0, 0, 0 };
+        for (int k = 0; ok && k < 7; ++k) {
+            if (fwrite(t_ptrs[k], 1, t_lens[k], fo) != t_lens[k]) ok = false;
+            uint32_t pad = ((t_lens[k] + 3U) & ~3U) - t_lens[k];
+            if (ok && pad > 0U && fwrite(zpad, 1, pad, fo) != pad) ok = false;
+        }
+        fclose(fo);
+    }
+
+    free(new_cmap);
+    free(new_head);
+    free(new_maxp);
+    free(new_loca);
+    free(new_glyf);
+    free(src);
+    return ok;
+}
+
+// 构造合法 >2.2MB 多 FD CID-keyed OpenType CFF (.otf) 测试字库（含 Global Subrs、双 FD Local Subrs 与 FDSelect Format 3）。
+// Build a spec-valid >2.2MB CID-keyed OpenType CFF (.otf) test font with Global Subrs, 2-FD Local Subrs, and FDSelect Format 3.
+static bool build_huge_2mb_cid_cff_otf(const char *dst_otf) {
+    // 1. head (54B, unitsPerEm=1000)
+    uint8_t head[54];
+    memset(head, 0, sizeof(head));
+    wr_be32(head + 0, 0x00010000U);
+    wr_be32(head + 12, 0x5F0F3CF5U);
+    wr_be16(head + 18, 1000U);
+    wr_be16(head + 38, (uint16_t)(int16_t)-200);
+    wr_be16(head + 40, 1000U);
+    wr_be16(head + 42, 900U);
+
+    // 2. hhea (36B: ascent=880, descent=-120, numOfLongHorMetrics=3)
+    uint8_t hhea[36];
+    memset(hhea, 0, sizeof(hhea));
+    wr_be32(hhea + 0, 0x00010000U);
+    wr_be16(hhea + 4, 880U);
+    wr_be16(hhea + 6, (uint16_t)(int16_t)-120);
+    wr_be16(hhea + 34, 3U);
+
+    // 3. maxp v0.5 (6B: numGlyphs=3)
+    uint8_t maxp[6];
+    wr_be32(maxp + 0, 0x00005000U);
+    wr_be16(maxp + 4, 3U);
+
+    // 4. hmtx (3 * 4 = 12B)
+    uint8_t hmtx[12];
+    wr_be16(hmtx + 0, 500U);  wr_be16(hmtx + 2, 0U);
+    wr_be16(hmtx + 4, 650U);  wr_be16(hmtx + 6, 40U);
+    wr_be16(hmtx + 8, 1000U); wr_be16(hmtx + 10, 50U);
+
+    // 5. cmap Format 12: 'A' (0x41) -> glyph 1, '中' (0x4E2D) -> glyph 2
+    uint8_t cmap[12 + 16 + 2 * 12];
+    memset(cmap, 0, sizeof(cmap));
+    wr_be16(cmap + 0, 0U);
+    wr_be16(cmap + 2, 1U);
+    wr_be16(cmap + 4, 3U);
+    wr_be16(cmap + 6, 10U);
+    wr_be32(cmap + 8, 12U);
+    uint8_t *cm12 = cmap + 12;
+    wr_be16(cm12 + 0, 12U);
+    wr_be32(cm12 + 4, 16U + 2U * 12U);
+    wr_be32(cm12 + 12, 2U);
+    wr_be32(cm12 + 16, 0x0041U); wr_be32(cm12 + 20, 0x0041U); wr_be32(cm12 + 24, 1U);
+    wr_be32(cm12 + 28, 0x4E2DU); wr_be32(cm12 + 32, 0x4E2DU); wr_be32(cm12 + 36, 2U);
+
+    // 6. CFF 表：含 Global Subr 0 (画 400x500 矩形)、FD 0 Local Subr 0 (调用 Global Subr 0)、
+    //    FD 1 Local Subr 0 (画 600x600 矩形)、FDSelect Format 3 及 >2.2MB CharStrings！
+    static const uint8_t k_gsubr0[] = {
+        239, 239, 0x15,         // 100 100 rmoveto
+        248, 36,  0x06,         // 400 hlineto
+        248, 136, 0x07,         // 500 vlineto
+        252, 36,  0x06,         // -400 hlineto
+        0x0B                    // return
+    };
+    static const uint8_t k_lsubr0[] = {
+        32, 0x1D,               // -107 callgsubr (Global Subr 0)
+        0x0B                    // return
+    };
+    static const uint8_t k_lsubr1[] = {
+        239, 239, 0x15,         // 100 100 rmoveto
+        248, 236, 0x06,         // 600 hlineto
+        248, 236, 0x07,         // 600 vlineto
+        252, 236, 0x06,         // -600 hlineto
+        0x0B                    // return
+    };
+    static const uint8_t k_cs_call_subr0[] = {
+        32, 0x0A,               // -107 callsubr (current FD Local Subr 0)
+        0x0E                    // endchar
+    };
+
+    const uint32_t pad_g0   = 2200000U; // 把 glyph 1/2 推到 >2.2MB 偏移之后以实测流式 seek
+    const uint32_t g0_len   = 1U + pad_g0;
+    const uint32_t g1_len   = (uint32_t)sizeof(k_cs_call_subr0);
+    const uint32_t g2_len   = (uint32_t)sizeof(k_cs_call_subr0);
+
+    const uint32_t off_hdr     = 0U;
+    const uint32_t off_name    = 4U;
+    const uint32_t off_topdict = off_name + 6U;
+    const uint32_t off_string  = off_topdict + 25U;
+    const uint32_t off_gsubrs  = off_string + 2U;
+    const uint32_t gsubrs_len  = 5U + (uint32_t)sizeof(k_gsubr0);
+    const uint32_t off_priv0   = off_gsubrs + gsubrs_len;
+    const uint32_t lsubr0_len  = 5U + (uint32_t)sizeof(k_lsubr0);
+    const uint32_t off_priv1   = off_priv0 + 6U + lsubr0_len;
+    const uint32_t lsubr1_len  = 5U + (uint32_t)sizeof(k_lsubr1);
+    const uint32_t off_fdarr   = off_priv1 + 6U + lsubr1_len;
+    const uint32_t fdarr_len   = 6U + 2U * 11U; // count=2, offSize=1, 3 offs + 2*11B dicts
+    const uint32_t off_fdsel   = off_fdarr + fdarr_len;
+    const uint32_t fdsel_len   = 11U;
+    const uint32_t off_cs      = off_fdsel + fdsel_len;
+    const uint32_t cs_hdr_len  = 2U + 1U + 4U * 4U;
+    const uint32_t cff_len     = off_cs + cs_hdr_len + g0_len + g1_len + g2_len;
+    (void)off_hdr;
+
+    uint8_t *cff = (uint8_t *)calloc(1, cff_len);
+    if (!cff) return false;
+    // Header
+    cff[0] = 1U; cff[1] = 0U; cff[2] = 4U; cff[3] = 4U;
+    // Name INDEX
+    cff[off_name + 0] = 0U; cff[off_name + 1] = 1U; cff[off_name + 2] = 1U;
+    cff[off_name + 3] = 1U; cff[off_name + 4] = 2U; cff[off_name + 5] = 'T';
+    // TopDict INDEX (20B dict: charstrings + fdarray + fdselect)
+    cff[off_topdict + 0] = 0U; cff[off_topdict + 1] = 1U; cff[off_topdict + 2] = 1U;
+    cff[off_topdict + 3] = 1U; cff[off_topdict + 4] = 21U;
+    uint8_t *td = cff + off_topdict + 5;
+    td[0] = 29U; wr_be32(td + 1, off_cs);    td[5] = 17U;
+    td[6] = 29U; wr_be32(td + 7, off_fdarr); td[11] = 12U; td[12] = 36U;
+    td[13] = 29U; wr_be32(td + 14, off_fdsel); td[18] = 12U; td[19] = 37U;
+    // String INDEX (empty)
+    cff[off_string + 0] = 0U; cff[off_string + 1] = 0U;
+    // Global Subrs INDEX
+    cff[off_gsubrs + 0] = 0U; cff[off_gsubrs + 1] = 1U; cff[off_gsubrs + 2] = 1U;
+    cff[off_gsubrs + 3] = 1U; cff[off_gsubrs + 4] = (uint8_t)(1U + sizeof(k_gsubr0));
+    memcpy(cff + off_gsubrs + 5, k_gsubr0, sizeof(k_gsubr0));
+    // Private 0 (6B: 29 <be32(6)> 19) + Local Subrs 0
+    cff[off_priv0 + 0] = 29U; wr_be32(cff + off_priv0 + 1, 6U); cff[off_priv0 + 5] = 19U;
+    uint8_t *ls0 = cff + off_priv0 + 6;
+    ls0[0] = 0U; ls0[1] = 1U; ls0[2] = 1U; ls0[3] = 1U; ls0[4] = (uint8_t)(1U + sizeof(k_lsubr0));
+    memcpy(ls0 + 5, k_lsubr0, sizeof(k_lsubr0));
+    // Private 1 (6B: 29 <be32(6)> 19) + Local Subrs 1
+    cff[off_priv1 + 0] = 29U; wr_be32(cff + off_priv1 + 1, 6U); cff[off_priv1 + 5] = 19U;
+    uint8_t *ls1 = cff + off_priv1 + 6;
+    ls1[0] = 0U; ls1[1] = 1U; ls1[2] = 1U; ls1[3] = 1U; ls1[4] = (uint8_t)(1U + sizeof(k_lsubr1));
+    memcpy(ls1 + 5, k_lsubr1, sizeof(k_lsubr1));
+    // FDArray INDEX (2 FDs)
+    cff[off_fdarr + 0] = 0U; cff[off_fdarr + 1] = 2U; cff[off_fdarr + 2] = 1U;
+    cff[off_fdarr + 3] = 1U; cff[off_fdarr + 4] = 12U; cff[off_fdarr + 5] = 23U;
+    uint8_t *fd0 = cff + off_fdarr + 6;
+    fd0[0] = 29U; wr_be32(fd0 + 1, 6U); fd0[5] = 29U; wr_be32(fd0 + 6, off_priv0); fd0[10] = 18U;
+    uint8_t *fd1 = fd0 + 11;
+    fd1[0] = 29U; wr_be32(fd1 + 1, 6U); fd1[5] = 29U; wr_be32(fd1 + 6, off_priv1); fd1[10] = 18U;
+    // FDSelect Format 3: [0..2)->FD 0, [2..3)->FD 1, sentinel=3
+    uint8_t *fds = cff + off_fdsel;
+    fds[0] = 3U; wr_be16(fds + 1, 2U);
+    wr_be16(fds + 3, 0U); fds[5] = 0U;
+    wr_be16(fds + 6, 2U); fds[8] = 1U;
+    wr_be16(fds + 9, 3U);
+    // CharStrings INDEX (count=3, offSize=4)
+    uint8_t *cs = cff + off_cs;
+    wr_be16(cs + 0, 3U);
+    cs[2] = 4U;
+    wr_be32(cs + 3,  1U);
+    wr_be32(cs + 7,  1U + g0_len);
+    wr_be32(cs + 11, 1U + g0_len + g1_len);
+    wr_be32(cs + 15, 1U + g0_len + g1_len + g2_len);
+    uint8_t *csd = cs + cs_hdr_len;
+    csd[0] = 0x0EU; // glyph 0 endchar + 2.2MB padding
+    memcpy(csd + g0_len, k_cs_call_subr0, g1_len);
+    memcpy(csd + g0_len + g1_len, k_cs_call_subr0, g2_len);
+
+    static const char *const k_otags[6] = { "CFF ", "cmap", "head", "hhea", "hmtx", "maxp" };
+    const uint8_t *optrs[6] = { cff, cmap, head, hhea, hmtx, maxp };
+    const uint32_t olens[6] = { cff_len, (uint32_t)sizeof(cmap), (uint32_t)sizeof(head),
+                                (uint32_t)sizeof(hhea), (uint32_t)sizeof(hmtx), (uint32_t)sizeof(maxp) };
+
+    FILE *fo = fopen(dst_otf, "wb");
+    bool ok = (fo != NULL);
+    if (ok) {
+        uint8_t ohdr[12 + 6 * 16];
+        memset(ohdr, 0, sizeof(ohdr));
+        memcpy(ohdr, "OTTO", 4);
+        wr_be16(ohdr + 4, 6U);
+        wr_be16(ohdr + 6, 64U);
+        wr_be16(ohdr + 8, 2U);
+        wr_be16(ohdr + 10, 32U);
+        uint32_t cur = (uint32_t)sizeof(ohdr);
+        for (int k = 0; k < 6; ++k) {
+            uint8_t *r = ohdr + 12 + k * 16;
+            memcpy(r, k_otags[k], 4);
+            wr_be32(r + 8, cur);
+            wr_be32(r + 12, olens[k]);
+            cur += (olens[k] + 3U) & ~3U;
+        }
+        if (fwrite(ohdr, 1, sizeof(ohdr), fo) != sizeof(ohdr)) ok = false;
+        static const uint8_t zpad[4] = { 0, 0, 0, 0 };
+        for (int k = 0; ok && k < 6; ++k) {
+            if (fwrite(optrs[k], 1, olens[k], fo) != olens[k]) ok = false;
+            uint32_t pad = ((olens[k] + 3U) & ~3U) - olens[k];
+            if (ok && pad > 0U && fwrite(zpad, 1, pad, fo) != pad) ok = false;
+        }
+        fclose(fo);
+    }
+    free(cff);
+    return ok;
+}
+
+static bool test_large_epub_and_large_font_regressions(void) {
+    printf("[26/26] Testing large 60k-glyph TTF, >2MB CID CFF OTF, 3500-entry EPUB+1000x800 PNG & Safe Mode preservation...\n");
+    char orig_state[256], orig_sd[256];
+    snprintf(orig_state, sizeof(orig_state), "%s", s_state_root);
+    snprintf(orig_sd,    sizeof(orig_sd),    "%s", s_sdcard_root);
+
+    char sub_state[300], sub_sd[300];
+    snprintf(sub_state, sizeof(sub_state), "%s/v224_state", orig_state);
+    snprintf(sub_sd,    sizeof(sub_sd),    "%s/v224_sd",    orig_sd);
+    mkdir_p(sub_state);
+    mkdir_p(sub_sd);
+    snprintf(s_state_root,  sizeof(s_state_root),  "%s", sub_state);
+    snprintf(s_sdcard_root, sizeof(s_sdcard_root), "%s", sub_sd);
+
+    char fonts_dir[340], books_dir[340];
+    snprintf(fonts_dir, sizeof(fonts_dir), "%s/Fonts", sub_sd);
+    snprintf(books_dir, sizeof(books_dir), "%s/Books", sub_sd);
+    mkdir_p(fonts_dir);
+    mkdir_p(books_dir);
+
+    char big_ttf[384], big_otf[384], fb_otf[384];
+    snprintf(big_ttf, sizeof(big_ttf), "%s/huge_60k_cjk.ttf", fonts_dir);
+    snprintf(big_otf, sizeof(big_otf), "%s/big_cjk_stream.otf", fonts_dir);
+    snprintf(fb_otf,  sizeof(fb_otf),  "%s/fallback.otf", fonts_dir);
+
+    T_ASSERT(build_huge_60k_glyph_ttf("assets/builtin_subset.ttf", big_ttf),
+             "synthesized >2MB 60,000-glyph TTF with trimmed hmtx + Format 14 cmap");
+    T_ASSERT(build_huge_2mb_cid_cff_otf(big_otf),
+             "synthesized >2.2MB 2-FD CID-keyed OpenType CFF (.otf)");
+    T_ASSERT(build_huge_2mb_cid_cff_otf(fb_otf),
+             "synthesized >2.2MB fallback.otf");
+
+    // 1. 满额 1024KB 池 + 紧缩 512KB 半量池：实测 60k-glyph TTF（含流式 orig_loca）与 >2.2MB CID CFF OTF（含双 FD 切换与休眠重开）
+    for (int half = 0; half < 2; ++half) {
+        pp_psram_arenas_t ar;
+        memset(&ar, 0, sizeof(ar));
+        ar.font_stream_cap  = half ? (512U * 1024U) : (1024U * 1024U);
+        ar.font_stream_pool = (uint8_t *)hal_psram_alloc(ar.font_stream_cap);
+        ar.glyph_lru_cap    = 512U * 1024U;
+        ar.glyph_lru_pool   = (uint8_t *)hal_psram_alloc(ar.glyph_lru_cap);
+        T_ASSERT(ar.font_stream_pool && ar.glyph_lru_pool && pp_font_init(&ar),
+                 half ? "pp_font_init under tight 512KB half-arena" : "pp_font_init under 1024KB full arena");
+
+        // 1a. 60,000 字形大 TTF（带 fallback.otf 存在时的动态池紧缩打包 + 512KB 下流式 orig_loca）
+        T_ASSERT(pp_font_select_body(fonts_dir, "huge_60k_cjk.ttf", 0),
+                 half ? "60k-glyph TTF loads inside 512KB via compact synth_loca + streamed orig_loca"
+                      : "60k-glyph TTF loads inside 1024KB alongside fallback.otf");
+        pp_glyph_t g_zh = { 0 };
+        T_ASSERT(pp_font_get_glyph(PP_FONT_ROLE_BODY, 44, 0, 1, 0x58A8U, &g_zh) &&
+                 g_zh.width > 8 && g_zh.height > 8 && g_zh.bitmap_4bpp != NULL,
+                 "60k-glyph streamed TTF rasterizes '墨' cleanly");
+        pp_font_suspend_files();
+        pp_font_resume_files();
+        pp_glyph_t g_zh2 = { 0 };
+        T_ASSERT(pp_font_get_glyph(PP_FONT_ROLE_BODY, 44, 0, 1, 0x7B80U, &g_zh2) &&
+                 g_zh2.width > 8 && g_zh2.height > 8 && g_zh2.bitmap_4bpp != NULL,
+                 "60k-glyph streamed TTF survives suspend/resume and rasterizes uncached '简'");
+
+        // 1b. >2.2MB CID-keyed OpenType CFF (.otf)（流式 CharStrings + Global Subrs + 双 FD Local Subrs 切换）
+        T_ASSERT(pp_font_select_body(fonts_dir, "big_cjk_stream.otf", 0),
+                 half ? ">2.2MB CID CFF OTF loads inside 512KB half-arena"
+                      : ">2.2MB CID CFF OTF loads inside 1024KB arena");
+        pp_glyph_t ga = { 0 }, gz = { 0 };
+        T_ASSERT(pp_font_get_glyph(PP_FONT_ROLE_BODY, 48, 0, 1, 'A', &ga) &&
+                 ga.width > 8 && ga.height > 8 && ga.bitmap_4bpp != NULL,
+                 "streamed CID CFF OTF renders FD 0 glyph 'A' via Local+Global Subrs");
+        T_ASSERT(pp_font_get_glyph(PP_FONT_ROLE_BODY, 48, 0, 1, 0x4E2DU, &gz) &&
+                 gz.width > ga.width && gz.height > ga.height && gz.bitmap_4bpp != NULL,
+                 "streamed CID CFF OTF switches to FD 1 and renders larger '中' glyph");
+        pp_font_suspend_files();
+        pp_font_clear_glyph_cache();
+        pp_font_resume_files();
+        pp_glyph_t gz2 = { 0 };
+        T_ASSERT(pp_font_get_glyph(PP_FONT_ROLE_BODY, 48, 0, 1, 0x4E2DU, &gz2) &&
+                 gz2.width == gz.width && gz2.bitmap_4bpp != NULL,
+                 "streamed CID CFF OTF survives sleep suspend/resume cleanly");
+
+        pp_font_shutdown();
+        hal_psram_free(ar.font_stream_pool);
+        hal_psram_free(ar.glyph_lru_pool);
+    }
+
+    // 2. 超大 3,500 条目 EPUB + >300KB 中央目录 + STORED 1200x900 RGB PNG 封面/插图 + 600KB 单章，严卡 8MB PSRAM 余量！
+    {
+        pp_psram_arenas_t ar;
+        T_ASSERT(pp_arenas_init(&ar), "arenas init for huge 3500-entry EPUB test");
+        pp_image_bind_arena(ar.image_decode_pool, ar.image_decode_cap);
+        pp_book_bind_arenas(&ar);
+        T_ASSERT(pp_font_init(&ar), "font init for huge EPUB test");
+
+        size_t bmp_len = 0U, png_len = 0U;
+        uint8_t *big_bmp = make_test_bmp(684, 1216, &bmp_len);
+        uint8_t *fig_png = make_test_png(160, 120, 6, &png_len);
+        T_ASSERT(big_bmp != NULL && bmp_len > 2000000U && fig_png != NULL && png_len > 10000U,
+                 "generated >2MB 684x1216 BMP cover and 160x120 RGBA PNG inline figure");
+
+        const int n_ch    = 128;
+        const int n_dummy = 3360;
+        const int total_e = 5 + n_ch + n_dummy;
+        const char **znames = (const char **)calloc((size_t)total_e, sizeof(char *));
+        const uint8_t **zdata = (const uint8_t **)calloc((size_t)total_e, sizeof(uint8_t *));
+        size_t *zlens = (size_t *)calloc((size_t)total_e, sizeof(size_t));
+
+        // 构造 600KB 单章 XHTML (> 384KB epub_inflate_pool) 含 320x240 RGB PNG 插图
+        size_t huge_ch_cap = 640U * 1024U;
+        char *huge_ch = (char *)malloc(huge_ch_cap);
+        size_t hc_pos = (size_t)snprintf(huge_ch, huge_ch_cap,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><html><body>"
+            "<h1>大书首章</h1><img src=\"../images/fig_rgb.png\" alt=\"高清插图\"/>");
+        const char *para = "<p>这是用于验证超大电子书流式加载与零栈溢出解码的正文段落，包含中文排版与标点。</p>";
+        size_t para_len = strlen(para);
+        while (hc_pos + para_len + 64U < 600U * 1024U) {
+            memcpy(huge_ch + hc_pos, para, para_len);
+            hc_pos += para_len;
+        }
+        hc_pos += (size_t)snprintf(huge_ch + hc_pos, huge_ch_cap - hc_pos, "</body></html>");
+
+        const char *small_ch = "<html><body><h2>续章</h2><p>海量条目压力测试正文。</p></body></html>";
+        const char *container_xml =
+            "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+            "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+
+        // 构造含 3500+ <item> 的 content.opf 与 128 章 toc.ncx
+        size_t opf_cap = 512U * 1024U;
+        char *opf_xml = (char *)malloc(opf_cap);
+        size_t op = (size_t)snprintf(opf_xml, opf_cap,
+            "<?xml version=\"1.0\"?><package version=\"3.0\"><metadata><dc:title>三千条目大书</dc:title>"
+            "<dc:creator>墨简压测</dc:creator><meta name=\"cover\" content=\"cov_bmp\"/></metadata><manifest>"
+            "<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>"
+            "<item id=\"cov_bmp\" href=\"images/cover_2mb.bmp\" media-type=\"image/bmp\" properties=\"cover-image\"/>"
+            "<item id=\"fig_png\" href=\"images/fig_rgb.png\" media-type=\"image/png\"/>");
+        for (int i = 0; i < n_ch; ++i) {
+            op += (size_t)snprintf(opf_xml + op, opf_cap - op,
+                "<item id=\"c%04d\" href=\"text/ch%04d.xhtml\" media-type=\"application/xhtml+xml\"/>", i, i);
+        }
+        for (int i = 0; i < n_dummy; ++i) {
+            op += (size_t)snprintf(opf_xml + op, opf_cap - op,
+                "<item id=\"r%04d\" href=\"res/asset_resource_file_%04d.txt\" media-type=\"text/plain\"/>", i, i);
+        }
+        op += (size_t)snprintf(opf_xml + op, opf_cap - op, "</manifest><spine toc=\"ncx\">");
+        for (int i = 0; i < n_ch; ++i) {
+            op += (size_t)snprintf(opf_xml + op, opf_cap - op, "<itemref idref=\"c%04d\"/>", i);
+        }
+        op += (size_t)snprintf(opf_xml + op, opf_cap - op, "</spine></package>");
+
+        size_t ncx_cap = 64U * 1024U;
+        char *ncx_xml = (char *)malloc(ncx_cap);
+        size_t np = (size_t)snprintf(ncx_xml, ncx_cap, "<ncx><navMap>");
+        for (int i = 0; i < n_ch; ++i) {
+            np += (size_t)snprintf(ncx_xml + np, ncx_cap - np,
+                "<navPoint id=\"n%d\"><navLabel><text>第 %d 章</text></navLabel><content src=\"text/ch%04d.xhtml\"/></navPoint>",
+                i, i + 1, i);
+        }
+        np += (size_t)snprintf(ncx_xml + np, ncx_cap - np, "</navMap></ncx>");
+
+        char **alloc_names = (char **)calloc((size_t)total_e, sizeof(char *));
+        int idx = 0;
+        znames[idx] = "META-INF/container.xml";   zdata[idx] = (const uint8_t *)container_xml; zlens[idx] = strlen(container_xml); idx++;
+        znames[idx] = "OEBPS/content.opf";        zdata[idx] = (const uint8_t *)opf_xml;       zlens[idx] = op; idx++;
+        znames[idx] = "OEBPS/toc.ncx";            zdata[idx] = (const uint8_t *)ncx_xml;       zlens[idx] = np; idx++;
+        znames[idx] = "OEBPS/images/cover_2mb.bmp"; zdata[idx] = big_bmp;                      zlens[idx] = bmp_len; idx++;
+        znames[idx] = "OEBPS/images/fig_rgb.png"; zdata[idx] = fig_png;                        zlens[idx] = png_len; idx++;
+        for (int i = 0; i < n_ch; ++i) {
+            alloc_names[idx] = (char *)malloc(48);
+            snprintf(alloc_names[idx], 48, "OEBPS/text/ch%04d.xhtml", i);
+            znames[idx] = alloc_names[idx];
+            zdata[idx]  = (const uint8_t *)(i == 0 ? huge_ch : small_ch);
+            zlens[idx]  = (i == 0) ? hc_pos : strlen(small_ch);
+            idx++;
+        }
+        static const uint8_t k_res_stub[] = "x";
+        for (int i = 0; i < n_dummy; ++i) {
+            alloc_names[idx] = (char *)malloc(64);
+            snprintf(alloc_names[idx], 64, "OEBPS/res/asset_resource_file_%04d.txt", i);
+            znames[idx] = alloc_names[idx];
+            zdata[idx]  = k_res_stub;
+            zlens[idx]  = 1U;
+            idx++;
+        }
+
+        char huge_epub[384];
+        snprintf(huge_epub, sizeof(huge_epub), "%s/giant_3500_entries.epub", books_dir);
+        T_ASSERT(write_stored_zip(huge_epub, znames, zdata, zlens, idx),
+                 "built 3,500-entry EPUB with >300KB CD, 600KB chapter, >2MB BMP cover & PNG figure");
+
+        for (int i = 0; i < idx; ++i) free(alloc_names[i]);
+        free(alloc_names);
+        free(znames);
+        free(zdata);
+        free(zlens);
+        free(opf_xml);
+        free(ncx_xml);
+        free(huge_ch);
+        free(big_bmp);
+        free(fig_png);
+
+        // 严卡真机级 PSRAM 弹性余量（当前已分配静态池之上仅留 950KB，模拟真实 8MB ESP32-S3 余量）！
+        // Enforce realistic 8MB ESP32-S3 headroom (~950KB above static arenas) during mount, chapter load & image decode!
+        const size_t base_live = s_psram_live_bytes;
+        s_psram_peak_bytes  = base_live;
+        s_psram_limit_bytes = base_live + 950U * 1024U;
+
+        pp_config_t cfg;
+        pp_config_set_defaults(&cfg);
+        pp_book_doc_t *doc = pp_book_open(huge_epub, &cfg, NULL);
+        T_ASSERT(doc != NULL, "3500-entry EPUB with 600KB chapter mounts & opens inside 950KB PSRAM headroom");
+        if (doc) {
+            T_ASSERT(pp_book_chapter_count(doc) == n_ch, "3500-entry EPUB parsed all 128 NCX chapters via O(1) hash table");
+            T_ASSERT(pp_book_has_cover(doc), "3500-entry EPUB detected >2MB BMP cover");
+
+            // 解码 >2.49MB STORED BMP 封面：经 pp_image_decode_file_slice_4bpp 零整图缓冲直解（远小于 950KB 上限！）
+            pp_decoded_image_t cov = { 0 };
+            T_ASSERT(pp_book_fetch_cover(doc, 684, 1216, &cov) &&
+                     cov.width == 684 && cov.height == 1216 && cov.pixels_4bpp != NULL,
+                     "STORED >2.49MB BMP cover decodes cleanly via zero-copy file slice under 950KB headroom");
+
+            // 排版首章并解码行内 320x240 RGB PNG 插图（验证 ZIP 切片流式 PNG 解码 + 无 STBI GIF 栈溢出）
+            pp_typeset_page_t page;
+            T_ASSERT(pp_book_layout_current(doc, 684, 1216, &cfg, &page) &&
+                     page.glyph_count > 10 && page.image_count >= 1,
+                     "600KB chapter lays out cleanly with inline PNG figure");
+            if (page.image_count >= 1) {
+                pp_decoded_image_t fig = { 0 };
+                T_ASSERT(pp_book_fetch_image(doc, page.images[0].zip_entry_idx,
+                                             page.images[0].w, page.images[0].h, false, &fig) &&
+                         fig.width > 0 && fig.height > 0 && fig.pixels_4bpp != NULL,
+                         "inline 160x120 RGBA PNG figure decodes cleanly inside 950KB headroom");
+            }
+            pp_book_close(doc);
+        }
+        s_psram_limit_bytes = 0U;
+        // 额外验证内存态 1000x800 大 RGBA PNG（3.2MB 原始像素）经流式行解码器直出 4bpp
+        {
+            size_t big_png_len = 0U;
+            uint8_t *big_png = make_test_png(1000, 800, 6, &big_png_len);
+            pp_decoded_image_t big_dec = { 0 };
+            T_ASSERT(big_png != NULL &&
+                     pp_image_decode_to_4bpp(big_png, big_png_len, 684, 900, false, &big_dec) &&
+                     big_dec.width > 0 && big_dec.height > 0 && big_dec.pixels_4bpp != NULL,
+                     "in-memory 1000x800 RGBA PNG decodes cleanly through streaming row decoder");
+            free(big_png);
+        }
+        pp_font_shutdown();
+        pp_arenas_free(&ar);
+    }
+
+    // 3. 安全模式不破坏 SD 卡 config.json 中已配字体，且手动开书/进字体面板后恢复 /Fonts 扫描，正常重启自动加载！
+    {
+        s_mock_sd_mounted = true;
+        s_mock_batt_pct   = 88;
+        s_mock_charging   = false;
+        hal_display_init(-1620);
+
+        pp_store_ensure_sd_dirs();
+        pp_config_t saved_cfg;
+        pp_config_set_defaults(&saved_cfg);
+        saved_cfg.first_boot_done   = true;
+        saved_cfg.boot_anim_enabled = false;
+        snprintf(saved_cfg.style.font_file, sizeof(saved_cfg.style.font_file), "big_cjk_stream.otf");
+        T_ASSERT(pp_store_save_config(&saved_cfg), "save config with >2.2MB CFF OTF body font");
+
+        // 3a. 模拟崩溃后安全模式启动 -> 按电源键休眠 -> 严禁覆盖清空 SD 卡 config.json 里的 font_file！
+        s_mock_now_ms = 20000ULL;
+        pp_startup_opts_t safe_opts = { .factory_vcom_mv = -1620, .safe_mode_recovery = true };
+        T_ASSERT(pp_app_init(&safe_opts), "boot in Crash Guard Safe Mode");
+        T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "Safe Mode lands on Library");
+        T_ASSERT(pp_app_config()->style.font_file[0] == '\0', "Safe Mode uses builtin font in memory");
+
+        send_key(HAL_KEY_POWER, false); // 进入浅睡触发 prepare_for_power_transition()
+        T_ASSERT(pp_app_current_view() == PP_VIEW_SLEEP, "entered Sleep from Safe Mode");
+        pp_config_t disk_cfg;
+        pp_store_load_config(&disk_cfg);
+        T_ASSERT(strcmp(disk_cfg.style.font_file, "big_cjk_stream.otf") == 0,
+                 "sleeping in Safe Mode preserves saved external font_file on SD config.json");
+
+        // 3b. 唤醒后手动打开大 EPUB -> 解除安全模式锁定 -> 进字体面板可正常扫出外置字体！
+        send_key(HAL_KEY_POWER, false);
+        T_ASSERT(pp_app_current_view() == PP_VIEW_LIBRARY, "woke back to Library");
+        send_key(HAL_KEY_2, false); // 打开聚焦的 giant_3500_entries.epub
+        T_ASSERT(pp_app_current_view() == PP_VIEW_READER, "opened 3500-entry EPUB from Safe Mode Library");
+        send_key(HAL_KEY_2, false); // 呼出阅读菜单
+        send_tap(250, 1075);        // 打开字体与版式面板
+        T_ASSERT(pp_app_current_view() == PP_VIEW_FONT_SETTINGS, "opened Font Settings after Safe Mode boot");
+        T_ASSERT(pp_font_count() >= 3, "Font Settings scans /sdcard/Fonts cleanly instead of locking user out");
+        pp_app_shutdown();
+
+        // 3c. 正常冷启动：开机自动加载 >2.2MB CFF OTF 外置字体（不回退安全模式内置字体）！
+        s_mock_now_ms = 40000ULL;
+        pp_startup_opts_t norm_opts = { .factory_vcom_mv = -1620, .safe_mode_recovery = false };
+        T_ASSERT(pp_app_init(&norm_opts), "normal cold boot with saved >2.2MB CFF OTF font");
+        T_ASSERT(strcmp(pp_app_config()->style.font_file, "big_cjk_stream.otf") == 0,
+                 "normal cold boot retains & loads >2.2MB CFF OTF external font without builtin fallback");
+        pp_app_shutdown();
+    }
+
+    snprintf(s_state_root,  sizeof(s_state_root),  "%s", orig_state);
+    snprintf(s_sdcard_root, sizeof(s_sdcard_root), "%s", orig_sd);
+    return true;
+}
+
 int main(void) {
     char tmp_tpl[] = "/tmp/picopure_test_XXXXXX";
     char *base = mkdtemp(tmp_tpl);
@@ -6567,6 +7199,7 @@ ok = ok && test_streamed_font_sleep_resume_and_fallback();
     ok = ok && test_cold_boot_speed_optimizations();
     ok = ok && test_security_and_hardening_regressions();
     ok = ok && test_v223_audit_and_ux_regressions();
+    ok = ok && test_large_epub_and_large_font_regressions();
 
     char cleanup[320];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", base);

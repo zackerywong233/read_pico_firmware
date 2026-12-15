@@ -62,6 +62,7 @@ typedef struct {
     pp_view_t           stats_return_view;
     int16_t             vcom_mv;
     bool                safe_mode_active;
+    bool                safe_mode_font_suppressed; ///< 安全模式临时抑制外置字体，避免休眠覆盖原 SD 配置 / Font suppressed by Safe Mode
 
     // 书架与目录状态 / Bookshelf & TOC state
     char                cur_rel_dir[PP_MAX_PATH]; // "" 表示根 /Books / Empty means root /Books
@@ -851,6 +852,12 @@ static bool open_book_at_path_ex(const char *path, bool use_saved_progress, bool
 
     if (!s_app.cfg.first_boot_done) {
         s_app.show_onboarding = true;
+    }
+    // 用户手动成功打开一本书后解除开机安全模式锁，使 /Fonts 与 /Dicts 在本次会话恢复可用。
+    // Once the user manually opens a book cleanly, lift boot safe-mode lockout for fonts & dicts.
+    if (s_app.safe_mode_active) {
+        s_app.safe_mode_active = false;
+        s_app.banner_msg[0]    = '\0';
     }
     s_app.view = PP_VIEW_READER;
     return true;
@@ -3921,7 +3928,11 @@ static void prepare_for_power_transition(bool repaint_library) {
     }
     save_active_book_progress();
     pause_reader_view_timing();
-    (void)pp_store_save_config(&s_app.cfg);
+    // 安全模式或外置字体尚处于安全模式抑制期时跳过写回 config.json，避免把临时清空的 font_file 永久覆盖到 SD 卡配置中。
+    // Skip persisting config.json while Safe Mode (or its temporary font suppression) is active so SD font_file is preserved.
+    if (!s_app.safe_mode_active && !s_app.safe_mode_font_suppressed) {
+        (void)pp_store_save_config(&s_app.cfg);
+    }
 
     if (s_app.opening_guard_active) {
         hal_boot_set_opening_flag(false);
@@ -4117,6 +4128,7 @@ static void stop_usb_msc_view(void) {
 
 static void apply_font_panel_changes(void) {
     s_app.cfg.style = s_app.pending_style;
+    s_app.safe_mode_font_suppressed = false;
     const pp_font_entry_t *fe = pp_font_get_entry(s_app.selected_font_idx);
     strncpy(s_app.cfg.style.font_file, fe->file_name, sizeof(s_app.cfg.style.font_file) - 1);
     s_app.cfg.style.face_index = fe->face_index;
@@ -4124,7 +4136,13 @@ static void apply_font_panel_changes(void) {
     if (hal_storage_is_mounted()) {
         char fonts_dir[PP_MAX_PATH];
         snprintf(fonts_dir, sizeof(fonts_dir), "%s/Fonts", hal_sdcard_root());
-        pp_font_select_body(fonts_dir, s_app.cfg.style.font_file, s_app.cfg.style.face_index);
+        if (!pp_font_select_body(fonts_dir, s_app.cfg.style.font_file, s_app.cfg.style.face_index)) {
+            s_app.cfg.style.font_file[0] = '\0';
+            s_app.cfg.style.face_index   = 0;
+            s_app.selected_font_idx      = 0;
+            pp_font_reset_to_builtin();
+            show_toast("该字体暂不支持或超出内存，已回退内置字体", 2400ULL);
+        }
     } else {
         pp_font_reset_to_builtin();
     }
@@ -4162,8 +4180,14 @@ static void cycle_font_panel_row(int row, int old_focus) {
             s_app.pending_style.face_index = fe->face_index;
             char fonts_dir[PP_MAX_PATH] = { 0 };
             if (hal_storage_is_mounted()) snprintf(fonts_dir, sizeof(fonts_dir), "%s/Fonts", hal_sdcard_root());
-            pp_font_select_body(fonts_dir, fe->file_name, fe->face_index);
-            if (s_app.cfg.ui_follow_reader_font) {
+            if (!pp_font_select_body(fonts_dir, fe->file_name, fe->face_index)) {
+                s_app.pending_style.font_file[0] = '\0';
+                s_app.pending_style.face_index   = 0;
+                s_app.selected_font_idx          = 0;
+                pp_font_reset_to_builtin();
+                show_toast("该字体暂不支持或超出内存，已回退内置字体", 2400ULL);
+                need_full_repaint = true;
+            } else if (s_app.cfg.ui_follow_reader_font) {
                 need_full_repaint = true;
             }
         } else if (row == 1) {
@@ -4264,7 +4288,13 @@ static void apply_preset_slot(int pidx) {
     if (s_app.selected_font_idx > 0 && hal_storage_is_mounted()) {
         char fonts_dir[PP_MAX_PATH];
         snprintf(fonts_dir, sizeof(fonts_dir), "%s/Fonts", hal_sdcard_root());
-        pp_font_select_body(fonts_dir, sel_fe->file_name, sel_fe->face_index);
+        if (!pp_font_select_body(fonts_dir, sel_fe->file_name, sel_fe->face_index)) {
+            s_app.pending_style.font_file[0] = '\0';
+            s_app.pending_style.face_index   = 0;
+            s_app.selected_font_idx          = 0;
+            pp_font_reset_to_builtin();
+            show_toast("预设字体加载失败，已回退内置字体", 2400ULL);
+        }
     } else {
         s_app.pending_style.font_file[0] = '\0';
         s_app.pending_style.face_index   = 0;
@@ -5805,7 +5835,10 @@ static void handle_touch_tap(uint16_t x, uint16_t y) {
                 paint_current_view(EPD_REFRESH_FULL_GC16, false);
                 return;
             }
-            if (hal_storage_is_mounted() && !s_app.safe_mode_active) {
+            if (hal_storage_is_mounted()) {
+                // 用户主动打开字体与版式面板时允许恢复扫描 /Fonts，即使此前曾由坏书触发过开机安全模式。
+                // Allow scanning /Fonts when the user explicitly opens Font Settings, even after a Safe Mode boot.
+                s_app.safe_mode_active = false;
                 char fonts_dir[PP_MAX_PATH];
                 snprintf(fonts_dir, sizeof(fonts_dir), "%s/Fonts", hal_sdcard_root());
                 pp_font_scan_directory(fonts_dir);
@@ -6185,8 +6218,9 @@ bool pp_app_init(const pp_startup_opts_t *opts) {
     if (s_app.safe_mode_active) {
         // Crash Guard 触发：清空可能损坏的外置字库与词典加载，停留书架安全模式。
         // Crash Guard recovery: skip external fonts/dicts and land safely on Bookshelf.
-        s_app.cfg.style.font_file[0] = '\0';
-        s_app.cfg.style.face_index   = 0;
+        s_app.cfg.style.font_file[0]    = '\0';
+        s_app.cfg.style.face_index      = 0;
+        s_app.safe_mode_font_suppressed = true;
         pp_font_reset_to_builtin();
         strncpy(s_app.banner_msg,
                 "上次打开的文件或字体异常已自动跳过，已恢复内置安全模式",
@@ -6206,13 +6240,17 @@ bool pp_app_init(const pp_startup_opts_t *opts) {
         hal_boot_set_opening_flag(true);
         char fonts_dir[PP_MAX_PATH];
         snprintf(fonts_dir, sizeof(fonts_dir), "%s/Fonts", hal_sdcard_root());
-        // 冷启动仅直载当前配置的单个正文字体（及可选 fallback.ttf），跳过全目录 /Fonts 字体名扫描，
+        // 冷启动仅直载当前配置的单个正文字体（及可选 fallback.ttf/.otf），跳过全目录 /Fonts 字体名扫描，
         // 推迟至首次打开阅读菜单或字体面板时再惰性扫描。
-        // At cold boot load only the active configured body font (plus optional fallback.ttf);
+        // At cold boot load only the active configured body font (plus optional fallback.ttf/.otf);
         // defer full /sdcard/Fonts directory scanning until Reader Menu or Font Settings opens.
         if (!pp_font_select_body(fonts_dir, s_app.cfg.style.font_file, s_app.cfg.style.face_index)) {
             s_app.cfg.style.font_file[0] = '\0';
             s_app.cfg.style.face_index   = 0;
+            pp_font_reset_to_builtin();
+            strncpy(s_app.banner_msg,
+                    "外置字体加载失败，已自动回退内置字体",
+                    sizeof(s_app.banner_msg) - 1);
         }
     }
     // 冷启动仅挂载 4KB 内置词典，外置 /sdcard/Dicts 的 StarDict 稀疏索引推迟至首次长按查词时按需构建。

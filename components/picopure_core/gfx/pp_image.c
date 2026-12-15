@@ -74,6 +74,11 @@ static void *pp_stbi_realloc(void *p, size_t n) {
 #define STBI_REALLOC(p, newsz) pp_stbi_realloc(p, newsz)
 #define STBI_FREE(p)          pp_stbi_free(p)
 #define STBI_NO_STDIO
+// 禁用 stb_image 内置 GIF 解码器：stbi__gif_load 在栈上分配约 35KB stbi__gif 结构体，
+// -O2 下内联进 stbi__load_main 会立即撑爆 ESP32-S3 的 32KB 主任务栈导致解码任意 PNG/渐进 JPEG 即刻重启！
+// Disable stb_image GIF decoder: stbi__gif_load allocates a ~35KB stbi__gif struct on stack which
+// inlines into stbi__load_main under -O2 and overflows ESP32-S3's 32KB main stack on ANY PNG/JPEG!
+#define STBI_NO_GIF
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
 #define STBI_NO_PSD
@@ -613,14 +618,37 @@ static void stream_dither_finish(stream_dither_t *sd) {
     sd->heap_err = false;
 }
 
+// 支持有界文件切片 [base_off, slice_end) 或整文件缓冲流读（供 EPUB/CBZ 无压缩图片零拷贝直解）。
+// Bounded file-slice buffered reader [base_off, slice_end) for zero-copy streaming from files or ZIP entries.
 typedef struct {
     FILE    *f;
     uint8_t *buf;
     size_t   cap;
     size_t   pos;
     size_t   len;
+    uint64_t base_off;
+    uint64_t slice_end;
+    uint64_t file_pos;
     bool     eof;
 } file_stream_t;
+
+static void file_stream_init(file_stream_t *fs, FILE *f, uint8_t *buf, size_t cap,
+                             uint64_t base_off, uint64_t slice_len) {
+    memset(fs, 0, sizeof(*fs));
+    fs->f         = f;
+    fs->buf       = buf;
+    fs->cap       = cap;
+    fs->base_off  = base_off;
+    fs->slice_end = base_off + slice_len;
+    fs->file_pos  = base_off;
+    if (f && base_off <= (uint64_t)LONG_MAX) {
+        if (fseek(f, (long)base_off, SEEK_SET) != 0) {
+            fs->eof = true;
+        }
+    } else {
+        fs->eof = true;
+    }
+}
 
 static size_t file_stream_read(file_stream_t *fs, uint8_t *dst, size_t nbyte) {
     if (!fs || !fs->f || nbyte == 0U) return 0U;
@@ -634,16 +662,26 @@ static size_t file_stream_read(file_stream_t *fs, uint8_t *dst, size_t nbyte) {
             done += take;
             continue;
         }
+        if (fs->file_pos >= fs->slice_end) {
+            fs->eof = true;
+            break;
+        }
+        uint64_t slice_rem = fs->slice_end - fs->file_pos;
         size_t rem = nbyte - done;
+        if ((uint64_t)rem > slice_rem) rem = (size_t)slice_rem;
         if (!dst && rem >= fs->cap) {
-            long cur = ftell(fs->f);
-            if (cur >= 0 && fseek(fs->f, (long)rem, SEEK_CUR) == 0) {
+            uint64_t next_pos = fs->file_pos + (uint64_t)rem;
+            if (next_pos <= (uint64_t)LONG_MAX && fseek(fs->f, (long)next_pos, SEEK_SET) == 0) {
+                fs->file_pos = next_pos;
                 done += rem;
+                if (fs->file_pos >= fs->slice_end) fs->eof = true;
                 break;
             }
         }
+        size_t to_rd = ((uint64_t)fs->cap < slice_rem) ? fs->cap : (size_t)slice_rem;
         fs->pos = 0U;
-        fs->len = fread(fs->buf, 1, fs->cap, fs->f);
+        fs->len = fread(fs->buf, 1, to_rd, fs->f);
+        fs->file_pos += (uint64_t)fs->len;
         if (fs->len == 0U) {
             fs->eof = true;
             break;
@@ -663,11 +701,18 @@ static void stbi_fs_skip(void *user, int n) {
     if (n > 0) {
         (void)file_stream_read(fs, NULL, (size_t)n);
     } else {
-        long back = (long)(fs->len - fs->pos) - (long)n;
-        fs->pos = 0U;
-        fs->len = 0U;
-        fs->eof = false;
-        (void)fseek(fs->f, -back, SEEK_CUR);
+        uint64_t logical_pos = fs->file_pos - (uint64_t)(fs->len - fs->pos);
+        uint64_t step_back   = (uint64_t)(-(int64_t)n);
+        uint64_t target      = (logical_pos > fs->base_off + step_back)
+            ? (logical_pos - step_back)
+            : fs->base_off;
+        fs->pos      = 0U;
+        fs->len      = 0U;
+        fs->eof      = false;
+        fs->file_pos = target;
+        if (target <= (uint64_t)LONG_MAX) {
+            (void)fseek(fs->f, (long)target, SEEK_SET);
+        }
     }
 }
 
@@ -675,7 +720,48 @@ static int stbi_fs_eof(void *user) {
     file_stream_t *fs = (file_stream_t *)user;
     if (!fs || !fs->f) return 1;
     if (fs->pos < fs->len) return 0;
-    return (fs->eof || feof(fs->f)) ? 1 : 0;
+    return (fs->eof || fs->file_pos >= fs->slice_end || feof(fs->f)) ? 1 : 0;
+}
+
+// 统一流式图片数据源：无缝支持内存缓冲或已打开文件的有界切片，供 PNG / BMP 流式解码复用。
+// Unified image source supporting either an in-memory buffer or a bounded FILE* slice for PNG/BMP streaming.
+typedef struct {
+    FILE          *f;
+    uint64_t       base_off;
+    const uint8_t *mem;
+    uint64_t       size;
+    uint64_t       pos;
+} img_src_t;
+
+static bool img_src_seek(img_src_t *s, uint64_t off) {
+    if (!s || off > s->size) return false;
+    if (s->f) {
+        uint64_t abs_off = s->base_off + off;
+        if (abs_off > (uint64_t)LONG_MAX || fseek(s->f, (long)abs_off, SEEK_SET) != 0) {
+            return false;
+        }
+    }
+    s->pos = off;
+    return true;
+}
+
+static bool img_src_skip(img_src_t *s, uint64_t delta) {
+    if (!s || delta > s->size - s->pos) return false;
+    return img_src_seek(s, s->pos + delta);
+}
+
+static size_t img_src_read(img_src_t *s, uint8_t *dst, size_t n) {
+    if (!s || !dst || n == 0U || s->pos >= s->size) return 0U;
+    uint64_t rem = s->size - s->pos;
+    if ((uint64_t)n > rem) n = (size_t)rem;
+    if (s->f) {
+        size_t got = fread(dst, 1, n, s->f);
+        s->pos += (uint64_t)got;
+        return got;
+    }
+    memcpy(dst, s->mem + s->pos, n);
+    s->pos += (uint64_t)n;
+    return n;
 }
 
 typedef struct {
@@ -902,16 +988,14 @@ static uint8_t extract_masked_u8(uint32_t px, uint32_t mask) {
     return (uint8_t)(((uint64_t)v * 255ULL + (uint64_t)(m >> 1)) / (uint64_t)m);
 }
 
-static bool decode_bmp_file_stream_4bpp(FILE *f, uint16_t max_w, uint16_t max_h,
-                                        bool binary_halftone_only, bool cover_crop,
-                                        pp_decoded_image_t *out_img) {
-    if (fseek(f, 0, SEEK_END) != 0) return false;
-    long fsz_l = ftell(f);
-    if (fsz_l < 54L) return false;
-    const uint64_t fsz = (uint64_t)fsz_l;
-    if (fseek(f, 0, SEEK_SET) != 0) return false;
+static bool decode_bmp_stream_4bpp(img_src_t *src, uint16_t max_w, uint16_t max_h,
+                                   bool binary_halftone_only, bool cover_crop,
+                                   pp_decoded_image_t *out_img) {
+    if (!src || src->size < 54ULL) return false;
+    const uint64_t fsz = src->size;
+    if (!img_src_seek(src, 0ULL)) return false;
     uint8_t hdr[54];
-    if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) return false;
+    if (img_src_read(src, hdr, sizeof(hdr)) != sizeof(hdr)) return false;
     if (hdr[0] != 'B' || hdr[1] != 'M') return false;
 
     const uint32_t pixel_off   = rd_le32(hdr + 10);
@@ -948,15 +1032,15 @@ static bool decode_bmp_file_stream_4bpp(FILE *f, uint16_t max_w, uint16_t max_h,
     if (bpp <= 8U) {
         uint32_t n_pal = clr_used ? clr_used : (1U << bpp);
         if (n_pal > 256U) n_pal = 256U;
-        if (fseek(f, (long)(14U + dib_size), SEEK_SET) != 0) return false;
+        if (!img_src_seek(src, 14ULL + (uint64_t)dib_size)) return false;
         for (uint32_t i = 0; i < n_pal; ++i) {
             uint8_t bgra[4];
-            if (fread(bgra, 1, 4, f) != 4U) return false;
+            if (img_src_read(src, bgra, 4U) != 4U) return false;
             pal_gray[i] = (uint8_t)((77U * bgra[2] + 150U * bgra[1] + 29U * bgra[0]) >> 8);
         }
     } else if (compression == 3U) {
         uint8_t masks[12];
-        if (fseek(f, 54L, SEEK_SET) != 0 || fread(masks, 1, sizeof(masks), f) != sizeof(masks)) {
+        if (!img_src_seek(src, 54ULL) || img_src_read(src, masks, sizeof(masks)) != sizeof(masks)) {
             return false;
         }
         rmask = rd_le32(masks + 0);
@@ -1004,8 +1088,8 @@ static bool decode_bmp_file_stream_4bpp(FILE *f, uint16_t max_w, uint16_t max_h,
         if ((int)sy != last_sy) {
             uint32_t file_row = top_down ? sy : ((uint32_t)(src_h - 1U) - sy);
             uint64_t pos = (uint64_t)pixel_off + (uint64_t)file_row * (uint64_t)row_bytes;
-            if (pos > (uint64_t)LONG_MAX || pos + (uint64_t)row_bytes > fsz ||
-                fseek(f, (long)pos, SEEK_SET) != 0 || fread(row_buf, 1, row_bytes, f) != row_bytes) {
+            if (pos + (uint64_t)row_bytes > fsz ||
+                !img_src_seek(src, pos) || img_src_read(src, row_buf, row_bytes) != row_bytes) {
                 ok = false;
                 break;
             }
@@ -1264,21 +1348,21 @@ static bool png_row_stream_push(png_row_stream_t *prs, const uint8_t *data, size
 }
 
 typedef struct {
-    FILE    *f;
-    uint32_t idat_rem;
-    bool     eof;
+    img_src_t *src;
+    uint32_t   idat_rem;
+    bool       eof;
 } png_idat_reader_t;
 
 static bool png_idat_advance_next(png_idat_reader_t *ir) {
     if (ir->eof) return false;
     // 跳过当前 IDAT 末尾 4 字节 CRC，再探测下一块是否仍为 IDAT。
     // Skip the 4-byte CRC of the finished IDAT chunk and check whether another IDAT follows.
-    if (fseek(ir->f, 4L, SEEK_CUR) != 0) {
+    if (!img_src_skip(ir->src, 4ULL)) {
         ir->eof = true;
         return false;
     }
     uint8_t ch[8];
-    if (fread(ch, 1, 8, ir->f) != 8U || memcmp(ch + 4, "IDAT", 4) != 0) {
+    if (img_src_read(ir->src, ch, 8U) != 8U || memcmp(ch + 4, "IDAT", 4) != 0) {
         ir->eof = true;
         return false;
     }
@@ -1294,7 +1378,7 @@ static size_t png_idat_read(png_idat_reader_t *ir, uint8_t *dst, size_t cap) {
         }
         size_t want = cap - got;
         if (want > ir->idat_rem) want = ir->idat_rem;
-        size_t n = fread(dst + got, 1, want, ir->f);
+        size_t n = img_src_read(ir->src, dst + got, want);
         if (n == 0U) {
             ir->eof = true;
             break;
@@ -1308,23 +1392,23 @@ static size_t png_idat_read(png_idat_reader_t *ir, uint8_t *dst, size_t cap) {
     return got;
 }
 
-static bool decode_png_file_stream_4bpp(FILE *f, uint16_t max_w, uint16_t max_h,
-                                        bool binary_halftone_only, bool cover_crop,
-                                        pp_decoded_image_t *out_img) {
-    if (fseek(f, 0, SEEK_END) != 0) return false;
-    long fsz_l = ftell(f);
-    if (fsz_l < 33L) return false;
-    const uint64_t fsz = (uint64_t)fsz_l;
-    if (fseek(f, 0, SEEK_SET) != 0) return false;
+static bool decode_png_stream_4bpp(img_src_t *src, uint16_t max_w, uint16_t max_h,
+                                   bool binary_halftone_only, bool cover_crop,
+                                   pp_decoded_image_t *out_img) {
+    if (!src || src->size < 33ULL) return false;
+    const uint64_t fsz = src->size;
+    if (!img_src_seek(src, 0ULL)) return false;
     uint8_t sig[8];
-    if (fread(sig, 1, 8, f) != 8U || memcmp(sig, "\x89PNG\r\n\x1a\n", 8) != 0) {
+    if (img_src_read(src, sig, 8U) != 8U || memcmp(sig, "\x89PNG\r\n\x1a\n", 8) != 0) {
         return false;
     }
 
-    png_row_stream_t prs;
-    memset(&prs, 0, sizeof(prs));
-    memset(prs.pal_alpha, 0xFF, sizeof(prs.pal_alpha));
-    prs.need_filter = true;
+    // 在 PSRAM 分配 png_row_stream_t（含调色板与抖动状态）以保持调用栈 <512B。
+    // Allocate png_row_stream_t in PSRAM instead of stack to keep stack frames well under 512 bytes.
+    png_row_stream_t *prs = (png_row_stream_t *)hal_psram_alloc(sizeof(png_row_stream_t));
+    if (!prs) return false;
+    memset(prs->pal_alpha, 0xFF, sizeof(prs->pal_alpha));
+    prs->need_filter = true;
 
     bool got_ihdr = false;
     bool got_idat = false;
@@ -1333,24 +1417,27 @@ static bool decode_png_file_stream_4bpp(FILE *f, uint16_t max_w, uint16_t max_h,
 
     for (int chunk_guard = 0; chunk_guard < 512; ++chunk_guard) {
         uint8_t ch[8];
-        if (fread(ch, 1, 8, f) != 8U) return false;
+        if (img_src_read(src, ch, 8U) != 8U) { hal_psram_free(prs); return false; }
         uint32_t clen = rd_be32(ch);
-        long cur_pos_l = ftell(f);
-        if (cur_pos_l < 0L || (uint64_t)clen > 16ULL * 1024ULL * 1024ULL ||
-            (uint64_t)cur_pos_l + (uint64_t)clen + 4ULL > fsz ||
-            (uint64_t)clen + 4ULL > (uint64_t)LONG_MAX) {
+        if ((uint64_t)clen > 16ULL * 1024ULL * 1024ULL ||
+            src->pos + (uint64_t)clen + 4ULL > fsz) {
+            hal_psram_free(prs);
             return false;
         }
         if (memcmp(ch + 4, "IHDR", 4) == 0) {
-            if (clen != 13U) return false;
+            if (clen != 13U) { hal_psram_free(prs); return false; }
             uint8_t ih[13];
-            if (fread(ih, 1, 13, f) != 13U || fseek(f, 4L, SEEK_CUR) != 0) return false;
+            if (img_src_read(src, ih, 13U) != 13U || !img_src_skip(src, 4ULL)) {
+                hal_psram_free(prs);
+                return false;
+            }
             uint32_t w = rd_be32(ih + 0);
             uint32_t h = rd_be32(ih + 4);
             uint8_t bd = ih[8], ct = ih[9], comp = ih[10], filt = ih[11], interlace = ih[12];
             // 仅流式解码非交错 PNG；Adam7 交错图回退 stb_image。
             // Stream non-interlaced PNGs; Adam7 interlaced PNGs fall back to stb_image.
             if (w == 0U || h == 0U || w > 8192U || h > 8192U || comp != 0U || filt != 0U || interlace != 0U) {
+                hal_psram_free(prs);
                 return false;
             }
             if (ct == 0U && (bd == 1U || bd == 2U || bd == 4U || bd == 8U || bd == 16U)) channels = 1U;
@@ -1358,95 +1445,108 @@ static bool decode_png_file_stream_4bpp(FILE *f, uint16_t max_w, uint16_t max_h,
             else if (ct == 3U && (bd == 1U || bd == 2U || bd == 4U || bd == 8U)) channels = 1U;
             else if (ct == 4U && (bd == 8U || bd == 16U)) channels = 2U;
             else if (ct == 6U && (bd == 8U || bd == 16U)) channels = 4U;
-            else return false;
-            prs.src_w      = (uint16_t)w;
-            prs.src_h      = (uint16_t)h;
-            prs.bit_depth  = bd;
-            prs.color_type = ct;
-            got_ihdr       = true;
+            else { hal_psram_free(prs); return false; }
+            prs->src_w      = (uint16_t)w;
+            prs->src_h      = (uint16_t)h;
+            prs->bit_depth  = bd;
+            prs->color_type = ct;
+            got_ihdr        = true;
         } else if (memcmp(ch + 4, "PLTE", 4) == 0) {
-            if (!got_ihdr || clen == 0U || (clen % 3U) != 0U || clen > 768U) return false;
-            uint8_t plte[768];
-            if (fread(plte, 1, clen, f) != clen || fseek(f, 4L, SEEK_CUR) != 0) return false;
-            prs.pal_len = (uint16_t)(clen / 3U);
-            for (uint16_t i = 0; i < prs.pal_len; ++i) {
-                const uint8_t *rgb = &plte[i * 3U];
-                prs.pal_gray[i] = (uint8_t)((77U * rgb[0] + 150U * rgb[1] + 29U * rgb[2]) >> 8);
+            if (!got_ihdr || clen == 0U || (clen % 3U) != 0U || clen > 768U) {
+                hal_psram_free(prs);
+                return false;
             }
+            prs->pal_len = (uint16_t)(clen / 3U);
+            for (uint16_t i = 0; i < prs->pal_len; ++i) {
+                uint8_t rgb[3];
+                if (img_src_read(src, rgb, 3U) != 3U) { hal_psram_free(prs); return false; }
+                prs->pal_gray[i] = (uint8_t)((77U * rgb[0] + 150U * rgb[1] + 29U * rgb[2]) >> 8);
+            }
+            if (!img_src_skip(src, 4ULL)) { hal_psram_free(prs); return false; }
         } else if (memcmp(ch + 4, "tRNS", 4) == 0) {
             if (!got_ihdr || clen > 256U) {
-                if (fseek(f, (long)clen + 4L, SEEK_CUR) != 0) return false;
+                if (!img_src_skip(src, (uint64_t)clen + 4ULL)) { hal_psram_free(prs); return false; }
             } else {
                 uint8_t trns[256];
-                if (clen > 0U && fread(trns, 1, clen, f) != clen) return false;
-                if (fseek(f, 4L, SEEK_CUR) != 0) return false;
-                if (prs.color_type == 3U) {
-                    for (uint32_t i = 0; i < clen && i < 256U; ++i) prs.pal_alpha[i] = trns[i];
-                } else if (prs.color_type == 0U && clen >= 2U) {
-                    prs.has_trns_key = true;
-                    prs.trns_r = (uint16_t)(((uint16_t)trns[0] << 8) | trns[1]);
-                } else if (prs.color_type == 2U && clen >= 6U) {
-                    prs.has_trns_key = true;
-                    prs.trns_r = (uint16_t)(((uint16_t)trns[0] << 8) | trns[1]);
-                    prs.trns_g = (uint16_t)(((uint16_t)trns[2] << 8) | trns[3]);
-                    prs.trns_b = (uint16_t)(((uint16_t)trns[4] << 8) | trns[5]);
+                if (clen > 0U && img_src_read(src, trns, clen) != clen) { hal_psram_free(prs); return false; }
+                if (!img_src_skip(src, 4ULL)) { hal_psram_free(prs); return false; }
+                if (prs->color_type == 3U) {
+                    for (uint32_t i = 0; i < clen && i < 256U; ++i) prs->pal_alpha[i] = trns[i];
+                } else if (prs->color_type == 0U && clen >= 2U) {
+                    prs->has_trns_key = true;
+                    prs->trns_r = (uint16_t)(((uint16_t)trns[0] << 8) | trns[1]);
+                } else if (prs->color_type == 2U && clen >= 6U) {
+                    prs->has_trns_key = true;
+                    prs->trns_r = (uint16_t)(((uint16_t)trns[0] << 8) | trns[1]);
+                    prs->trns_g = (uint16_t)(((uint16_t)trns[2] << 8) | trns[3]);
+                    prs->trns_b = (uint16_t)(((uint16_t)trns[4] << 8) | trns[5]);
                 }
             }
         } else if (memcmp(ch + 4, "IDAT", 4) == 0) {
-            if (!got_ihdr) return false;
+            if (!got_ihdr) { hal_psram_free(prs); return false; }
             first_idat_len = clen;
             got_idat = true;
             break;
         } else if (memcmp(ch + 4, "IEND", 4) == 0) {
+            hal_psram_free(prs);
             return false;
         } else {
-            if (fseek(f, (long)clen + 4L, SEEK_CUR) != 0) return false;
+            if (!img_src_skip(src, (uint64_t)clen + 4ULL)) { hal_psram_free(prs); return false; }
         }
     }
-    if (!got_ihdr || !got_idat) return false;
-    if (prs.color_type == 3U && prs.pal_len == 0U) return false;
+    if (!got_ihdr || !got_idat || (prs->color_type == 3U && prs->pal_len == 0U)) {
+        hal_psram_free(prs);
+        return false;
+    }
 
-    const uint64_t row_bytes_64 = ((uint64_t)prs.src_w * (uint64_t)channels * (uint64_t)prs.bit_depth + 7ULL) / 8ULL;
-    if (row_bytes_64 == 0ULL || row_bytes_64 > 65536ULL) return false;
-    prs.row_bytes  = (size_t)row_bytes_64;
-    prs.bpp_filter = (uint8_t)(((uint32_t)channels * prs.bit_depth + 7U) / 8U);
-    if (prs.bpp_filter < 1U) prs.bpp_filter = 1U;
+    const uint64_t row_bytes_64 = ((uint64_t)prs->src_w * (uint64_t)channels * (uint64_t)prs->bit_depth + 7ULL) / 8ULL;
+    if (row_bytes_64 == 0ULL || row_bytes_64 > 65536ULL) {
+        hal_psram_free(prs);
+        return false;
+    }
+    prs->row_bytes  = (size_t)row_bytes_64;
+    prs->bpp_filter = (uint8_t)(((uint32_t)channels * prs->bit_depth + 7U) / 8U);
+    if (prs->bpp_filter < 1U) prs->bpp_filter = 1U;
 
     uint16_t dst_w = 0, dst_h = 0;
     if (cover_crop) {
         dst_w = max_w;
         dst_h = max_h;
     } else {
-        compute_aspect_fit(prs.src_w, prs.src_h, max_w, max_h, &dst_w, &dst_h);
+        compute_aspect_fit(prs->src_w, prs->src_h, max_w, max_h, &dst_w, &dst_h);
     }
     clamp_fit_arena(&dst_w, &dst_h, s_img_cap);
     const uint16_t stride = (uint16_t)((dst_w + 1U) / 2U);
-    if ((size_t)stride * dst_h > s_img_cap) return false;
-
-    prs.dst_w  = dst_w;
-    prs.dst_h  = dst_h;
-    prs.crop_x = 0;
-    prs.crop_y = 0;
-    prs.crop_w = prs.src_w;
-    prs.crop_h = prs.src_h;
-    if (cover_crop) {
-        compute_aspect_cover_crop(prs.src_w, prs.src_h, dst_w, dst_h,
-                                  &prs.crop_x, &prs.crop_y, &prs.crop_w, &prs.crop_h);
-    }
-
-    prs.prev_row  = (uint8_t *)hal_psram_alloc(prs.row_bytes);
-    prs.cur_row   = (uint8_t *)hal_psram_alloc(prs.row_bytes);
-    prs.line_gray = (uint8_t *)hal_psram_alloc(dst_w);
-    if (!prs.prev_row || !prs.cur_row || !prs.line_gray) {
-        hal_psram_free(prs.prev_row);
-        hal_psram_free(prs.cur_row);
-        hal_psram_free(prs.line_gray);
+    if ((size_t)stride * dst_h > s_img_cap) {
+        hal_psram_free(prs);
         return false;
     }
 
-    stream_dither_init(&prs.dither, dst_w, dst_h, binary_halftone_only, s_img_arena);
+    prs->dst_w  = dst_w;
+    prs->dst_h  = dst_h;
+    prs->crop_x = 0;
+    prs->crop_y = 0;
+    prs->crop_w = prs->src_w;
+    prs->crop_h = prs->src_h;
+    if (cover_crop) {
+        compute_aspect_cover_crop(prs->src_w, prs->src_h, dst_w, dst_h,
+                                  &prs->crop_x, &prs->crop_y, &prs->crop_w, &prs->crop_h);
+    }
 
-    png_idat_reader_t ir = { .f = f, .idat_rem = first_idat_len, .eof = false };
+    prs->prev_row  = (uint8_t *)hal_psram_alloc(prs->row_bytes);
+    prs->cur_row   = (uint8_t *)hal_psram_alloc(prs->row_bytes);
+    prs->line_gray = (uint8_t *)hal_psram_alloc(dst_w);
+    if (!prs->prev_row || !prs->cur_row || !prs->line_gray) {
+        hal_psram_free(prs->prev_row);
+        hal_psram_free(prs->cur_row);
+        hal_psram_free(prs->line_gray);
+        hal_psram_free(prs);
+        return false;
+    }
+
+    stream_dither_init(&prs->dither, dst_w, dst_h, binary_halftone_only, s_img_arena);
+
+    png_idat_reader_t ir = { .src = src, .idat_rem = first_idat_len, .eof = false };
     bool ok = false;
 
 #ifdef ESP_PLATFORM
@@ -1471,17 +1571,17 @@ static bool decode_png_file_stream_4bpp(FILE *f, uint16_t max_w, uint16_t max_h,
                                                 out_ring, out_ring + out_pos, &out_bytes, flags);
             in_pos += in_bytes;
             if (out_bytes > 0U) {
-                if (!png_row_stream_push(&prs, out_ring + out_pos, out_bytes)) {
+                if (!png_row_stream_push(prs, out_ring + out_pos, out_bytes)) {
                     break;
                 }
                 out_pos = (out_pos + out_bytes) & (TINFL_LZ_DICT_SIZE - 1U);
-                if (prs.next_dy >= prs.dst_h) {
+                if (prs->next_dy >= prs->dst_h) {
                     ok = true;
                     break;
                 }
             }
             if (st == TINFL_STATUS_DONE) {
-                ok = (prs.next_dy >= prs.dst_h);
+                ok = (prs->next_dy >= prs->dst_h);
                 break;
             }
             if (st < 0 || (st == TINFL_STATUS_NEEDS_MORE_INPUT && ir.eof && in_pos >= in_avail)) {
@@ -1516,18 +1616,23 @@ static bool decode_png_file_stream_4bpp(FILE *f, uint16_t max_w, uint16_t max_h,
             comp_len += n;
         }
         if (comp_len > 0U) {
+            uint64_t expect64 = ((uint64_t)prs->row_bytes + 1ULL) * (uint64_t)prs->src_h + 64ULL;
+            int guess_sz = (expect64 < (uint64_t)INT_MAX) ? (int)expect64 : 16384;
             int raw_len = 0;
-            char *raw = stbi_zlib_decode_malloc((const char *)comp_buf, (int)comp_len, &raw_len);
+            char *raw = stbi_zlib_decode_malloc_guesssize((const char *)comp_buf, (int)comp_len,
+                                                          guess_sz, &raw_len);
+            hal_psram_free(comp_buf);
+            comp_buf = NULL;
             if (raw && raw_len > 0) {
                 const uint8_t *p = (const uint8_t *)raw;
                 size_t rem = (size_t)raw_len;
-                while (rem > 0U && !prs.error && prs.next_dy < prs.dst_h) {
+                while (rem > 0U && !prs->error && prs->next_dy < prs->dst_h) {
                     size_t chunk = rem > 4096U ? 4096U : rem;
-                    if (!png_row_stream_push(&prs, p, chunk)) break;
+                    if (!png_row_stream_push(prs, p, chunk)) break;
                     p   += chunk;
                     rem -= chunk;
                 }
-                ok = (!prs.error && prs.next_dy >= prs.dst_h);
+                ok = (!prs->error && prs->next_dy >= prs->dst_h);
             }
             if (raw) stbi_image_free(raw);
         }
@@ -1535,10 +1640,11 @@ static bool decode_png_file_stream_4bpp(FILE *f, uint16_t max_w, uint16_t max_h,
     }
 #endif
 
-    stream_dither_finish(&prs.dither);
-    hal_psram_free(prs.prev_row);
-    hal_psram_free(prs.cur_row);
-    hal_psram_free(prs.line_gray);
+    stream_dither_finish(&prs->dither);
+    hal_psram_free(prs->prev_row);
+    hal_psram_free(prs->cur_row);
+    hal_psram_free(prs->line_gray);
+    hal_psram_free(prs);
     if (!ok) return false;
 
     out_img->width           = dst_w;
@@ -1607,15 +1713,20 @@ static bool stream_dither_stbi_pixels(const stbi_uc *pix, int sw, int sh, int re
     return true;
 }
 
-static bool decode_stbi_file_fallback_4bpp(FILE *f, bool is_jpeg,
+static bool decode_stbi_file_fallback_4bpp(FILE *f, uint64_t slice_off, size_t slice_len,
+                                           bool is_jpeg,
                                            uint16_t max_w, uint16_t max_h,
                                            bool binary_halftone_only, bool cover_crop,
                                            pp_decoded_image_t *out_img) {
-    if (fseek(f, 0, SEEK_SET) != 0) return false;
     uint8_t *fbuf = (uint8_t *)hal_psram_alloc(2048U);
     if (!fbuf) return false;
 
-    file_stream_t fs = { .f = f, .buf = fbuf, .cap = 2048U, .pos = 0U, .len = 0U, .eof = false };
+    file_stream_t fs;
+    file_stream_init(&fs, f, fbuf, 2048U, slice_off, (uint64_t)slice_len);
+    if (fs.eof) {
+        hal_psram_free(fbuf);
+        return false;
+    }
     stbi_io_callbacks cbs = {
         .read = stbi_fs_read,
         .skip = stbi_fs_skip,
@@ -1649,9 +1760,27 @@ static bool decode_image_to_4bpp_impl(const uint8_t *encoded, size_t encoded_len
     uint8_t *gray_buf = NULL;
     bool decoded_ok = false;
     const bool is_jpeg = (encoded[0] == 0xFFU && encoded[1] == 0xD8U);
+    const bool is_png  = (encoded_len >= 24U && memcmp(encoded, "\x89PNG\r\n\x1a\n", 8) == 0);
+    const bool is_bmp  = (encoded_len >= 54U && encoded[0] == 'B' && encoded[1] == 'M');
 
-    // 优先使用 tjpgd 的 1/1、1/2、1/4、1/8 硬件式 DCT 缩放解码基线 JPEG（8KB 工作池杜绝 JDR_MEM1）。
-    // Fast path: baseline JPEG via tjpgd with 1/1..1/8 DCT downscaling and an 8KB workspace.
+    // 优先对非交错 PNG / BMP 走 ~32-64KB 流式低内存解码直写 4bpp 静态池，避免大插图触发 MB 级峰值分配。
+    // Prefer low-RAM (~32-64KB) streaming decoders for PNG/BMP before falling back to stb_image.
+    if (is_png) {
+        img_src_t src = { .f = NULL, .base_off = 0ULL, .mem = encoded, .size = (uint64_t)encoded_len, .pos = 0ULL };
+        if (decode_png_stream_4bpp(&src, max_w, max_h, binary_halftone_only, cover_crop, out_img)) {
+            return true;
+        }
+    } else if (is_bmp) {
+        img_src_t src = { .f = NULL, .base_off = 0ULL, .mem = encoded, .size = (uint64_t)encoded_len, .pos = 0ULL };
+        if (decode_bmp_stream_4bpp(&src, max_w, max_h, binary_halftone_only, cover_crop, out_img)) {
+            return true;
+        }
+    }
+
+    // 优先使用 tjpgd 的 1/1、1/2、1/4、1/8 硬件式 DCT 缩放解码基线 JPEG：
+    // 目标帧 <=192KB 时可做整帧直方图拉伸，大图直接走 ~28KB 流式带状解码以免挤压 8MB PSRAM 余量。
+    // Fast path: baseline JPEG via tjpgd. Use full-frame histogram stretch only when <=192KB;
+    // larger frames stream directly through the ~28KB banded decoder to preserve 8MB PSRAM headroom.
     if (is_jpeg) {
         const size_t work_sz = 8192U;
         uint8_t *work = (uint8_t *)hal_psram_alloc(work_sz);
@@ -1670,49 +1799,51 @@ static bool decode_image_to_4bpp_impl(const uint8_t *encoded, size_t encoded_len
                 }
                 clamp_fit_arena(&dst_w, &dst_h, s_img_cap);
 
-                uint16_t full_cx = 0, full_cy = 0, full_cw = jd.width, full_ch = jd.height;
-                if (cover_crop) {
-                    compute_aspect_cover_crop(jd.width, jd.height, dst_w, dst_h,
-                                              &full_cx, &full_cy, &full_cw, &full_ch);
-                }
-                uint8_t scale = 0;
-                while (scale < 3 && (full_cw >> (scale + 1)) >= dst_w &&
-                       (full_ch >> (scale + 1)) >= dst_h) {
-                    scale++;
-                }
-                uint16_t scaled_w = (uint16_t)(jd.width >> scale);
-                uint16_t scaled_h = (uint16_t)(jd.height >> scale);
-                if (scaled_w < 1) scaled_w = 1;
-                if (scaled_h < 1) scaled_h = 1;
+                if ((size_t)dst_w * (size_t)dst_h <= 192U * 1024U) {
+                    uint16_t full_cx = 0, full_cy = 0, full_cw = jd.width, full_ch = jd.height;
+                    if (cover_crop) {
+                        compute_aspect_cover_crop(jd.width, jd.height, dst_w, dst_h,
+                                                  &full_cx, &full_cy, &full_cw, &full_ch);
+                    }
+                    uint8_t scale = 0;
+                    while (scale < 3 && (full_cw >> (scale + 1)) >= dst_w &&
+                           (full_ch >> (scale + 1)) >= dst_h) {
+                        scale++;
+                    }
+                    uint16_t scaled_w = (uint16_t)(jd.width >> scale);
+                    uint16_t scaled_h = (uint16_t)(jd.height >> scale);
+                    if (scaled_w < 1) scaled_w = 1;
+                    if (scaled_h < 1) scaled_h = 1;
 
-                ctx.dst_w = dst_w;
-                ctx.dst_h = dst_h;
-                if (cover_crop) {
-                    compute_aspect_cover_crop(scaled_w, scaled_h, dst_w, dst_h,
-                                              &ctx.crop_x, &ctx.crop_y, &ctx.crop_w, &ctx.crop_h);
-                } else {
-                    ctx.crop_x = 0;
-                    ctx.crop_y = 0;
-                    ctx.crop_w = scaled_w;
-                    ctx.crop_h = scaled_h;
-                }
-
-                gray_buf = (uint8_t *)hal_psram_alloc((size_t)dst_w * dst_h);
-                if (gray_buf) {
-                    memset(gray_buf, 0xFF, (size_t)dst_w * dst_h);
-                    ctx.gray_dst = gray_buf;
-                    if (jd_decomp(&jd, tjpgd_out_func, scale) == JDR_OK) {
-                        decoded_ok = true;
+                    ctx.dst_w = dst_w;
+                    ctx.dst_h = dst_h;
+                    if (cover_crop) {
+                        compute_aspect_cover_crop(scaled_w, scaled_h, dst_w, dst_h,
+                                                  &ctx.crop_x, &ctx.crop_y, &ctx.crop_w, &ctx.crop_h);
                     } else {
-                        hal_psram_free(gray_buf);
-                        gray_buf = NULL;
+                        ctx.crop_x = 0;
+                        ctx.crop_y = 0;
+                        ctx.crop_w = scaled_w;
+                        ctx.crop_h = scaled_h;
+                    }
+
+                    gray_buf = (uint8_t *)hal_psram_alloc((size_t)dst_w * dst_h);
+                    if (gray_buf) {
+                        memset(gray_buf, 0xFF, (size_t)dst_w * dst_h);
+                        ctx.gray_dst = gray_buf;
+                        if (jd_decomp(&jd, tjpgd_out_func, scale) == JDR_OK) {
+                            decoded_ok = true;
+                        } else {
+                            hal_psram_free(gray_buf);
+                            gray_buf = NULL;
+                        }
                     }
                 }
             }
             hal_psram_free(work);
         }
-        // 若 PSRAM 紧张导致 812KB gray_buf 分配失败，改走 ~28KB 流式带状解码直写 4bpp 静态池。
-        // If PSRAM headroom is too tight for an 812KB gray_buf, fall back to ~28KB banded streaming decode.
+        // 大图或 PSRAM 紧张时改走 ~28KB 流式带状解码直写 4bpp 静态池。
+        // For large frames or tight PSRAM headroom, decode via ~28KB banded streaming into the 4bpp arena.
         if (!decoded_ok &&
             decode_jpeg_stream_4bpp(NULL, encoded, encoded_len, max_w, max_h,
                                     binary_halftone_only, cover_crop, out_img)) {
@@ -1814,6 +1945,52 @@ bool pp_image_decode_cover_4bpp(const uint8_t *encoded, size_t encoded_len,
                                      binary_halftone_only, true, out_img);
 }
 
+bool pp_image_decode_file_slice_4bpp(FILE *f, uint64_t offset, size_t len,
+                                     uint16_t max_w, uint16_t max_h,
+                                     bool binary_halftone_only, bool cover_crop,
+                                     pp_decoded_image_t *out_img) {
+    if (!f || len < 16U || len > 16U * 1024U * 1024U || !out_img || !s_img_arena ||
+        s_img_cap < 4096 || max_w == 0 || max_h == 0 ||
+        offset > (uint64_t)LONG_MAX || offset + (uint64_t)len > (uint64_t)LONG_MAX) {
+        return false;
+    }
+    memset(out_img, 0, sizeof(*out_img));
+
+    if (fseek(f, (long)offset, SEEK_SET) != 0) return false;
+    uint8_t magic[16];
+    if (fread(magic, 1, sizeof(magic), f) != sizeof(magic)) return false;
+
+    const bool is_jpeg = (magic[0] == 0xFFU && magic[1] == 0xD8U);
+    const bool is_png  = (memcmp(magic, "\x89PNG\r\n\x1a\n", 8) == 0);
+    const bool is_bmp  = (magic[0] == 'B' && magic[1] == 'M');
+    bool ok = false;
+
+    if (is_jpeg) {
+        uint8_t *fbuf = (uint8_t *)hal_psram_alloc(2048U);
+        if (fbuf) {
+            file_stream_t fs;
+            file_stream_init(&fs, f, fbuf, 2048U, offset, (uint64_t)len);
+            if (!fs.eof) {
+                ok = decode_jpeg_stream_4bpp(&fs, NULL, 0U, max_w, max_h,
+                                             binary_halftone_only, cover_crop, out_img);
+            }
+            hal_psram_free(fbuf);
+        }
+    } else if (is_png) {
+        img_src_t src = { .f = f, .base_off = offset, .mem = NULL, .size = (uint64_t)len, .pos = 0ULL };
+        ok = decode_png_stream_4bpp(&src, max_w, max_h, binary_halftone_only, cover_crop, out_img);
+    } else if (is_bmp) {
+        img_src_t src = { .f = f, .base_off = offset, .mem = NULL, .size = (uint64_t)len, .pos = 0ULL };
+        ok = decode_bmp_stream_4bpp(&src, max_w, max_h, binary_halftone_only, cover_crop, out_img);
+    }
+
+    if (!ok) {
+        ok = decode_stbi_file_fallback_4bpp(f, offset, len, is_jpeg, max_w, max_h,
+                                            binary_halftone_only, cover_crop, out_img);
+    }
+    return ok;
+}
+
 bool pp_image_decode_cover_file_4bpp(const char *file_path,
                                      uint16_t target_w, uint16_t target_h,
                                      bool binary_halftone_only,
@@ -1831,41 +2008,12 @@ bool pp_image_decode_cover_file_4bpp(const char *file_path,
         return false;
     }
     long fsz = ftell(f);
-    if (fsz <= 16L || fsz > 16L * 1024L * 1024L || fseek(f, 0, SEEK_SET) != 0) {
+    if (fsz <= 16L || fsz > 16L * 1024L * 1024L) {
         fclose(f);
         return false;
     }
-    uint8_t magic[16];
-    if (fread(magic, 1, sizeof(magic), f) != sizeof(magic)) {
-        fclose(f);
-        return false;
-    }
-
-    const bool is_jpeg = (magic[0] == 0xFFU && magic[1] == 0xD8U);
-    const bool is_png  = (memcmp(magic, "\x89PNG\r\n\x1a\n", 8) == 0);
-    const bool is_bmp  = (magic[0] == 'B' && magic[1] == 'M');
-    bool ok = false;
-
-    if (is_jpeg) {
-        if (fseek(f, 0, SEEK_SET) == 0) {
-            uint8_t *fbuf = (uint8_t *)hal_psram_alloc(2048U);
-            if (fbuf) {
-                file_stream_t fs = { .f = f, .buf = fbuf, .cap = 2048U, .pos = 0U, .len = 0U, .eof = false };
-                ok = decode_jpeg_stream_4bpp(&fs, NULL, 0U, target_w, target_h,
-                                             binary_halftone_only, true, out_img);
-                hal_psram_free(fbuf);
-            }
-        }
-    } else if (is_png) {
-        ok = decode_png_file_stream_4bpp(f, target_w, target_h, binary_halftone_only, true, out_img);
-    } else if (is_bmp) {
-        ok = decode_bmp_file_stream_4bpp(f, target_w, target_h, binary_halftone_only, true, out_img);
-    }
-
-    if (!ok) {
-        ok = decode_stbi_file_fallback_4bpp(f, is_jpeg, target_w, target_h,
-                                            binary_halftone_only, true, out_img);
-    }
+    bool ok = pp_image_decode_file_slice_4bpp(f, 0ULL, (size_t)fsz, target_w, target_h,
+                                              binary_halftone_only, true, out_img);
     fclose(f);
     return ok;
 }

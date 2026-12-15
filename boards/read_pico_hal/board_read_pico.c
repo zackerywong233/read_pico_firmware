@@ -82,8 +82,9 @@ static esp_pm_lock_handle_t       s_pm_cpu_lock        = NULL;
 static bool                       s_pm_wifi_held       = false;
 static bool                       s_pm_msc_held        = false;
 #endif
-static bool                       s_sd_mounted  = false;
-static portMUX_TYPE               s_sd_stat_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool                       s_sd_mounted       = false;
+static uint64_t                   s_last_cd_check_ms = 0;
+static portMUX_TYPE               s_sd_stat_mux      = portMUX_INITIALIZER_UNLOCKED;
 static bool                       s_panel_cleared_since_boot = false;
 static bool                       s_boot_anim_washed         = false;
 static volatile bool              s_dark_mode   = false;
@@ -157,7 +158,11 @@ static dirty_accum_t s_dirty;
 void *hal_psram_alloc(size_t bytes) {
     if (bytes == 0) bytes = 1;
     void *p = heap_caps_calloc(1, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!p) p = calloc(1, bytes);
+    // 仅允许极小对象（<=4KB）在 PSRAM 紧张时借用片上 SRAM，杜绝大块图片/EPUB 缓冲耗尽内部 DMA/FATFS SRAM 引发重启。
+    // Allow internal SRAM fallback only for tiny <=4KB objects so failed large PSRAM allocations never starve DMA/FATFS/FreeRTOS SRAM.
+    if (!p && bytes <= 4096U) {
+        p = calloc(1, bytes);
+    }
     if (!p) {
         ESP_LOGW(TAG, "hal_psram_alloc(%u) failed (free_psram=%u, largest=%u)",
                  (unsigned)bytes,
@@ -1238,6 +1243,14 @@ const char *hal_assets_root(void) { return "/assets"; }
 const char *hal_state_root(void)  { return "/lfs_state"; }
 const char *hal_sdcard_root(void) { return "/sdcard"; }
 
+static void set_sd_mounted_state(bool mounted) {
+    uint64_t now = mounted ? hal_uptime_ms() : 0ULL;
+    portENTER_CRITICAL(&s_sd_stat_mux);
+    s_sd_mounted       = mounted;
+    s_last_cd_check_ms = now;
+    portEXIT_CRITICAL(&s_sd_stat_mux);
+}
+
 bool hal_storage_mount(const char *mount_point) {
     (void)mount_point;
     if (pp_msc_impl_active()) return false;
@@ -1245,7 +1258,7 @@ bool hal_storage_mount(const char *mount_point) {
     bool sd_present = read_pico_sd_present();
     board_i2c_unlock();
     if (!sd_present) {
-        s_sd_mounted = false;
+        set_sd_mounted_state(false);
         return false;
     }
 
@@ -1261,7 +1274,7 @@ bool hal_storage_mount(const char *mount_point) {
         err = read_pico_sd_get_info(&info);
         board_i2c_unlock();
         if (err == ESP_OK && info.mounted) {
-            s_sd_mounted = true;
+            set_sd_mounted_state(true);
             return true;
         }
     }
@@ -1270,7 +1283,7 @@ bool hal_storage_mount(const char *mount_point) {
     err = read_pico_sd_get_info(&info);
     board_i2c_unlock();
     if (err == ESP_OK && info.mounted) {
-        s_sd_mounted = true;
+        set_sd_mounted_state(true);
         return true;
     }
     if (!info.needs_format) {
@@ -1282,9 +1295,7 @@ bool hal_storage_mount(const char *mount_point) {
                 vTaskDelay(pdMS_TO_TICKS(10));
                 err = read_pico_sd_get_info(&info);
                 if (err == ESP_OK && info.mounted) {
-                    portENTER_CRITICAL(&s_sd_stat_mux);
-                    s_sd_mounted = true;
-                    portEXIT_CRITICAL(&s_sd_stat_mux);
+                    set_sd_mounted_state(true);
                     return true;
                 }
                 if (err != ESP_ERR_NOT_FINISHED) {
@@ -1293,9 +1304,7 @@ bool hal_storage_mount(const char *mount_point) {
             }
         }
     }
-    portENTER_CRITICAL(&s_sd_stat_mux);
-    s_sd_mounted = false;
-    portEXIT_CRITICAL(&s_sd_stat_mux);
+    set_sd_mounted_state(false);
     return false;
 }
 
@@ -1307,14 +1316,11 @@ void hal_storage_unmount(void) {
         if (err != ESP_ERR_NOT_FINISHED) break;
         vTaskDelay(pdMS_TO_TICKS(25));
     }
-    portENTER_CRITICAL(&s_sd_stat_mux);
-    s_sd_mounted = false;
-    portEXIT_CRITICAL(&s_sd_stat_mux);
+    set_sd_mounted_state(false);
 }
 
 bool hal_storage_is_mounted(void) {
     if (pp_msc_impl_active()) return false;
-    static uint64_t s_last_cd_check_ms = 0;
     uint64_t now = hal_uptime_ms();
     portENTER_CRITICAL(&s_sd_stat_mux);
     bool cached_ok = s_sd_mounted && s_last_cd_check_ms != 0 &&
@@ -1357,12 +1363,12 @@ bool hal_usb_msc_start(void) {
             s_pm_msc_held = true;
         }
 #endif
-        s_sd_mounted = false;
+        set_sd_mounted_state(false);
         return true;
     }
     // 启动失败时 pp_msc_impl_start 可能已先卸载本地 FATFS，立即重挂恢复 TF 卡可读态。
     // If MSC start fails after local unmount, immediately remount /sdcard so local reading keeps working.
-    s_sd_mounted = false;
+    set_sd_mounted_state(false);
     (void)hal_storage_mount("/sdcard");
     return false;
 }

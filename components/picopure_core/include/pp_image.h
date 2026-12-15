@@ -18,6 +18,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "pp_canvas.h"
 #include "pp_types.h"
@@ -63,6 +64,14 @@ bool pp_image_decode_cover_4bpp(const uint8_t *encoded, size_t encoded_len,
 bool pp_image_decode_cover_file_4bpp(const char *file_path,
                                      uint16_t target_w, uint16_t target_h,
                                      bool binary_halftone_only,
+                                     pp_decoded_image_t *out_img);
+
+/// 从已打开文件的指定字节区间 [offset, offset + len) 直接流式解码 JPG / PNG / BMP（供 EPUB/CBZ 无压缩条目零缓冲直解）。
+/// Stream-decode a JPG / PNG / BMP directly from a bounded byte slice [offset, offset + len) of an open FILE*
+/// (zero full-file buffer allocation for STORED entries inside large EPUB/CBZ archives).
+bool pp_image_decode_file_slice_4bpp(FILE *f, uint64_t offset, size_t len,
+                                     uint16_t max_w, uint16_t max_h,
+                                     bool binary_halftone_only, bool cover_crop,
                                      pp_decoded_image_t *out_img);
 
 /// 在当前画布上居中/对齐叠加半透明 PNG 图层（用于 /sdcard/Lockscreen 自定义定格休眠签名）。
