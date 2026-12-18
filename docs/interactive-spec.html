@@ -1,0 +1,2921 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>墨简 (PicoPure) — Read Pico 个性化本地中文阅读固件开发文档</title>
+  <style>
+    :root {
+      --bg: #f6f5f1;
+      --paper: #ffffff;
+      --ink: #181818;
+      --ink-secondary: #525252;
+      --ink-muted: #868686;
+      --border: #dcdad3;
+      --border-strong: #222222;
+      --accent-bg: #efede6;
+      --warn-bg: #fdf6ec;
+      --warn-border: #b76e00;
+      --code-bg: #f2f1ec;
+      --radius: 8px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-serif: "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", serif;
+      --font-kai: "Kaiti SC", "STKaiti", "LXGW WenKai", serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.72;
+      font-size: 15px;
+      display: flex;
+      min-height: 100vh;
+    }
+
+    /* 左侧极简目录栏 */
+    aside.sidebar {
+      width: 268px;
+      flex-shrink: 0;
+      background: var(--paper);
+      border-right: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      padding: 28px 20px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .brand {
+      padding-bottom: 18px;
+      border-bottom: 2px solid var(--border-strong);
+      margin-bottom: 18px;
+    }
+    .brand-badge {
+      display: inline-block;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      background: var(--ink);
+      color: var(--paper);
+      padding: 2px 7px;
+      border-radius: 3px;
+      margin-bottom: 6px;
+      letter-spacing: 0.04em;
+    }
+    .brand h1 {
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      line-height: 1.35;
+    }
+    .brand p {
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+      margin-top: 4px;
+    }
+    nav.toc ul { list-style: none; }
+    nav.toc li { margin-bottom: 4px; }
+    nav.toc a {
+      display: block;
+      text-decoration: none;
+      color: var(--ink-secondary);
+      padding: 7px 10px;
+      border-radius: 5px;
+      font-size: 13.5px;
+      transition: background 0.15s, color 0.15s;
+    }
+    nav.toc a:hover, nav.toc a.active {
+      background: var(--accent-bg);
+      color: var(--ink);
+      font-weight: 600;
+    }
+    .md-files-box {
+      margin-top: 20px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+    .md-files-box strong {
+      display: block;
+      color: var(--ink);
+      margin-bottom: 6px;
+    }
+    .md-files-box a {
+      display: block;
+      color: var(--ink-secondary);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      padding: 2px 0;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+    .md-files-box a:hover { color: var(--ink); }
+
+    /* 主内容区 */
+    main.content {
+      flex: 1;
+      max-width: 1080px;
+      padding: 36px 48px 80px;
+      margin: 0 auto;
+    }
+    section.doc-section {
+      background: var(--paper);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 32px 36px;
+      margin-bottom: 28px;
+    }
+    .section-tag {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+    h2 {
+      font-size: 22px;
+      margin: 4px 0 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    h3 {
+      font-size: 16.5px;
+      margin: 22px 0 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    p { margin-bottom: 12px; color: #262626; }
+    ul.clean-list, ol.clean-list {
+      padding-left: 20px;
+      margin-bottom: 14px;
+    }
+    ul.clean-list li, ol.clean-list li { margin-bottom: 6px; }
+
+    /* 指标卡片网格 */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+      margin: 18px 0;
+    }
+    .kpi-card {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      border-radius: 6px;
+      padding: 14px 16px;
+    }
+    .kpi-card .num {
+      font-size: 20px;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      color: var(--ink);
+    }
+    .kpi-card .lbl {
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+      margin-top: 4px;
+    }
+
+    /* 警告框 */
+    .callout {
+      border-left: 4px solid var(--border-strong);
+      background: var(--accent-bg);
+      padding: 13px 16px;
+      border-radius: 0 6px 6px 0;
+      margin: 16px 0;
+      font-size: 13.5px;
+    }
+    .callout.warn {
+      border-left-color: var(--warn-border);
+      background: var(--warn-bg);
+    }
+    .callout strong { display: block; margin-bottom: 4px; }
+
+    /* 表格 */
+    .table-wrap { overflow-x: auto; margin: 14px 0; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 9px 12px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--accent-bg);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    code {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      background: var(--code-bg);
+      padding: 2px 5px;
+      border-radius: 3px;
+    }
+    pre {
+      background: #1e1e1e;
+      color: #e8e6df;
+      padding: 16px 18px;
+      border-radius: 6px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.6;
+      margin: 12px 0;
+    }
+    pre code { background: transparent; padding: 0; color: inherit; }
+
+    /* ==========================================================
+       Read Pico (684x1216 等比缩放 0.5x => 342x608) 交互原型模拟器
+       ========================================================== */
+    .sim-layout {
+      display: grid;
+      grid-template-columns: 392px 1fr;
+      gap: 28px;
+      align-items: start;
+      margin-top: 18px;
+    }
+    .device-shell {
+      width: 390px;
+      background: #e4e2dc;
+      border: 2px solid #2a2a2a;
+      border-radius: 24px;
+      padding: 20px 22px 18px;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.08);
+      position: relative;
+      user-select: none;
+    }
+    /* 机身右侧边框中部实体电源键 */
+    .power-btn-side {
+      position: absolute;
+      right: -13px;
+      top: 50%;
+      transform: translateY(-50%);
+      background: #2b2b2b;
+      color: #fff;
+      border: 1px solid #111;
+      border-left: none;
+      border-radius: 0 6px 6px 0;
+      padding: 14px 4px;
+      writing-mode: vertical-rl;
+      text-orientation: mixed;
+      font-size: 10px;
+      letter-spacing: 0.1em;
+      cursor: pointer;
+      font-family: var(--font-mono);
+      box-shadow: 2px 2px 6px rgba(0,0,0,0.14);
+      z-index: 5;
+    }
+    .power-btn-side:hover { background: #000; }
+    .power-btn-side:active { right: -11px; }
+    /* 180° 左手倒握模式：机身实体电源键转至左侧中部大拇指落点 */
+    .device-shell.orient-180 .power-btn-side {
+      right: auto;
+      left: -13px;
+      border-left: 1px solid #111;
+      border-right: none;
+      border-radius: 6px 0 0 6px;
+      box-shadow: -2px 2px 6px rgba(0,0,0,0.14);
+    }
+    /* 90° / 270° 横屏侧握柄模式 (1216x684 原生比例 => 540x304) */
+    .sim-layout.is-landscape {
+      grid-template-columns: 1fr;
+      justify-items: center;
+    }
+    .sim-layout.is-landscape .sim-inspector {
+      width: 100%;
+    }
+    .device-shell.orient-90,
+    .device-shell.orient-270 {
+      width: auto;
+      display: flex;
+      align-items: stretch;
+      gap: 14px;
+      padding: 18px 20px;
+    }
+    .device-shell.orient-90 { flex-direction: row; }
+    .device-shell.orient-270 { flex-direction: row-reverse; }
+    .device-shell.orient-90 .eink-screen,
+    .device-shell.orient-270 .eink-screen {
+      width: 540px;
+      height: 304px;
+    }
+    .device-shell.orient-90 .chin-keys,
+    .device-shell.orient-270 .chin-keys {
+      margin-top: 0;
+      width: 82px;
+      grid-template-columns: 1fr;
+      grid-template-rows: repeat(3, 1fr);
+      gap: 10px;
+    }
+    .device-shell.orient-90 .cap-key,
+    .device-shell.orient-270 .cap-key {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+    }
+    /* 90° 逆时针旋转：原右侧中部电源键转至【顶边正中】 */
+    .device-shell.orient-90 .power-btn-side {
+      right: auto;
+      left: 45%;
+      top: -13px;
+      transform: translateX(-50%);
+      writing-mode: horizontal-tb;
+      padding: 3px 14px;
+      border: 1px solid #111;
+      border-bottom: none;
+      border-radius: 6px 6px 0 0;
+    }
+    /* 270° 顺时针旋转：原右侧中部电源键转至【底边正中】 */
+    .device-shell.orient-270 .power-btn-side {
+      right: auto;
+      left: 45%;
+      top: auto;
+      bottom: -13px;
+      transform: translateX(-50%);
+      writing-mode: horizontal-tb;
+      padding: 3px 14px;
+      border: 1px solid #111;
+      border-top: none;
+      border-radius: 0 0 6px 6px;
+    }
+    /* 横屏双栏摊开书页布局 */
+    .reader-two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      column-gap: 24px;
+      position: relative;
+      height: 100%;
+      align-content: start;
+    }
+    .reader-two-col::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      bottom: 4px;
+      left: 50%;
+      width: 1px;
+      background: #d0cec6;
+    }
+    /* 横屏模式 (304px 高度) 下列表、设置与预览面板紧凑自适应 */
+    .device-shell.orient-90 .epd-body,
+    .device-shell.orient-270 .epd-body {
+      overflow-y: auto;
+    }
+    .device-shell.orient-90 .book-row,
+    .device-shell.orient-270 .book-row,
+    .device-shell.orient-90 .font-param-row,
+    .device-shell.orient-270 .font-param-row {
+      height: 38px;
+      font-size: 11.5px;
+    }
+    .device-shell.orient-90 .resume-card,
+    .device-shell.orient-270 .resume-card {
+      margin: 5px 10px 4px;
+      padding: 6px 10px;
+    }
+    .device-shell.orient-90 .font-preview-box,
+    .device-shell.orient-270 .font-preview-box {
+      margin: 4px 10px;
+      padding: 5px 9px;
+    }
+    .device-shell.orient-90 .reader-overlay,
+    .device-shell.orient-270 .reader-overlay {
+      padding: 6px 10px;
+      gap: 5px;
+    }
+    .device-shell.orient-90 .qr-svg,
+    .device-shell.orient-270 .qr-svg {
+      width: 64px;
+      height: 64px;
+    }
+    /* 首启单屏线框交互导览蒙版 */
+    .onboarding-mask {
+      position: absolute;
+      inset: 0;
+      background: rgba(251, 251, 249, 0.94);
+      z-index: 8;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 12px;
+      cursor: pointer;
+    }
+    .onboard-grid {
+      flex: 1;
+      border: 2px dashed #181818;
+      display: grid;
+      grid-template-columns: 24% 52% 24%;
+      margin: 6px 0;
+    }
+    .onboard-cell {
+      padding: 8px 6px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      text-align: center;
+      font-size: 11px;
+      border-right: 1.5px dashed #555;
+    }
+    .onboard-cell:last-child { border-right: none; }
+
+    /* 字体与版式精调面板组件 */
+    .font-preview-box {
+      margin: 8px 10px 6px;
+      padding: 9px 11px 7px;
+      border: 1.5px solid #181818;
+      background: #f7f6f2;
+      border-radius: 3px;
+    }
+    .font-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      margin: 0 10px 4px;
+      border: 1.5px solid #181818;
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .font-tab-btn {
+      background: #fff;
+      color: #333;
+      border: none;
+      padding: 5px 0;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .font-tab-btn.active {
+      background: #181818;
+      color: #fff;
+    }
+    .font-param-row {
+      height: 54px;
+      border-bottom: 1px solid #d2d0c8;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 6px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .font-param-row.focused {
+      background: #eceae3;
+      border-left: 3px solid #000;
+      padding-left: 7px;
+      font-weight: 600;
+    }
+    .preset-bar {
+      height: 36px;
+      padding: 0 10px;
+      border-top: 1.5px solid #181818;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      background: #f3f2ee;
+      font-size: 11px;
+    }
+    .preset-chip {
+      border: 1px solid #222;
+      background: #fff;
+      padding: 2px 7px;
+      border-radius: 3px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .preset-chip.active {
+      background: #181818;
+      color: #fff;
+      font-weight: 600;
+    }
+    /* 自动生成的极简中式线装书签微缩书封 (.cov) */
+    .mini-cover {
+      width: 44px;
+      height: 58px;
+      border: 1.5px solid #181818;
+      padding: 2px;
+      background: #faf9f5;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .mini-cover-inner {
+      width: 100%;
+      height: 100%;
+      border: 1px solid #555;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      writing-mode: vertical-rl;
+      font-family: var(--font-serif);
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 1px;
+      color: #111;
+    }
+    /* 页内 EPUB 脚注角标与底部半屏注释弹窗 */
+    .fn-ref {
+      display: inline-block;
+      font-size: 0.78em;
+      font-family: var(--font-sans);
+      font-weight: 700;
+      border-bottom: 1.5px solid #111;
+      padding: 0 2px;
+      margin: 0 1px;
+      cursor: pointer;
+      text-indent: 0;
+    }
+    .fn-ref:hover {
+      background: #181818;
+      color: #fff;
+    }
+    /* 可点按查词的正文词条热区模拟 */
+    .dict-word {
+      border-bottom: 1px dotted #777;
+      cursor: help;
+      text-indent: 0;
+    }
+    .dict-word.selected, .dict-word:hover {
+      background: #181818;
+      color: #fff;
+    }
+    /* 扫码无线传书模拟二维码框 */
+    .qr-pair {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      width: 100%;
+      margin: 10px 0;
+    }
+    .qr-box {
+      border: 1.5px solid #181818;
+      padding: 8px 6px;
+      background: #fff;
+      text-align: center;
+      border-radius: 3px;
+    }
+    .qr-svg {
+      width: 92px;
+      height: 92px;
+      margin: 0 auto 4px;
+      display: block;
+    }
+    /* 阅读页自动加载 4bpp 灰阶插图块与图注 */
+    .epub-figure {
+      margin: 6px 0 8px;
+      text-align: center;
+      cursor: zoom-in;
+    }
+    .epub-img-frame {
+      border: 1px solid #333;
+      background: #f4f3ee;
+      padding: 4px;
+      display: block;
+    }
+    .epub-img-frame.bw-dither {
+      filter: contrast(2.6) grayscale(1);
+    }
+    .epub-figcaption {
+      font-size: 10.5px;
+      color: #444;
+      font-family: var(--font-kai);
+      margin-top: 3px;
+    }
+    /* Plato 风格底沿 4px 章节微刻度进度条 */
+    .plato-ticks-bar {
+      height: 5px;
+      width: 100%;
+      position: relative;
+      background: transparent;
+      flex-shrink: 0;
+    }
+    .plato-baseline {
+      position: absolute;
+      left: 0; right: 0; bottom: 1px;
+      height: 1px;
+      background: #c2c0b8;
+    }
+    .plato-fill {
+      position: absolute;
+      left: 0; bottom: 0.5px;
+      height: 2px;
+      background: #181818;
+    }
+    .plato-tick {
+      position: absolute;
+      bottom: 0;
+      width: 1.5px;
+      height: 5px;
+      background: #333;
+    }
+    .footnote-popover {
+      position: absolute;
+      left: 0; right: 0; bottom: 0;
+      background: #fbfbf9;
+      border-top: 2px solid #111;
+      padding: 10px 14px 12px;
+      box-shadow: 0 -6px 16px rgba(0,0,0,0.09);
+      z-index: 4;
+    }
+    /* 摘录成功顶部免打扰微提示 */
+    .clipping-toast {
+      position: absolute;
+      top: 8px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #181818;
+      color: #fff;
+      font-size: 10.5px;
+      padding: 3px 10px;
+      border-radius: 3px;
+      white-space: nowrap;
+      z-index: 6;
+    }
+    /* 定格当前页休眠右下角微型反色徽标 */
+    .sleep-retain-badge {
+      position: absolute;
+      right: 12px;
+      bottom: 8px;
+      background: #181818;
+      color: #fff;
+      font-size: 10px;
+      padding: 3px 8px;
+      border-radius: 2px;
+      letter-spacing: 0.03em;
+      z-index: 5;
+    }
+
+    /* 4.7" 墨水屏画布 (342 x 608 = 684x1216 的 1/2 精确比例) */
+    .eink-screen {
+      width: 342px;
+      height: 608px;
+      background: #fbfbf9;
+      border: 2px solid #1f1f1f;
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      transition: filter 0.08s;
+    }
+    /* GC16 全刷反相模拟动画 */
+    .eink-screen.gc16-flash {
+      animation: gc16Invert 0.42s ease-out;
+    }
+    @keyframes gc16Invert {
+      0% { filter: invert(0); }
+      30% { filter: invert(0.92); }
+      65% { filter: invert(0.08); }
+      100% { filter: invert(0); }
+    }
+    /* DU 快刷微闪 */
+    .eink-screen.du-flash {
+      opacity: 0.92;
+    }
+
+    /* 屏幕内部各视图通用样式 */
+    .epd-topbar {
+      height: 34px;
+      padding: 0 12px;
+      border-bottom: 1.5px solid #181818;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+    .epd-body {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      position: relative;
+    }
+    .epd-footer {
+      height: 28px;
+      padding: 0 12px;
+      border-top: 1px solid #bbb;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: #444;
+      flex-shrink: 0;
+    }
+
+    /* 书架页组件 */
+    .resume-card {
+      margin: 10px 12px 6px;
+      padding: 10px 12px;
+      border: 1.5px solid #181818;
+      border-radius: 4px;
+      background: #f3f2ee;
+      cursor: pointer;
+    }
+    .resume-card.focused { outline: 2px solid #000; background: #eae8e1; }
+    .resume-tag {
+      font-size: 10px;
+      background: #181818;
+      color: #fff;
+      padding: 1px 5px;
+      border-radius: 2px;
+      margin-right: 6px;
+    }
+    .book-list { flex: 1; padding: 0 12px; }
+    .book-row {
+      height: 62px;
+      border-bottom: 1px solid #ccc;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 6px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .book-row.focused {
+      background: #eceae3;
+      border-left: 3px solid #000;
+      padding-left: 8px;
+      font-weight: 600;
+    }
+    .book-meta { font-size: 11px; color: #555; font-family: var(--font-mono); }
+
+    /* 阅读页正文 */
+    .reader-canvas {
+      flex: 1;
+      padding: 18px 20px 8px;
+      position: relative;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-start;
+    }
+    .reader-chapter-head {
+      font-size: 15px;
+      font-weight: 700;
+      margin-bottom: 12px;
+      color: #111;
+    }
+    .reader-p {
+      text-indent: 2em;
+      text-align: justify;
+      color: #111;
+      margin-bottom: 8px;
+      word-break: break-all;
+    }
+    .reader-footer-minimal {
+      height: 24px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10.5px;
+      color: #555;
+    }
+    /* 热区辅助网格(可开关) */
+    .touch-zones-hint {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      grid-template-columns: 25% 50% 25%;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.2s;
+    }
+    .touch-zones-hint.visible { opacity: 1; }
+    .tz-col {
+      border-right: 1px dashed rgba(180, 60, 0, 0.55);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(255, 235, 200, 0.14);
+      color: #9a3412;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .tz-col:last-child { border-right: none; }
+
+    /* 阅读半屏快捷浮层 */
+    .reader-overlay {
+      position: absolute;
+      left: 0; right: 0; bottom: 0;
+      background: #fbfbf9;
+      border-top: 2px solid #111;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-shadow: 0 -6px 16px rgba(0,0,0,0.08);
+    }
+    .ov-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+    }
+    .epd-btn {
+      border: 1.5px solid #181818;
+      background: #fff;
+      color: #111;
+      padding: 5px 9px;
+      border-radius: 3px;
+      font-size: 11.5px;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .epd-btn:hover, .epd-btn.active {
+      background: #181818;
+      color: #fff;
+    }
+
+    /* 下巴三颗电容触控键 */
+    .chin-keys {
+      margin-top: 14px;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+    .cap-key {
+      background: #d6d3cb;
+      border: 1.5px solid #333;
+      border-radius: 8px;
+      padding: 8px 4px;
+      text-align: center;
+      cursor: pointer;
+      transition: transform 0.06s, background 0.12s;
+    }
+    .cap-key:active {
+      transform: scale(0.96);
+      background: #181818;
+      color: #fff;
+    }
+    .cap-key .k-sym { font-size: 13px; font-weight: 700; display: block; }
+    .cap-key .k-sub { font-size: 10px; color: #555; font-family: var(--font-mono); }
+    .cap-key:active .k-sub { color: #ddd; }
+
+    /* 右侧状态机监控面板 */
+    .sim-inspector {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+    }
+    .inspector-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 10px 0 14px;
+    }
+    .pill-toggle {
+      font-size: 12px;
+      padding: 5px 11px;
+      border: 1px solid var(--border-strong);
+      background: var(--paper);
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .pill-toggle.on {
+      background: var(--ink);
+      color: var(--paper);
+    }
+    .hw-log {
+      background: #191919;
+      color: #cfe8cf;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 10px 12px;
+      border-radius: 6px;
+      height: 175px;
+      overflow-y: auto;
+      line-height: 1.55;
+      margin-top: 10px;
+    }
+
+    @media (max-width: 980px) {
+      body { flex-direction: column; }
+      aside.sidebar { width: 100%; height: auto; position: static; }
+      main.content { padding: 20px 16px; }
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+      .sim-layout { grid-template-columns: 1fr; justify-items: center; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- 左侧导航栏 -->
+  <aside class="sidebar">
+    <div>
+      <div class="brand">
+        <span class="brand-badge">READ PICO · read_0</span>
+        <h1>墨简 PicoPure<br/>固件开发设计规范</h1>
+        <p>本地文件驱动 · 纯粹中文阅读</p>
+      </div>
+      <nav class="toc">
+        <ul>
+          <li><a href="#sec-overview" class="active">00. 设计理念与核心指标</a></li>
+          <li><a href="#sec-simulator">01. 界面与三键交互原型预览</a></li>
+          <li><a href="#sec-hardware">02. 硬件基线与开源组件选型</a></li>
+          <li><a href="#sec-arch">03. 双端软件架构与内存预算</a></li>
+          <li><a href="#sec-cjk">04. 本地文件与中文排版引擎</a></li>
+          <li><a href="#sec-roadmap">05. 编译配置、备份与路线图</a></li>
+        </ul>
+      </nav>
+    </div>
+
+    <div class="md-files-box">
+      <strong>本地 Markdown 详版文档</strong>
+      <a href="./README.md">README.md</a>
+      <a href="./docs/01-hardware-and-ecosystem.md">01-hardware-and-ecosystem.md</a>
+      <a href="./docs/02-ui-and-interaction-spec.md">02-ui-and-interaction-spec.md</a>
+      <a href="./docs/03-system-architecture.md">03-system-architecture.md</a>
+      <a href="./docs/04-local-files-and-cjk-engine.md">04-local-files-and-cjk-engine.md</a>
+      <a href="./docs/05-build-flash-and-roadmap.md">05-build-flash-and-roadmap.md</a>
+    </div>
+  </aside>
+
+  <!-- 主体文档内容 -->
+  <main class="content">
+
+    <!-- 00. 总览 -->
+    <section id="sec-overview" class="doc-section">
+      <div class="section-tag">OVERVIEW &amp; DESIGN PHILOSOPHY</div>
+      <h2>00. 设计理念：做减法的纯本地中文墨水屏固件</h2>
+      <p>
+        基于 MindReset 官方文档（<code>dot.mindreset.tech/docs/read_0</code>）对 <strong>Read Pico（型号 RDP-G01-W）</strong> 的开放硬件定义，以及生态中 <code>MindReset/read_pico_firmware</code>、<code>CrossMux</code>、<code>kiikoread</code>、<code>Folio</code> 等项目的宽松开源实践（主动排除 GPL 传染性依赖与一切联网模块），<strong>墨简 (PicoPure)</strong> 专注于把<strong>本地文件管理</strong>与<strong>出版级中文阅读质感</strong>做到极致。
+      </p>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="num">按需射频协同</div>
+          <div class="lbl">阅读态 100% 关断 Wi-Fi；按需开启双二维码手机传书/传字体（5分自关）</div>
+        </div>
+        <div class="kpi-card">
+          <div class="num">离线词典+脚注</div>
+          <div class="lbl">基于 chinese-xinhua/ECDICT 二分免分词查词(&lt;3ms) + EPUB 页内脚注卡</div>
+        </div>
+        <div class="kpi-card">
+          <div class="num">实时预览字库</div>
+          <div class="lbl">支持 .ttf/.otf/.ttc 中文名提取、4 档合成加粗、Gamma 黑度与线装书封缓存</div>
+        </div>
+        <div class="kpi-card">
+          <div class="num">合并帧刷屏</div>
+          <div class="lbl">2MB 字形缓存 + Coalesced Paint 单帧脏矩形合成，杜绝分步闪烁</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 01. 可交互原型模拟器 -->
+    <section id="sec-simulator" class="doc-section">
+      <div class="section-tag">INTERACTIVE UI &amp; STATE MACHINE PROTOTYPE</div>
+      <h2>01. 极简界面、图文自动渲染、离线查词与扫码传书原型（684 × 1216 等比）</h2>
+      <p>
+        直接点击模拟器的<strong>墨水屏画面（按右键 <code>KEY3</code> 翻到第 2 页即可体验 <code>EPUB 页面插图自动加载 + 自动切 GC16 刷新 + 点击插图全屏细看</code>；点击虚线词体验离线查词；点击 <code>[注1]</code> 体验脚注卡；观察屏幕最底沿的 <code>4px 章节微刻度进度条</code>）</strong>：
+      </p>
+
+      <div class="sim-layout" id="simLayout">
+        <!-- 模拟真机外壳 -->
+        <div class="device-shell" id="deviceShell">
+          <button class="power-btn-side" id="btnPower" title="机身边框中部电源键：短按休眠/唤醒">POWER 电源</button>
+
+          <div class="eink-screen" id="einkScreen">
+            <!-- 由 JS 实时渲染 4 大视图 -->
+          </div>
+
+          <!-- 底部/侧握柄三颗电容键 -->
+          <div class="chin-keys">
+            <button class="cap-key" id="btnKey1">
+              <span class="k-sym" id="lblKey1Sym">◀ KEY1</span>
+              <span class="k-sub" id="lblKey1Sub">上一页 / 上移</span>
+            </button>
+            <button class="cap-key" id="btnKey2">
+              <span class="k-sym">● KEY2</span>
+              <span class="k-sub">菜单 / 长按书架</span>
+            </button>
+            <button class="cap-key" id="btnKey3">
+              <span class="k-sym" id="lblKey3Sym">KEY3 ▶</span>
+              <span class="k-sub" id="lblKey3Sub">下一页 / 下移</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 右侧操作说明与底层事件监视器 -->
+        <div class="sim-inspector">
+          <h3 style="margin-top:0;">操作验证控制台</h3>
+          <div class="inspector-bar">
+            <button class="pill-toggle" id="toggleLongPress">模拟长按：关</button>
+            <button class="pill-toggle" id="toggleZones">三段热区线</button>
+            <button class="pill-toggle" id="btnShowOnboard">🎓 首启导览蒙版</button>
+            <button class="pill-toggle" id="btnToggleLeftHand">🔄 方向：0°竖屏右手</button>
+            <button class="pill-toggle" id="btnSimCrashGuard">🛡️ 模拟坏书防变砖</button>
+            <button class="pill-toggle" id="btnSimLowBat">🪫 模拟3%低电关机</button>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>当前视图状态</th>
+                  <th>KEY1 (左)</th>
+                  <th>KEY2 (中)</th>
+                  <th>KEY3 (右)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>阅读页</strong></td>
+                  <td>短:上一页<br/>长:上一章</td>
+                  <td>短:呼出浮层<br/><strong>长:直回书架</strong></td>
+                  <td>短:下一页<br/><strong>长:GC16全刷</strong></td>
+                </tr>
+                <tr>
+                  <td><strong>书架页</strong></td>
+                  <td>焦点上移</td>
+                  <td>短:打开书籍<br/>长:打开设置</td>
+                  <td>焦点下移</td>
+                </tr>
+                <tr>
+                  <td><strong>字体版式面板</strong></td>
+                  <td>短:焦点上移<br/>长:切换页签</td>
+                  <td>短:切换当前值<br/><strong>长:应用回正文</strong></td>
+                  <td>短:焦点下移<br/>长:切换预设</td>
+                </tr>
+                <tr>
+                  <td><strong>快捷浮层/设置</strong></td>
+                  <td>参数减小/上移</td>
+                  <td>短:确认/收起<br/>长:返回书架</td>
+                  <td>参数增大/下移</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p style="font-size:12.5px; color:var(--ink-secondary); margin:8px 0 4px;">
+            <strong>底层 <code>board_hal</code> 事件与合并帧刷屏（Coalesced Paint）实时日志</strong>：
+          </p>
+          <div class="hw-log" id="hwLog"></div>
+          <div id="mdExportBox" style="display:none; margin-top:10px; border:1px solid var(--border); background:var(--paper); padding:9px 12px; border-radius:6px; font-size:12px;">
+            <strong>📄 实时生成的 <code>/sdcard/读书摘录.md</code> 最新片段：</strong>
+            <pre id="mdExportContent" style="margin:6px 0 0; padding:8px 10px; font-size:11.5px;"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 02. 硬件基线与开源组件选型 -->
+    <section id="sec-hardware" class="doc-section">
+      <div class="section-tag">HARDWARE BASELINE &amp; OPEN-SOURCE BOM</div>
+      <h2>02. Read Pico 硬件约束与第三方固件开源组件吸收矩阵</h2>
+
+      <div class="callout warn">
+        <strong>⚠️ 硬件安全红线：严禁硬编码墨水屏 VCOM 电压 &amp; 刷屏后必须断高压</strong>
+        每台 Read Pico 出厂校准的面板 VCOM 值存储在 <code>CW32L010</code> 协处理器 PMU 中。初始化 <code>SY7636A</code> 电源芯片前，必须通过官方 <code>read_pico_pmu</code> 组件读取实测 VCOM（如 <code>-1620 mV</code>）；且每次 <code>GC16/DU</code> 刷屏完毕后须立即关闭 <code>SY7636A</code> 高压轨，防止微胶囊极化损伤与待机漏电。
+      </div>
+
+      <h3>第三方开源固件精华纳入与组件选型表（全栈宽松许可证合规）</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>架构层级</th>
+              <th>选用组件与机制</th>
+              <th>借鉴/复用来源</th>
+              <th>在本固件中的核心职责与裁剪边界</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>板级驱动 BSP</strong></td>
+              <td><code>read_pico</code> + <code>read_pico_pmu</code></td>
+              <td><code>MindReset/read_pico_firmware</code></td>
+              <td>100% 复用官方 ESP-IDF v6.1 驱动：120MHz Flash/PSRAM 高性能模式、1-bit SDMMC、CW32L010 电量/RTC/VCOM 读取。默认休眠加速度计并关闭蜂鸣器。</td>
+            </tr>
+            <tr>
+              <td><strong>墨水屏与合并刷屏</strong></td>
+              <td><code>epdiy</code> + <code>e0470_epaper_waveform</code> + <code>Coalesced Paint</code></td>
+              <td>官方仓库 + <code>kiikoread</code> 帧合成思路</td>
+              <td>驱动 <code>1216×684</code> 16-bit 并口屏幕（竖屏 <code>684×1216</code>）；采用<strong>单帧脏矩形事务合并提交</strong>，将背景、书封、文字一次送显，彻底杜绝分步闪烁。</td>
+            </tr>
+            <tr>
+              <td><strong>出版级中文与 EPUB</strong></td>
+              <td><code>miniz</code> + <code>tinyxml2</code> + 标点挤压 + 页内脚注卡</td>
+              <td>借鉴 <code>0x1abin/crossmux</code></td>
+              <td>按章流式解压 XHTML；实现<strong>标点避头尾 + 连续标点半宽挤压（Yakumono Tsume） + 固定 UI 字体槽位隔离 + EPUB 页内脚注底部半屏弹窗</strong>。</td>
+            </tr>
+            <tr>
+              <td><strong>字库、书封与休眠</strong></td>
+              <td><code>stb_truetype.h</code> + 极简线框书封 + 定格休眠</td>
+              <td>借鉴 <code>wegooo-cell/read-pico-reader</code></td>
+              <td>版式局部预览退出才重排；为无图 TXT 自动生成<strong>中式线框书封缓存 (<code>.cov</code>)</strong>；支持<strong>保留当前阅读页透明徽标休眠</strong>与 <code>build_firmware.py</code> 网页刷机包。</td>
+            </tr>
+            <tr>
+              <td><strong>离线词典与插图管线</strong></td>
+              <td><code>pdict</code> 查词 + <code>JPEGDEC/PNGdec</code> 四阶插图渲染</td>
+              <td><code>chinese-xinhua</code> · <code>ECDICT</code> · <code>bitbank2</code></td>
+              <td>免分词 <code>&lt;3ms</code> 离线查词；EPUB 页面图片 <strong>256B 头部预探 + SIMD 下采样 + S曲线对比度 + 4bpp 抖动 + 含图页自动切 GC16 + 轻触横屏灯箱</strong>。</td>
+            </tr>
+            <tr>
+              <td><strong>抗掉电存储与双模传书</strong></td>
+              <td><code>LittleFS</code> + 扫码管理台 + <code>qrcodegen</code> + <code>TinyUSB</code></td>
+              <td><code>littlefs-project</code> · <code>nayuki</code> · Espressif</td>
+              <td>内部 Flash 采用写时复制 <code>LittleFS</code> 电池耗尽断电零损坏；平时 Wi-Fi 100% 断电，按需扫码传书/传字体（5 分钟闲置自关）。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 03. 系统架构与内存规划 -->
+    <section id="sec-arch" class="doc-section">
+      <div class="section-tag">ARCHITECTURE, LITTLEFS &amp; 8MB PSRAM BUDGET</div>
+      <h2>03. 双端解耦架构、LittleFS 抗掉电分区与 8MB PSRAM 预算</h2>
+      <p>
+        采用蓝牙编译期彻底禁用、Wi-Fi 阅读态零初始化门控设计，固件总体积仅约 <code>1.3 ~ 1.6 MB</code>，阅读态片上内部 SRAM 空闲余量稳定保持在 <code>&gt; 300 KB</code>。外部 <strong>8 MB Octal PSRAM (120MHz)</strong> 在开机时一次性静态划拨，四向横竖屏切换零内存重分配：
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>PSRAM 静态划拨区域</th>
+              <th>容量预算</th>
+              <th>工程计算与性能收益说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1. 双 4bpp 竖屏帧缓冲 (Front + Back)</strong></td>
+              <td><code>832 KB</code></td>
+              <td>单帧 <code>684 × 1216 ÷ 2 = 406 KB</code>。支持翻页后在后台静默预渲染下一页至 <code>fb_back</code>，下次按键零等待送显。</td>
+            </tr>
+            <tr>
+              <td><strong>2. epdiy 旋转与波形查找工作缓冲</strong></td>
+              <td><code>850 KB</code></td>
+              <td>竖屏坐标向原生 <code>1216×684</code> 16-bit LCD 并口 DMA 提交时的行转换与 LUT 计算区。</td>
+            </tr>
+            <tr>
+              <td><strong>3. 活动 TTF 字体表常驻缓存</strong></td>
+              <td><code>2,048 KB</code></td>
+              <td>常驻当前外置中文字体的 <code>cmap / hmtx / loca</code> 索引表与高频块，避免翻页频繁唤醒 TF 卡读取。</td>
+            </tr>
+            <tr>
+              <td><strong>4. 4bpp 灰阶字形位图 LRU 池</strong></td>
+              <td><code>2,048 KB</code></td>
+              <td>缓存约 <strong>3,800 个不重复汉字</strong>的 16 灰阶抗锯齿位图，日常阅读缓存命中率 &gt; 99.8%，单页渲染仅 3~6ms。</td>
+            </tr>
+            <tr>
+              <td><strong>5. 当前章节文本与行布局池</strong></td>
+              <td><code>1,024 KB</code></td>
+              <td>缓存当前阅读章及前后相邻窗口的 Unicode 码点流与断行坐标表。</td>
+            </tr>
+            <tr>
+              <td><strong>6. EPUB 解压池 + 页面插图双槽缓冲</strong></td>
+              <td><code>1,024 KB</code></td>
+              <td><code>512 KB</code> 供单章 XHTML 解压，<code>512 KB</code> 作为 <strong>4bpp 抖动插图缓存槽</strong>（容纳 <code>684×1120</code> 全屏图并支持后台预解码下页插图），余留 <code>366 KB</code> 安全机动空间。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>三级超低功耗与工业级异常防护</h3>
+      <ul class="clean-list">
+        <li><strong>翻页瞬态 (~200ms) + 温度补偿</strong>：读取 <code>SY7636A</code> 实时环境温度匹配高低温波形 LUT，完成刷屏立即拉低高压电，后台预排好下一页。</li>
+        <li><strong>深睡防口袋误触唤醒 (Deep Sleep)</strong>：进入休眠时关闭 <code>CST836U</code> 触摸唤醒中断（揣入衣袋挤压绝不误翻页），<strong>仅保留右侧边框中部实体电源键作为唯一唤醒源</strong>，<code>&lt; 800ms</code> 直达原阅读页。</li>
+        <li><strong><code>RTC_NOINIT</code> 坏文件防死循环变砖 &amp; <code>3%</code> 低电安全关机</strong>：若打开损坏 EPUB/字体触发 Panic 重启，自动跳过坏文件并回退内置安全字体停留在书架；电量跌至 <code>3%</code> 时强制双备份落盘并全刷低电提示页后彻底断电护池。</li>
+        <li><strong>零门槛开箱引导</strong>：内部 <code>LittleFS</code> 预置 3 页微书《墨简·上手手札》（无 TF 卡亦可开机把玩）+ 首启单屏导览蒙版 + 空卡自动初始化双按钮引导。</li>
+      </ul>
+    </section>
+
+    <!-- 04. 本地文件与中文排版引擎 -->
+    <section id="sec-cjk" class="doc-section">
+      <div class="section-tag">LOCAL FILESYSTEM, FONT SUBSYSTEM &amp; CJK ENGINE</div>
+      <h2>04. 本地文件组织、字体设置子系统与中文专业排版</h2>
+
+      <h3>1. 简洁透明的 TF 卡目录结构</h3>
+      <pre><code>/sdcard/
+├── Books/                      # 放入 .txt / .epub 书籍（支持手机扫码无线上传与目录整理）
+├── Fonts/                      # 放入 .ttf / .otf / .ttc 字体（自动解析中文家族名，支持 fallback.ttf 兜底）
+├── Dicts/                      # 放入离线词典包（预置 chinese-xinhua 汉字/成语与 ECDICT 英汉 .pdict，兼容 StarDict）
+├── Lockscreen/                 # 可选：放入半透明 PNG 图层，供定格休眠叠加个性签名
+├── 读书摘录.md                 # 自动生成：阅读或查词时一键追加书名、章节、生词释义与正文引用
+├── .picopure/                  # 隐藏系统目录：config.json、covers/*.cov(自动线装书封)、progress/*.pos、cache/*.idx
+└── update.bin                  # 可选：拷入新固件包即可在设置页一键完成离线安全升级</code></pre>
+
+      <h3>2. 字体设置子系统与固定 UI 槽位隔离</h3>
+      <ul class="clean-list">
+        <li><strong>全格式识别与中文家族名提取</strong>：原生支持 <code>.ttf / .otf / .ttc</code>，通过 <code>fseek</code> 解析文件头 <code>name</code> 表直接展示中文名称，并按 <code>CrossMux</code> 工程规范将底栏状态槽位（8pt/10pt）与正文实例池硬隔离，大字号绝不撑爆状态栏。</li>
+        <li><strong>三级缺字无缝回退链</strong>：<code>用户所选主字体</code> &rarr; <code>/Fonts/fallback.ttf 全字集生僻字库(可选)</code> &rarr; <code>Flash 内置 ChillDuanSans 子集</code>，彻底告别 <code>□</code> 豆腐块。</li>
+        <li><strong>4 档笔画合成加粗（零重排秒切）+ 局部预览退出才重排</strong>：提供 <code>标准 0 ~ +3 浓黑</code> 亚像素加权膨胀算法，不改变字符步进宽度 <code>advance_x</code>；面板内仅局部快刷预览框，返回正文时才执行一次重排。</li>
+        <li><strong>4 档墨水屏灰阶黑度与三组快捷预设</strong>：支持 <code>柔和灰阶 / 标准印刷 / 浓郁锐利 / 纯黑二值(DU 快刷零灰雾)</code>，内置三组可覆盖保存的版式预设槽位。</li>
+      </ul>
+
+      <h3>3. 出版级中文排版与沉浸增强特性</h3>
+      <ul class="clean-list">
+        <li><strong>UTF-8 / GB18030 自动识别与百兆 TXT 秒开</strong>：4KB 头部状态机校验 + 64KB CP936 查表按行零拷贝转码；支持硬回车断行智能重接、字节偏移滑动分页与后台正则章节提取。</li>
+        <li><strong>W3C <code>CLReq</code> 标点挤压 + 中西文“盘古之白” + 底沿章节微刻度</strong>：相邻标点对自动裁切内侧留白，汉字与英文字母/数字间自动补 <code>0.22em</code> 呼吸微间距；底栏下沿嵌入 <code>4px</code> 高的 <code>Plato</code> 风格章节微刻度进度条。</li>
+        <li><strong>阅读时自动加载页面插图（四阶段零爆内存管线）</strong>：256B 头部预探防跨页腰斩 &rarr; <code>JPEGDEC</code> SIMD 1/2~1/8 硬件缩图与 PNG 白底融合 &rarr; S 型对比度拉伸与 4bpp 误差扩散抖动 &rarr; <strong>翻入含图页自动升级 <code>GC16</code> 16 灰阶刷新，轻触插图可切 <code>1216×684</code> 全屏高清细看</strong>。</li>
+        <li><strong>EPUB 页内脚注卡 &amp; 本地离线词典即点即查</strong>：点按 <code>[注1]</code> 弹出注释卡；长按汉字通过<strong>正向最大匹配（4字&rarr;1字）二分查找</strong> <code>/Dicts</code> 离线词库，<code>&lt;3ms</code> 弹出拼音与释义并支持缩字/扩词微调。</li>
+        <li><strong><code>LittleFS</code> 抗掉电保护 &amp; 克制版手机协同无线管理</strong>：内部 Flash 采用写时复制 <code>LittleFS</code> 电池耗尽断电零损坏；平时射频彻底断电，按需开启双二维码手机上传书籍/字体（5 分钟闲置自动断电）。</li>
+      </ul>
+    </section>
+
+    <!-- 05. 编译烧录与路线图 -->
+    <section id="sec-roadmap" class="doc-section">
+      <div class="section-tag">BUILD, FLASH BACKUP &amp; MILESTONES</div>
+      <h2>05. 原厂固件备份、单文件打包与四阶段路线图</h2>
+
+      <div class="callout">
+        <strong>刷机前第一步：完整备份 16MB 原厂固件</strong>
+        首次刷入自定义系统前，请通过 USB-C 连接电脑执行整机备份，确保随时可无损还原 MindReset 出厂系统：
+      </div>
+      <pre><code># 1. 备份本机完整 16MB 原厂 Flash（含出厂分区与配置）
+esptool.py --chip esp32s3 --port /dev/cu.usbmodem* --baud 921600 \
+  read_flash 0x0 0x1000000 read_pico_stock_backup_16mb.bin
+
+# 2. 基于 ESP-IDF v6.1 编译，并生成 ESP Web Tools 网页一键刷机包 full.bin
+idf.py set-target esp32s3 && idf.py build
+python3 tools/build_firmware.py --build-dir build --out dist/picopure_v1.0_full.bin</code></pre>
+
+      <h3>四阶段研发交付里程碑</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>阶段</th>
+              <th>周期</th>
+              <th>核心交付物与验收指标</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>M1 安全底座与微书</strong></td>
+              <td>第 1 周</td>
+              <td>集成官方 BSP、VCOM 读取与 <code>SY7636A</code> 温补、<code>LittleFS</code> 抗掉电分区、<code>Crash Guard</code> 坏文件防变砖、四向横竖屏旋转与内置《墨简·上手手札》。</td>
+            </tr>
+            <tr>
+              <td><strong>M2 中文精排与字库</strong></td>
+              <td>第 2 周</td>
+              <td>完成 UTF-8/GB18030 解码、W3C 标点挤压与盘古微间距、底沿 4px 章节微刻度条、<code>.ttf/.ttc</code> 4 档加粗实时预览面板、跳转撤回后悔药与 <code>读书摘录.md</code>。</td>
+            </tr>
+            <tr>
+              <td><strong>M3 图文·脚注·词典</strong></td>
+              <td>第 3 周</td>
+              <td>完成 TXT 正则分章与硬回车重接、<strong>EPUB 四阶插图自动加载（含图页自动切 GC16 + 轻触横屏看大图）</strong>、页内脚注卡与本地离线词典二分查词。</td>
+            </tr>
+            <tr>
+              <td><strong>M4 无线协同与护池</strong></td>
+              <td>第 4 周</td>
+              <td>集成 <code>TinyUSB</code> U 盘 + <strong>平时断电、按需扫码、5分自关的手机无线管理台</strong>、定格当前页休眠（禁触控防口袋误触）、3% 低电安全关机与 <code>full.bin</code> 刷机包。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+  </main>
+
+  <script>
+    // =========================================================================
+    // Read Pico (684x1216) 四视图与三键状态机交互模拟器 (零外部依赖)
+    // =========================================================================
+    const DICT_ENTRIES = {
+      '暮色四合': {
+        variants: [
+          { head: '暮色四合', py: 'mù sè sì hé', def: '〈成语〉傍晚昏暗的天色从四面八方合拢过来，形容夜幕即将降临。（源：chinese-xinhua 成语库）' },
+          { head: '暮色', py: 'mù sè', def: '〈名〉傍晚昏暗的天色。如：暮色苍茫。（源：现代汉语词表）' },
+          { head: '暮', py: 'mù', def: '〈名/形〉日落时，傍晚；亦指时间将尽、晚年。古字形从日茻声。（源：新华字典字库）' }
+        ]
+      },
+      '算筹': {
+        variants: [
+          { head: '算筹', py: 'suàn chóu', def: '〈名〉中国古代用来记数、筹算的竹制或木制小棍。《汉书·律历志》：“算法用竹，径一分，长六寸。”' },
+          { head: '算', py: 'suàn', def: '〈动〉核计，计数；谋划，推测。（源：新华字典字库）' }
+        ]
+      },
+      '蓑衣': {
+        variants: [
+          { head: '蓑衣', py: 'suō yī', def: '〈名〉用棕榈皮或蓑草编成的雨衣。唐·张志和：“青箬笠，绿蓑衣，斜风细雨不须归。”' },
+          { head: '蓑', py: 'suō', def: '〈名〉蓑草，龙须草；亦指草制雨具。（源：新华字典字库）' }
+        ]
+      }
+    };
+
+    const BOOKS = [
+      {
+        id: 'lizhi',
+        title: '长安的荔枝.epub',
+        shortCover: '长安荔枝',
+        badge: 'EPUB',
+        progress: 42,
+        footnotes: {
+          fn1: '【注1 · 双层瓮】古法保鲜容器，内层置带枝鲜果密封，外层夹腔注寒水或碎冰隔绝暑气。',
+          fn2: '【注2 · 急脚递】唐宋驿传制度中最快的一等军情与紧急公文传递，日行四百至五百里，换马不换匣。'
+        },
+        chapters: [
+          {
+            name: '第六章 岭南急递',
+            pages: [
+              [
+                '暮色四合，北风卷着碎雨扑打在驿站的木格窗纸上，发出细碎而急促的声响。',
+                '<span class="dict-word" data-dword="暮色四合">暮色四合</span>之中，李善德合上公元755年的驿站账册与<span class="dict-word" data-dword="算筹">算筹</span>竹简，挑亮青铜油灯，自岭南向北4600里水陆关山尽在眼前。',
+                '“一日色变，两日香变，三日味变。”他喃喃念着批注，指尖在双层瓮<span class="fn-ref" data-fn="fn1">[注1]</span>的草图上轻轻敲击，“若以竹筒封蜡，再佐以寒冰隔水护持，或许还能再争出半日生机。”'
+              ],
+              [
+                '驿丞披着<span class="dict-word" data-dword="蓑衣">蓑衣</span>推门而入，低声道：“李监事，刚从韶州驿转来的急脚递<span class="fn-ref" data-fn="fn2">[注2]</span>文书，石门山栈道昨夜塌了一角，快马怕是要改走北江水路。”',
+                '__INLINE_IMAGE_MAP__',
+                '李善德目光紧锁舆图上蜿蜒的北江水道，重新摊开麻纸提笔重算冰块损耗。'
+              ]
+            ]
+          },
+          {
+            name: '第七章 水陆并进',
+            pages: [
+              [
+                '天光微熹，北江渡口薄雾弥漫。两艘吃水颇深的快船已卸去舱中杂货，只留下一排排裹满湿毡的双层陶瓮。',
+                '阿僮赤着脚跳上船头，拍了拍封泥严实的瓮口：“这是今晨带露水剪下的桂味，连枝带叶留了三寸，比单摘果子更能锁住鲜气！”',
+                '随着一声悠长的号子，竹篙点破江面晨雾，船头顺流如箭般向北疾驰而去。'
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        id: 'santi',
+        title: '三体全集(精校).txt',
+        shortCover: '三体全集',
+        badge: 'TXT · GBK',
+        progress: 68,
+        chapters: [
+          {
+            name: '第十二章 红岸之巅',
+            pages: [
+              [
+                '大兴安岭的寒风在巨大的抛物面天线骨架间呼啸而过，如同某种来自远古星空的低沉嗡鸣。',
+                '叶文洁裹紧军大衣，推开主控室沉重的铁门。示波器幽绿色的荧光屏上，那串原本杂乱无章的宇宙背景噪波，此刻正浮现出极其规律的脉冲节拍。',
+                '她屏住呼吸，在译码纸带上逐一核对等级标识——这不是太阳耀斑回波，也不是地球同步轨道卫星的散射干扰。'
+              ],
+              [
+                '窗外的雷达峰已被漫天风雪吞没，唯独山巅那座巨型天线依然昂首指向半人马座方向。',
+                '“不要回答！不要回答！！不要回答！！！”译码机吐出的汉字力透纸背，在寂静的深夜值班室里掀起无声的惊涛骇浪。'
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        id: 'xiangtu',
+        title: '乡土中国.epub',
+        badge: 'EPUB',
+        progress: 15,
+        chapters: [
+          {
+            name: '第一章 乡土本色',
+            pages: [
+              [
+                '从基层上看去，中国社会是乡土性的。我说中国社会的基层是乡土性的，那是因为我考虑到从这基层上曾长出一层比较上和乡土基层不完全相同的社会，而且在近百年来更在东西方接触边缘上发生了一种很特殊的社会。',
+                '靠种地谋生的人才明白泥土的可贵。城里人可以用土气来藐视乡下人，但是乡下，“土”是他们的命根。'
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        id: 'tangshi',
+        title: '唐诗三百首.txt',
+        shortCover: '唐诗三百',
+        badge: 'TXT · UTF8',
+        progress: 100,
+        chapters: [
+          {
+            name: '卷一 五言绝句',
+            pages: [
+              [
+                '《鹿柴》 王维 —— 空山不见人，但闻人语响。返景入深林，复照青苔上。',
+                '《竹里馆》 王维 —— 独坐幽篁里，弹琴复长啸。深林人不知，明月来相照。',
+                '《江雪》 柳宗元 —— 千山鸟飞绝，万径人踪灭。孤舟蓑笠翁，独钓寒江雪。'
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        id: 'guide',
+        title: '墨简·上手手札.epub',
+        shortCover: '墨简手札',
+        badge: '内置 LittleFS 微书',
+        progress: 10,
+        footnotes: {
+          fn_guide: '【上手提示】在任意层级长按下巴中间键 KEY2，均可一键返回本地书架，绝不迷路！'
+        },
+        chapters: [
+          {
+            name: '第一页 三秒掌握墨简',
+            pages: [
+              [
+                '欢迎使用墨简 PicoPure！本书内置于芯片 LittleFS 安全分区，即使尚未插入 TF 卡，您也可以立即体验流畅翻页与排版调节。',
+                '试一试点击右侧句末角标<span class="fn-ref" data-fn="fn_guide">[注1]</span>查看免跳转半屏注释，或点击虚线词<span class="dict-word" data-dword="算筹">算筹</span>体验毫秒级本地离线词典。',
+                '准备好导入自己的藏书时，长按下方中键 KEY2 回到书架，开启「手机扫码传书」或插电脑开启「USB U盘模式」即可。'
+              ]
+            ]
+          }
+        ]
+      }
+    ];
+
+    const FONTS = [
+      { name: '霞鹜文楷 Regular.ttf', shortName: '霞鹜文楷', css: 'var(--font-kai)' },
+      { name: '思源宋体 SemiBold.ttc', shortName: '思源宋体', css: 'var(--font-serif)' },
+      { name: '方正屏显雅宋.ttf', shortName: '屏显雅宋', css: 'var(--font-serif)' },
+      { name: '内置圆体 (ChillDuan)', shortName: '内置圆体', css: 'var(--font-sans)' }
+    ];
+    const WEIGHT_LEVELS = [
+      { label: '标准 0', stroke: '0px', weight: 400 },
+      { label: '+1 微粗', stroke: '0.28px', weight: 500 },
+      { label: '+2 中粗', stroke: '0.55px', weight: 600 },
+      { label: '+3 浓黑', stroke: '0.85px', weight: 700 }
+    ];
+    const CONTRAST_MODES = [
+      { label: '柔和灰阶', color: '#333333' },
+      { label: '标准印刷', color: '#1b1b1b' },
+      { label: '浓郁锐利', color: '#0c0c0c' },
+      { label: '纯黑二值', color: '#000000' }
+    ];
+    const LETTER_SPACINGS = [
+      { label: '0px 标准', px: 0 },
+      { label: '+1px 舒展', px: 1 },
+      { label: '+2px 宽松', px: 2 },
+      { label: '-0.5px 紧凑', px: -0.5 }
+    ];
+    const LINE_HEIGHTS = [
+      { label: '1.5x 紧凑', val: 1.50 },
+      { label: '1.75x 标准', val: 1.75 },
+      { label: '1.95x 疏朗', val: 1.95 },
+      { label: '2.15x 宽行', val: 2.15 }
+    ];
+    const PARA_SPACINGS = [
+      { label: '0.4em 标准', px: 7 },
+      { label: '0.8em 分明', px: 13 },
+      { label: '0em 紧凑', px: 2 }
+    ];
+    const MARGINS = [
+      { label: '标准(44px)', padH: 20 },
+      { label: '极窄(24px)', padH: 12 },
+      { label: '宽绰(64px)', padH: 30 }
+    ];
+    const PRESETS = [
+      { name: '雅宋精读', fontIdx: 1, fontSize: 14, weightIdx: 1, contrastIdx: 1, lsIdx: 0, lhIdx: 1, psIdx: 0, marginIdx: 2 },
+      { name: '网文速读', fontIdx: 0, fontSize: 15, weightIdx: 1, contrastIdx: 3, lsIdx: 0, lhIdx: 0, psIdx: 0, marginIdx: 1 },
+      { name: '护眼大字', fontIdx: 0, fontSize: 18, weightIdx: 2, contrastIdx: 2, lsIdx: 1, lhIdx: 2, psIdx: 1, marginIdx: 0 }
+    ];
+    const IMAGE_MODES = ['自动16灰阶(GC16)', '纯黑白网点(DU速刷)', '仅显示占位框'];
+    const REFRESH_INTERVALS = [5, 10, 20];
+    const SLEEP_STYLES = ['定格当前阅读页(透明角标)', '极简自动线装书封', '诗词节气日历', '纯白极简省电'];
+
+    const ORIENTATIONS = [
+      { code: 0, label: '0°竖屏右手', short: '✋ 0°竖屏', isLandscape: false, flipDir: 1, cls: '' },
+      { code: 90, label: '90°横屏右握柄', short: '📖 90°横屏(右柄)', isLandscape: true, flipDir: 1, cls: 'orient-90' },
+      { code: 180, label: '180°竖屏左手', short: '🤚 180°左手', isLandscape: false, flipDir: -1, cls: 'orient-180' },
+      { code: 270, label: '270°横屏左握柄', short: '📖 270°横屏(左柄)', isLandscape: true, flipDir: 1, cls: 'orient-270' }
+    ];
+
+    const state = {
+      view: 'VIEW_READER',
+      prevViewBeforeSleep: 'VIEW_READER',
+      longPressMode: false,
+      showTouchZones: false,
+      selectedLibIdx: 0,
+      activeBookIdx: 0,
+      chapterIdx: 0,
+      pageIdx: 0,
+      activeFootnoteText: '',
+      activeDictKey: '',
+      activeDictVarIdx: 0,
+      wifiTransferLog: '等待手机扫码连接... (无操作 05:00 后自动关闭射频)',
+      toastMsg: '',
+      crashBanner: '',
+      showOnboarding: false,
+      orientIdx: 0,            // 0=0°竖屏右手, 1=90°横屏右握柄, 2=180°竖屏左手, 3=270°横屏左握柄
+      landscapeTwoCol: true,   // 横屏默认启用仿实体书左右双栏排版
+      lastJumpAnchor: null,    // { bookIdx, chapterIdx, pageIdx, label }
+      fontSize: 15,      // 模拟器内像素(对应真机 30px)
+      fontIdx: 0,
+      weightIdx: 1,      // 默认 +1 微粗，墨水屏更清晰
+      contrastIdx: 1,    // 默认 标准印刷 (γ=0.80)
+      lsIdx: 0,
+      lhIdx: 1,
+      psIdx: 0,
+      marginIdx: 0,
+      uiFollowFont: false,
+      imageModeIdx: 0,   // 0=自动16灰阶, 1=纯黑白网点, 2=仅占位框
+      lightboxZoom2x: false,
+      showReaderFooter: true,
+      activePresetIdx: 1,
+      fontPanelTab: 0,   // 0=字体与黑度, 1=间距与边距
+      fontFocusRow: 0,
+      flipsSinceGc16: 2,
+      gc16EveryIdx: 1,
+      sleepStyleIdx: 0,  // 默认推荐：定格当前阅读页
+      cjkEnhance: true,
+      settingFocusIdx: 0
+    };
+
+    const screenEl = document.getElementById('einkScreen');
+    const logEl = document.getElementById('hwLog');
+
+    function logHw(evtName, refreshMode, detail) {
+      const now = new Date();
+      const ts = now.toTimeString().slice(0, 8);
+      const line = document.createElement('div');
+      line.textContent = `[${ts}] ${evtName} -> ${refreshMode} | ${detail}`;
+      logEl.prepend(line);
+    }
+
+    function triggerRefreshAnim(mode) {
+      screenEl.classList.remove('gc16-flash', 'du-flash');
+      void screenEl.offsetWidth;
+      if (mode === 'GC16') {
+        screenEl.classList.add('gc16-flash');
+        state.flipsSinceGc16 = 0;
+      } else {
+        screenEl.classList.add('du-flash');
+        setTimeout(() => screenEl.classList.remove('du-flash'), 90);
+      }
+    }
+
+    function activeBook() { return BOOKS[state.activeBookIdx]; }
+    function activeChapter() { return activeBook().chapters[state.chapterIdx]; }
+
+    function render() {
+      const book = activeBook();
+      const ch = activeChapter();
+
+      if (state.view === 'VIEW_LIBRARY') {
+        let rowsHtml = '';
+        BOOKS.forEach((b, idx) => {
+          const focusCls = (state.selectedLibIdx === idx + 1) ? 'focused' : '';
+          rowsHtml += `
+            <div class="book-row ${focusCls}" data-book="${idx}">
+              <div>
+                <div>📘 ${b.title}</div>
+                <div class="book-meta">${b.badge}</div>
+              </div>
+              <div class="book-meta">${b.progress === 100 ? '已读完' : '已读 ' + b.progress + '%'}</div>
+            </div>`;
+        });
+
+        const crashAlertHtml = state.crashBanner ? `
+          <div style="margin:8px 12px 0; padding:6px 10px; background:#181818; color:#fff; font-size:11px; border-radius:3px; display:flex; justify-content:space-between; align-items:center;">
+            <span>${state.crashBanner}</span>
+            <span style="cursor:pointer; text-decoration:underline;" id="dismissCrashBtn">知晓</span>
+          </div>` : '';
+
+        const coverTitle = (book.shortCover || book.title.replace(/\.(epub|txt)$/i, '').slice(0, 4));
+        screenEl.innerHTML = `
+          <div class="epd-topbar">
+            <span>墨简书架 (/Books)</span>
+            <span>14:32 · 86%</span>
+          </div>
+          <div class="epd-body">
+            ${crashAlertHtml}
+            <div class="resume-card ${state.selectedLibIdx === 0 ? 'focused' : ''}" id="cardResume" style="display:flex; gap:10px; align-items:center;">
+              <div class="mini-cover" title="由 cover_gen 自动合成并缓存于 .picopure/covers/">
+                <div class="mini-cover-inner">${coverTitle}</div>
+              </div>
+              <div style="flex:1; min-width:0;">
+                <div style="font-size:12.5px; font-weight:700; margin-bottom:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
+                  <span class="resume-tag">继续</span>${book.title}
+                </div>
+                <div style="font-size:11px; color:#444; display:flex; justify-content:space-between;">
+                  <span>${ch.name} · ${book.progress}%</span>
+                  <span><strong>阅读 ▶</strong></span>
+                </div>
+              </div>
+            </div>
+            <div class="book-list">${rowsHtml}</div>
+          </div>
+          <div class="epd-footer">
+            <span>共 ${BOOKS.length} 本 · 线框书封已缓存</span>
+            <span style="cursor:pointer; font-weight:600; color:#111;" id="footerGoSettings">⚙️ 系统设置 ▶</span>
+          </div>`;
+
+        document.getElementById('cardResume').onclick = () => openBook(state.activeBookIdx);
+        const dismissCrashEl = document.getElementById('dismissCrashBtn');
+        if (dismissCrashEl) {
+          dismissCrashEl.onclick = () => { state.crashBanner = ''; triggerRefreshAnim('DU'); render(); };
+        }
+        document.querySelectorAll('.book-row').forEach(el => {
+          el.onclick = () => openBook(Number(el.dataset.book));
+        });
+        document.getElementById('footerGoSettings').onclick = () => {
+          state.view = 'VIEW_SETTINGS';
+          triggerRefreshAnim('GC16');
+          logHw('TOUCH_TAP(设置)', 'EPD_REFRESH_FULL_GC16', '进入单页极简设置');
+          render();
+        };
+        return;
+      }
+
+      if (state.view === 'VIEW_READER' || state.view === 'VIEW_READER_MENU' || state.view === 'VIEW_FOOTNOTE_POPOVER' || state.view === 'VIEW_DICT_POPOVER') {
+        const wCfg = WEIGHT_LEVELS[state.weightIdx];
+        const cCfg = CONTRAST_MODES[state.contrastIdx];
+        const lsPx = LETTER_SPACINGS[state.lsIdx].px;
+        const psPx = PARA_SPACINGS[state.psIdx].px;
+        const padH = MARGINS[state.marginIdx].padH;
+        const textStyle = `font-size:${state.fontSize}px; line-height:${LINE_HEIGHTS[state.lhIdx].val}; font-family:${FONTS[state.fontIdx].css}; font-weight:${wCfg.weight}; -webkit-text-stroke:${wCfg.stroke} ${cCfg.color}; color:${cCfg.color}; letter-spacing:${lsPx}px; margin-bottom:${psPx}px; text-indent:${state.cjkEnhance ? '2em' : '0'};`;
+
+        // 模拟 W3C CLReq 连续全角标点挤压 + 中西文/数字“盘古之白” 0.22em 自动微间距
+        const formatParagraph = (raw) => {
+          if (raw === '__INLINE_IMAGE_MAP__') {
+            if (state.imageModeIdx === 2) {
+              return `<div class="epub-figure" id="inlineEpubImg"><div class="epub-img-frame" style="padding:10px; font-size:11px; color:#555;">[ 插图占位：图6-1 大唐水陆驿路略图 · 点击加载查看 ]</div></div>`;
+            }
+            const bwCls = state.imageModeIdx === 1 ? 'bw-dither' : '';
+            return `
+              <div class="epub-figure" id="inlineEpubImg" title="轻触插图打开横屏高清视图">
+                <div class="epub-img-frame ${bwCls}">
+                  <svg viewBox="0 0 280 118" style="width:100%; height:auto; display:block;">
+                    <defs>
+                      <linearGradient id="inkGrad" x1="0" y1="0" x2="1" y2="1">
+                        <stop offset="0%" stop-color="#e9e8e2"/>
+                        <stop offset="55%" stop-color="#d4d2c9"/>
+                        <stop offset="100%" stop-color="#bcb9ae"/>
+                      </linearGradient>
+                    </defs>
+                    <rect width="280" height="118" fill="url(#inkGrad)"/>
+                    <!-- 山脉等高阴影与水系网点 -->
+                    <path d="M12,96 L38,62 L64,96 Z M46,96 L78,48 L110,96 Z M148,88 L178,44 L208,88 Z" fill="#99968c" opacity="0.65"/>
+                    <path d="M22,104 Q95,78 152,68 T262,22" fill="none" stroke="#222" stroke-width="2.2" stroke-dasharray="4,2"/>
+                    <path d="M58,108 Q110,92 142,70" fill="none" stroke="#555" stroke-width="1.6"/>
+                    <circle cx="28" cy="102" r="3.5" fill="#111"/><text x="35" y="106" font-size="9" fill="#111" font-weight="bold">岭南从化</text>
+                    <circle cx="112" cy="79" r="3" fill="#111"/><text x="82" y="73" font-size="8.5" fill="#222">韶州·北江渡</text>
+                    <circle cx="178" cy="56" r="3" fill="#111"/><text x="184" y="60" font-size="8.5" fill="#222">大庾岭梅关</text>
+                    <circle cx="256" cy="24" r="4" fill="#000"/><text x="206" y="22" font-size="9.5" fill="#000" font-weight="bold">长安城(4600里)</text>
+                  </svg>
+                </div>
+                <div class="epub-figcaption">▲ 图6-1 岭南至长安水陆驿道略图（4bpp 16灰阶 · 轻触放大）</div>
+              </div>`;
+          }
+          if (!state.cjkEnhance) return raw;
+          // 保护 HTML 标签属性不被盘古间距正则误替换
+          return raw.split(/(<[^>]+>)/g).map(seg => {
+            if (seg.startsWith('<')) return seg;
+            return seg
+              .replace(/([\u4e00-\u9fa5])([A-Za-z0-9])/g, '$1<span style="margin-right:0.22em;"></span>$2')
+              .replace(/([A-Za-z0-9])([\u4e00-\u9fa5])/g, '$1<span style="margin-right:0.22em;"></span>$2')
+              .replace(/([，。！？；：》”）])([“‘《（])/g, '<span style="letter-spacing:-0.36em;">$1</span>$2')
+              .replace(/([。！？，])([”’）》])/g, '<span style="letter-spacing:-0.38em;">$1</span>$2');
+          }).join('');
+        };
+
+        const curOrient = ORIENTATIONS[state.orientIdx];
+        const rawParas = ch.pages[state.pageIdx];
+        let bodyInnerHtml = '';
+        if (curOrient.isLandscape && state.landscapeTwoCol && !rawParas.includes('__INLINE_IMAGE_MAP__')) {
+          const mid = Math.ceil(rawParas.length / 2);
+          const leftCol = rawParas.slice(0, mid).map(p => `<p class="reader-p" style="${textStyle}">${formatParagraph(p)}</p>`).join('');
+          const rightCol = rawParas.slice(mid).map(p => `<p class="reader-p" style="${textStyle}">${formatParagraph(p)}</p>`).join('');
+          bodyInnerHtml = `
+            <div class="reader-two-col">
+              <div>${state.pageIdx === 0 ? `<div class="reader-chapter-head" style="font-family:${FONTS[state.fontIdx].css}; color:${cCfg.color}; font-size:13.5px; margin-bottom:6px;">${ch.name}</div>` : ''}${leftCol}</div>
+              <div>${rightCol}</div>
+            </div>`;
+        } else {
+          const headHtml = state.pageIdx === 0
+            ? `<div class="reader-chapter-head" style="font-family:${FONTS[state.fontIdx].css}; color:${cCfg.color};">${ch.name}</div>`
+            : '';
+          const paragraphs = rawParas
+            .map(p => p === '__INLINE_IMAGE_MAP__' ? formatParagraph(p) : `<p class="reader-p" style="${textStyle}">${formatParagraph(p)}</p>`)
+            .join('');
+          bodyInnerHtml = `${headHtml}${paragraphs}`;
+        }
+
+        const toastHtml = state.toastMsg ? `<div class="clipping-toast">${state.toastMsg}</div>` : '';
+
+        const footnoteHtml = state.view === 'VIEW_FOOTNOTE_POPOVER' ? `
+          <div class="footnote-popover" id="fnPopover">
+            <div style="display:flex; justify-content:space-between; align-items:center; font-size:11.5px; font-weight:700; margin-bottom:6px; padding-bottom:4px; border-bottom:1px solid #ccc;">
+              <span>📌 页内注释预览 (免跳转)</span>
+              <span style="cursor:pointer; color:#444;" id="fnCloseBtn">轻触关闭 ✕</span>
+            </div>
+            <div style="font-size:12.5px; line-height:1.65; color:#111;">${state.activeFootnoteText}</div>
+          </div>` : '';
+
+        let dictHtml = '';
+        if (state.view === 'VIEW_DICT_POPOVER' && DICT_ENTRIES[state.activeDictKey]) {
+          const variants = DICT_ENTRIES[state.activeDictKey].variants;
+          const curEntry = variants[state.activeDictVarIdx] || variants[0];
+          dictHtml = `
+            <div class="footnote-popover" id="dictPopover">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:4px; margin-bottom:6px; padding-bottom:5px; border-bottom:1px solid #ccc;">
+                <div style="font-size:12.5px;">
+                  <strong>📖 【${curEntry.head}】</strong>
+                  <span style="font-size:11px; color:#555; font-family:var(--font-mono);">${curEntry.py}</span>
+                </div>
+                <div style="display:flex; gap:4px;">
+                  <button class="epd-btn" id="dictShrinkBtn" style="padding:2px 6px; font-size:10.5px;">-缩字</button>
+                  <button class="epd-btn" id="dictExpandBtn" style="padding:2px 6px; font-size:10.5px;">+扩词</button>
+                  <button class="epd-btn" id="dictClipBtn" style="padding:2px 6px; font-size:10.5px;">✂️记生词</button>
+                </div>
+              </div>
+              <div style="font-size:12px; line-height:1.62; color:#111;">${curEntry.def}</div>
+            </div>`;
+        }
+
+        const jumpBackRowHtml = (state.lastJumpAnchor && state.lastJumpAnchor.bookIdx === state.activeBookIdx) ? `
+            <div class="ov-row" style="background:#efede6; padding:4px 6px; border-radius:3px;">
+              <span style="font-size:11px;">刚发生跳章：</span>
+              <button class="epd-btn active" id="ovJumpBackBtn" style="padding:3px 8px; font-size:11px;">↩ 撤回原位置 (${state.lastJumpAnchor.label})</button>
+            </div>` : '';
+
+        const isMirrored = curOrient.flipDir === -1;
+        const onboardHtml = state.showOnboarding ? `
+          <div class="onboarding-mask" id="onboardMask">
+            <div style="text-align:center; font-size:12.5px; font-weight:700; border-bottom:1.5px solid #111; padding-bottom:4px;">
+              🎓 墨简 · 首启一图上手导览 (点任意处开始阅读)
+            </div>
+            <div class="onboard-grid">
+              <div class="onboard-cell">
+                <strong>${isMirrored ? '下一页' : '上一页'}</strong>
+                <span style="margin-top:4px; color:#444;">左 25%<br/>或上/左键</span>
+              </div>
+              <div class="onboard-cell" style="background:rgba(0,0,0,0.03);">
+                <strong>呼出快捷菜单</strong>
+                <span style="margin-top:4px; color:#333;">• 点词条：离线查词 · 点[注1]/图：看注/放大<br/>• <strong>长按 KEY2：随时回书架</strong> · 支持四向横竖屏</span>
+              </div>
+              <div class="onboard-cell">
+                <strong>${isMirrored ? '上一页' : '下一页'}</strong>
+                <span style="margin-top:4px; color:#444;">右 25%<br/>或下/右键</span>
+              </div>
+            </div>
+            <div style="font-size:10.5px; text-align:center; background:#181818; color:#fff; padding:4px 8px; border-radius:3px;">
+              实体电源键：短按「定格当前页」0耗电休眠，再按秒醒
+            </div>
+          </div>` : '';
+
+        const colToggleBtnHtml = curOrient.isLandscape
+          ? `<button class="epd-btn" id="ovColToggle">${state.landscapeTwoCol ? '双栏书页' : '单栏宽幅'}</button>`
+          : '';
+
+        const overlayHtml = state.view === 'VIEW_READER_MENU' ? `
+          <div class="reader-overlay" id="readerOverlay">
+            ${jumpBackRowHtml}
+            <div class="ov-row">
+              <button class="epd-btn" id="ovPrevCh">◀ 上一章</button>
+              <button class="epd-btn" id="ovToc">📑 目录 (${book.chapters.length}章)</button>
+              <button class="epd-btn" id="ovNextCh">下一章 ▶</button>
+            </div>
+            <div class="ov-row">
+              <span>字号 <strong>${state.fontSize * 2}px</strong></span>
+              <div>
+                <button class="epd-btn" id="ovFontDec">A-</button>
+                <button class="epd-btn" id="ovFontInc">A+</button>
+              </div>
+              ${colToggleBtnHtml}
+              <button class="epd-btn" id="ovHandToggle">${curOrient.short} ⟳</button>
+            </div>
+            <div class="ov-row">
+              <button class="epd-btn active" id="ovOpenFontPanel" style="width:100%; display:flex; justify-content:space-between; align-items:center;">
+                <span>🔤 ${FONTS[state.fontIdx].shortName} (${wCfg.label})</span>
+                <span>更多版式精调 ▶</span>
+              </button>
+            </div>
+            <div class="ov-row">
+              <button class="epd-btn" id="ovClipPage" title="一键追加至 /sdcard/读书摘录.md">✂️ 摘录</button>
+              <button class="epd-btn" id="ovFullRefresh">🔄 全刷</button>
+              <button class="epd-btn" id="ovSettings">⚙️ 设置</button>
+              <button class="epd-btn" id="ovLibrary">🏠 书架</button>
+            </div>
+          </div>` : '';
+
+        // 固定 8pt UI 字体槽位隔离 + 底沿 Plato 风格 4px 章节微刻度进度条
+        const tickPositions = [18, 42, 68, 86];
+        const ticksHtml = tickPositions.map(pct => `<div class="plato-tick" style="left:${pct}%;"></div>`).join('');
+        const footerHtml = state.showReaderFooter ? `
+          <div class="reader-footer-minimal" style="font-family:${state.uiFollowFont ? FONTS[state.fontIdx].css : 'var(--font-sans)'};">
+            <span>${ch.name}</span>
+            <span>${state.pageIdx + 1}/${ch.pages.length} · ${book.progress}% · 86%</span>
+          </div>
+          <div class="plato-ticks-bar" title="Plato 风格 4px 章节微刻度进度条">
+            <div class="plato-baseline"></div>
+            <div class="plato-fill" style="width:${book.progress}%;"></div>
+            ${ticksHtml}
+          </div>` : '';
+
+        screenEl.innerHTML = `
+          <div class="epd-body">
+            ${toastHtml}
+            <div class="reader-canvas" id="readerCanvas" style="padding:${curOrient.isLandscape ? '10px' : '18px'} ${padH}px 6px;">
+              ${bodyInnerHtml}
+              <div class="touch-zones-hint ${state.showTouchZones ? 'visible' : ''}">
+                <div class="tz-col">左 25%<br/>${isMirrored ? '下一页' : '上一页'}</div>
+                <div class="tz-col">中 50%<br/>呼出/收起菜单</div>
+                <div class="tz-col">右 25%<br/>${isMirrored ? '上一页' : '下一页'}</div>
+              </div>
+            </div>
+            ${footnoteHtml}
+            ${dictHtml}
+            ${overlayHtml}
+            ${onboardHtml}
+          </div>
+          ${footerHtml}`;
+
+        const onboardEl = document.getElementById('onboardMask');
+        if (onboardEl) {
+          onboardEl.onclick = () => {
+            state.showOnboarding = false;
+            triggerRefreshAnim('DU');
+            logHw('DISMISS_ONBOARDING', 'NVS_SET(first_boot_done=1)', '首启导览蒙版已消散，进入沉浸阅读');
+            render();
+          };
+        }
+
+        // 绑定本地离线词典虚线词条点按/长按查询
+        document.querySelectorAll('.dict-word').forEach(dwEl => {
+          const kw = dwEl.dataset.dword;
+          if (state.view === 'VIEW_DICT_POPOVER' && state.activeDictKey === kw) {
+            dwEl.classList.add('selected');
+          }
+          dwEl.onclick = (ev) => {
+            ev.stopPropagation();
+            state.activeDictKey = kw;
+            state.activeDictVarIdx = 0;
+            state.view = 'VIEW_DICT_POPOVER';
+            triggerRefreshAnim('DU');
+            logHw(`DICT_LOOKUP(${kw})`, 'COALESCED_PARTIAL_DU (1.8ms)', '正向最大匹配命中本地 /sdcard/Dicts/xinhua.pdict');
+            render();
+          };
+        });
+
+        if (state.view === 'VIEW_DICT_POPOVER' && DICT_ENTRIES[state.activeDictKey]) {
+          const variants = DICT_ENTRIES[state.activeDictKey].variants;
+          document.getElementById('dictShrinkBtn').onclick = (ev) => {
+            ev.stopPropagation();
+            state.activeDictVarIdx = Math.min(variants.length - 1, state.activeDictVarIdx + 1);
+            triggerRefreshAnim('DU');
+            logHw('DICT_SHRINK_WORD', 'COALESCED_PARTIAL_DU', `缩减选词边界 -> 【${variants[state.activeDictVarIdx].head}】`);
+            render();
+          };
+          document.getElementById('dictExpandBtn').onclick = (ev) => {
+            ev.stopPropagation();
+            state.activeDictVarIdx = Math.max(0, state.activeDictVarIdx - 1);
+            triggerRefreshAnim('DU');
+            logHw('DICT_EXPAND_WORD', 'COALESCED_PARTIAL_DU', `扩展选词边界 -> 【${variants[state.activeDictVarIdx].head}】`);
+            render();
+          };
+          document.getElementById('dictClipBtn').onclick = (ev) => {
+            ev.stopPropagation();
+            const cur = variants[state.activeDictVarIdx];
+            const mdSnippet = `## 生词与典故摘录\n\n- **【${cur.head}】** (${cur.py})：${cur.def}`;
+            document.getElementById('mdExportBox').style.display = 'block';
+            document.getElementById('mdExportContent').textContent = mdSnippet;
+            state.view = 'VIEW_READER';
+            state.toastMsg = `✓ 已将【${cur.head}】记入读书摘录.md`;
+            triggerRefreshAnim('DU');
+            logHw('DICT_SAVE_CLIP', 'COALESCED_PARTIAL_DU', `词条【${cur.head}】已写入 /sdcard/读书摘录.md`);
+            render();
+            setTimeout(() => { state.toastMsg = ''; if (state.view === 'VIEW_READER') render(); }, 1600);
+          };
+        }
+
+        // 绑定页内插图点击打开全屏高清灯箱 (Image Lightbox)
+        const inlineImgEl = document.getElementById('inlineEpubImg');
+        if (inlineImgEl) {
+          inlineImgEl.onclick = (ev) => {
+            ev.stopPropagation();
+            state.view = 'VIEW_IMAGE_LIGHTBOX';
+            state.lightboxZoom2x = false;
+            triggerRefreshAnim('GC16');
+            logHw('IMAGE_TAP_LIGHTBOX', 'COALESCED_FULL_GC16', '进入 1216×684 横向全屏插图高清细看模式');
+            render();
+          };
+        }
+
+        // 绑定页内 EPUB 脚注角标点击事件
+        document.querySelectorAll('.fn-ref').forEach(fnEl => {
+          fnEl.onclick = (ev) => {
+            ev.stopPropagation();
+            const fnKey = fnEl.dataset.fn;
+            if (book.footnotes && book.footnotes[fnKey]) {
+              state.activeFootnoteText = book.footnotes[fnKey];
+              state.view = 'VIEW_FOOTNOTE_POPOVER';
+              triggerRefreshAnim('DU');
+              logHw(`FOOTNOTE_TAP(${fnKey})`, 'COALESCED_PARTIAL_GC16', '弹出底部半屏注释卡片 (免跳转)');
+              render();
+            }
+          };
+        });
+
+        if (state.view === 'VIEW_FOOTNOTE_POPOVER') {
+          document.getElementById('fnCloseBtn').onclick = () => {
+            state.view = 'VIEW_READER';
+            triggerRefreshAnim('DU');
+            render();
+          };
+        }
+
+        document.getElementById('readerCanvas').onclick = (e) => {
+          if (state.view === 'VIEW_READER_MENU' || state.view === 'VIEW_FOOTNOTE_POPOVER' || state.view === 'VIEW_DICT_POPOVER') {
+            state.view = 'VIEW_READER';
+            triggerRefreshAnim('DU');
+            logHw('TOUCH_TAP(正文区)', 'COALESCED_PARTIAL', '收起底部半屏浮层');
+            render();
+            return;
+          }
+          const rect = e.currentTarget.getBoundingClientRect();
+          const ratioX = (e.clientX - rect.left) / rect.width;
+          const dirMul = ORIENTATIONS[state.orientIdx].flipDir;
+          if (ratioX < 0.25) {
+            flipPage(-1 * dirMul, 'TOUCH_TAP(左热区)');
+          } else if (ratioX > 0.75) {
+            flipPage(1 * dirMul, 'TOUCH_TAP(右热区)');
+          } else {
+            state.view = 'VIEW_READER_MENU';
+            triggerRefreshAnim('DU');
+            logHw('TOUCH_TAP(中热区)', 'COALESCED_PARTIAL_GC16', '单帧合并弹出快捷控制浮层');
+            render();
+          }
+        };
+
+        if (state.view === 'VIEW_READER_MENU') {
+          const jbBtn = document.getElementById('ovJumpBackBtn');
+          if (jbBtn) {
+            jbBtn.onclick = () => {
+              const anc = state.lastJumpAnchor;
+              state.chapterIdx = anc.chapterIdx;
+              state.pageIdx = anc.pageIdx;
+              state.lastJumpAnchor = null;
+              state.view = 'VIEW_READER';
+              triggerRefreshAnim('GC16');
+              logHw('JUMP_BACK_UNDO', 'COALESCED_FULL_GC16', `一键撤回至跳章前原位置: ${anc.label}`);
+              render();
+            };
+          }
+          const colBtn = document.getElementById('ovColToggle');
+          if (colBtn) {
+            colBtn.onclick = () => {
+              state.landscapeTwoCol = !state.landscapeTwoCol;
+              triggerRefreshAnim('GC16');
+              logHw('LANDSCAPE_COL_MODE', 'COALESCED_FULL_GC16', `横屏排版切换为: ${state.landscapeTwoCol ? '左右双栏书页' : '单栏宽幅'}`);
+              render();
+            };
+          }
+          document.getElementById('ovPrevCh').onclick = () => jumpChapter(-1);
+          document.getElementById('ovNextCh').onclick = () => jumpChapter(1);
+          document.getElementById('ovToc').onclick = () => {
+            state.view = 'VIEW_TOC';
+            triggerRefreshAnim('GC16');
+            logHw('TOUCH_TAP(目录)', 'COALESCED_FULL_GC16', '展开本书章节目录');
+            render();
+          };
+          document.getElementById('ovFontDec').onclick = () => {
+            state.fontSize = Math.max(11, state.fontSize - 1);
+            triggerRefreshAnim('DU');
+            logHw('UI_FONT_SIZE', 'EPD_REFRESH_FAST_DU', `字号调整为 ${state.fontSize * 2}px`);
+            render();
+          };
+          document.getElementById('ovFontInc').onclick = () => {
+            state.fontSize = Math.min(21, state.fontSize + 1);
+            triggerRefreshAnim('DU');
+            logHw('UI_FONT_SIZE', 'EPD_REFRESH_FAST_DU', `字号调整为 ${state.fontSize * 2}px`);
+            render();
+          };
+          document.getElementById('ovHandToggle').onclick = () => {
+            cycleOrientation();
+          };
+          document.getElementById('ovOpenFontPanel').onclick = () => {
+            state.view = 'VIEW_FONT_SETTINGS';
+            triggerRefreshAnim('GC16');
+            logHw('OPEN_FONT_PANEL', 'COALESCED_FULL_GC16', '进入「字体与版式精调」实时预览面板');
+            render();
+          };
+          document.getElementById('ovClipPage').onclick = () => {
+            const plainSnippet = ch.pages[state.pageIdx][ch.pages[state.pageIdx].length - 1].replace(/<[^>]+>/g, '');
+            const cleanBookName = book.title.replace(/\.(epub|txt)$/i, '');
+            const mdSnippet = `## 《${cleanBookName}》\n\n> ${plainSnippet}\n> — *${ch.name} · 进度 ${book.progress}% · 2026-11-28*`;
+            const exportBox = document.getElementById('mdExportBox');
+            const exportPre = document.getElementById('mdExportContent');
+            exportBox.style.display = 'block';
+            exportPre.textContent = mdSnippet;
+
+            state.view = 'VIEW_READER';
+            state.toastMsg = '✓ 已追加至 /sdcard/读书摘录.md';
+            triggerRefreshAnim('DU');
+            logHw('EXPORT_MD_CLIPPING', 'COALESCED_PARTIAL_DU', '当前页佳句已写入 /sdcard/读书摘录.md');
+            render();
+            setTimeout(() => {
+              state.toastMsg = '';
+              if (state.view === 'VIEW_READER') render();
+            }, 1600);
+          };
+          document.getElementById('ovFullRefresh').onclick = () => {
+            state.view = 'VIEW_READER';
+            triggerRefreshAnim('GC16');
+            logHw('MANUAL_GC16', 'COALESCED_FULL_GC16', '执行 16 灰阶全屏刷新消除残影');
+            render();
+          };
+          document.getElementById('ovSettings').onclick = () => {
+            state.view = 'VIEW_SETTINGS';
+            triggerRefreshAnim('GC16');
+            logHw('OPEN_SETTINGS', 'COALESCED_FULL_GC16', '打开单页系统设置');
+            render();
+          };
+          document.getElementById('ovLibrary').onclick = () => {
+            state.view = 'VIEW_LIBRARY';
+            triggerRefreshAnim('GC16');
+            logHw('BACK_TO_LIB', 'COALESCED_FULL_GC16', '保存 .pos 偏移锚点并返回书架');
+            render();
+          };
+        }
+        return;
+      }
+
+      if (state.view === 'VIEW_FONT_SETTINGS') {
+        const wCfg = WEIGHT_LEVELS[state.weightIdx];
+        const cCfg = CONTRAST_MODES[state.contrastIdx];
+        const lsPx = LETTER_SPACINGS[state.lsIdx].px;
+        const padH = MARGINS[state.marginIdx].padH;
+        const charsPerLine = Math.max(12, Math.round((684 - padH * 2) / (state.fontSize * 2 + lsPx * 2)));
+
+        const tab0Rows = [
+          { label: '正文字体 (/Fonts)', val: `${FONTS[state.fontIdx].name} ⟳`, act: () => {
+              state.fontIdx = (state.fontIdx + 1) % FONTS.length;
+              logHw('FONT_FACE_SELECT', 'PREVIEW_PARTIAL', `加载字体: ${FONTS[state.fontIdx].name}`);
+            }
+          },
+          { label: '笔画合成加粗', val: `${wCfg.label} ⟳`, act: () => {
+              state.weightIdx = (state.weightIdx + 1) % WEIGHT_LEVELS.length;
+              logHw('SYNTH_BOLD_LEVEL', 'PREVIEW_PARTIAL', `合成加粗: ${WEIGHT_LEVELS[state.weightIdx].label} (清空2MB字形池)`);
+            }
+          },
+          { label: '墨水屏灰阶黑度', val: `${cCfg.label} ⟳`, act: () => {
+              state.contrastIdx = (state.contrastIdx + 1) % CONTRAST_MODES.length;
+              logHw('GAMMA_CONTRAST', 'PREVIEW_PARTIAL', `灰阶对比度: ${CONTRAST_MODES[state.contrastIdx].label}`);
+            }
+          },
+          { label: '书架与状态栏字体', val: state.uiFollowFont ? '跟随正文字体' : '固定内置圆体', act: () => {
+              state.uiFollowFont = !state.uiFollowFont;
+              logHw('UI_FONT_SLOT', 'PREVIEW_PARTIAL', `界面字体策略: ${state.uiFollowFont ? '跟随正文' : '固定内置圆体'}`);
+            }
+          },
+          { label: 'EPUB 页面插图', val: `${IMAGE_MODES[state.imageModeIdx]} ⟳`, act: () => {
+              state.imageModeIdx = (state.imageModeIdx + 1) % IMAGE_MODES.length;
+              logHw('EPUB_IMG_POLICY', 'PREVIEW_PARTIAL', `页面插图模式: ${IMAGE_MODES[state.imageModeIdx]}`);
+            }
+          }
+        ];
+
+        const tab1Rows = [
+          { label: '正文字号 (22~42px)', val: `${state.fontSize * 2} px (点此循环)`, act: () => {
+              state.fontSize = state.fontSize >= 20 ? 12 : state.fontSize + 2;
+              logHw('METRIC_FONT_SIZE', 'PREVIEW_PARTIAL', `字号设为 ${state.fontSize * 2}px`);
+            }
+          },
+          { label: '汉字字距', val: `${LETTER_SPACINGS[state.lsIdx].label} ⟳`, act: () => {
+              state.lsIdx = (state.lsIdx + 1) % LETTER_SPACINGS.length;
+              logHw('METRIC_LETTER_SPACE', 'PREVIEW_PARTIAL', `字距设为 ${LETTER_SPACINGS[state.lsIdx].label}`);
+            }
+          },
+          { label: '正文行距', val: `${LINE_HEIGHTS[state.lhIdx].label} ⟳`, act: () => {
+              state.lhIdx = (state.lhIdx + 1) % LINE_HEIGHTS.length;
+              logHw('METRIC_LINE_HEIGHT', 'PREVIEW_PARTIAL', `行距设为 ${LINE_HEIGHTS[state.lhIdx].label}`);
+            }
+          },
+          { label: '段间距', val: `${PARA_SPACINGS[state.psIdx].label} ⟳`, act: () => {
+              state.psIdx = (state.psIdx + 1) % PARA_SPACINGS.length;
+              logHw('METRIC_PARA_SPACE', 'PREVIEW_PARTIAL', `段距设为 ${PARA_SPACINGS[state.psIdx].label}`);
+            }
+          },
+          { label: '页边距与底栏', val: `${MARGINS[state.marginIdx].label} · 底栏${state.showReaderFooter ? '显' : '隐'}`, act: () => {
+              if (state.marginIdx === MARGINS.length - 1) {
+                state.showReaderFooter = !state.showReaderFooter;
+              }
+              state.marginIdx = (state.marginIdx + 1) % MARGINS.length;
+              logHw('METRIC_MARGIN_FOOTER', 'PREVIEW_PARTIAL', `边距 ${MARGINS[state.marginIdx].label}, 底栏:${state.showReaderFooter}`);
+            }
+          }
+        ];
+
+        const activeRows = state.fontPanelTab === 0 ? tab0Rows : tab1Rows;
+        const rowsHtml = activeRows.map((r, i) => `
+          <div class="font-param-row ${state.fontFocusRow === i ? 'focused' : ''}" data-fidx="${i}">
+            <span>${r.label}</span>
+            <span class="book-meta" style="color:#111; font-weight:600;">${r.val}</span>
+          </div>`).join('');
+
+        const presetsHtml = PRESETS.map((p, idx) => `
+          <button class="preset-chip ${state.activePresetIdx === idx ? 'active' : ''}" data-pidx="${idx}">${p.name}</button>
+        `).join('');
+
+        screenEl.innerHTML = `
+          <div class="epd-topbar">
+            <span style="cursor:pointer;" id="fontApplyBack">◀ 应用并返回正文</span>
+            <span style="font-size:11px; color:#444;">字体与版式精调</span>
+          </div>
+          <div class="epd-body">
+            <div class="font-preview-box">
+              <div style="font-size:${state.fontSize}px; line-height:${LINE_HEIGHTS[state.lhIdx].val}; font-family:${FONTS[state.fontIdx].css}; font-weight:${wCfg.weight}; -webkit-text-stroke:${wCfg.stroke} ${cCfg.color}; color:${cCfg.color}; letter-spacing:${lsPx}px; text-indent:2em; text-align:justify;">
+                暮色四合，北风卷着碎雨扑打在木格窗纸上。“一日色变，两日香变，三日味变。”
+              </div>
+              <div style="font-size:10px; color:#666; margin-top:5px; border-top:1px dashed #ccc; padding-top:3px; display:flex; justify-content:space-between;">
+                <span>约 ${charsPerLine} 字/行 · 三级缺字回退已启用</span>
+                <span>局部预览免重排</span>
+              </div>
+            </div>
+            <div class="font-tabs">
+              <button class="font-tab-btn ${state.fontPanelTab === 0 ? 'active' : ''}" id="fTab0">1. 字体与黑度</button>
+              <button class="font-tab-btn ${state.fontPanelTab === 1 ? 'active' : ''}" id="fTab1">2. 间距与边距</button>
+            </div>
+            <div class="book-list">${rowsHtml}</div>
+          </div>
+          <div class="preset-bar">
+            <span style="font-weight:600;">快捷预设:</span>
+            <div>${presetsHtml}</div>
+          </div>`;
+
+        document.getElementById('fontApplyBack').onclick = () => {
+          state.view = 'VIEW_READER';
+          triggerRefreshAnim('GC16');
+          logHw('APPLY_FONT_CONFIG', 'EPD_REFRESH_FULL_GC16', '写入 config.json 并执行一次章节重排与全刷');
+          render();
+        };
+        document.getElementById('fTab0').onclick = () => {
+          state.fontPanelTab = 0;
+          state.fontFocusRow = 0;
+          triggerRefreshAnim('DU');
+          render();
+        };
+        document.getElementById('fTab1').onclick = () => {
+          state.fontPanelTab = 1;
+          state.fontFocusRow = 0;
+          triggerRefreshAnim('DU');
+          render();
+        };
+        document.querySelectorAll('[data-fidx]').forEach(el => {
+          el.onclick = () => {
+            const i = Number(el.dataset.fidx);
+            state.fontFocusRow = i;
+            state.activePresetIdx = -1;
+            activeRows[i].act();
+            triggerRefreshAnim('DU');
+            render();
+          };
+        });
+        document.querySelectorAll('[data-pidx]').forEach(el => {
+          el.onclick = () => {
+            const idx = Number(el.dataset.pidx);
+            const p = PRESETS[idx];
+            Object.assign(state, {
+              activePresetIdx: idx,
+              fontIdx: p.fontIdx,
+              fontSize: p.fontSize,
+              weightIdx: p.weightIdx,
+              contrastIdx: p.contrastIdx,
+              lsIdx: p.lsIdx,
+              lhIdx: p.lhIdx,
+              psIdx: p.psIdx,
+              marginIdx: p.marginIdx
+            });
+            triggerRefreshAnim('DU');
+            logHw('APPLY_PRESET', 'EPD_REFRESH_FAST_DU', `一键套用版式预设「${p.name}」`);
+            render();
+          };
+        });
+        return;
+      }
+
+      if (state.view === 'VIEW_IMAGE_LIGHTBOX') {
+        const scaleStyle = state.lightboxZoom2x ? 'transform:scale(1.55); transform-origin:center;' : '';
+        screenEl.innerHTML = `
+          <div class="epd-topbar">
+            <span style="cursor:pointer;" id="lbCloseTop">◀ 返回原图文页</span>
+            <span style="font-size:11px;">横屏全宽看图 (16灰阶)</span>
+          </div>
+          <div class="epd-body" id="lbCanvas" style="align-items:center; justify-content:center; padding:12px; background:#f2f1ec; cursor:zoom-out; overflow:hidden;">
+            <div style="border:1.5px solid #181818; background:#fff; padding:8px; width:100%; transition:transform 0.15s; ${scaleStyle}">
+              <svg viewBox="0 0 280 150" style="width:100%; height:auto; display:block;">
+                <rect width="280" height="150" fill="#e6e4dc"/>
+                <path d="M10,125 L45,75 L80,125 Z M55,125 L95,58 L135,125 Z M155,112 L195,52 L235,112 Z" fill="#8f8c82" opacity="0.7"/>
+                <path d="M20,132 Q95,98 158,82 T264,28" fill="none" stroke="#111" stroke-width="2.6" stroke-dasharray="5,2.5"/>
+                <circle cx="26" cy="130" r="4" fill="#000"/><text x="34" y="134" font-size="9.5" fill="#000" font-weight="bold">岭南从化果园</text>
+                <circle cx="114" cy="96" r="3.5" fill="#111"/><text x="76" y="88" font-size="9" fill="#111">韶州驿 · 北江换船点</text>
+                <circle cx="182" cy="68" r="3.5" fill="#111"/><text x="188" y="72" font-size="9" fill="#111">大庾岭梅关古道</text>
+                <circle cx="258" cy="30" r="4.5" fill="#000"/><text x="198" y="24" font-size="10" fill="#000" font-weight="bold">长安上林苑 (4600里)</text>
+              </svg>
+            </div>
+            <div style="margin-top:12px; display:flex; gap:8px;">
+              <button class="epd-btn ${state.lightboxZoom2x ? 'active' : ''}" id="lbToggleZoom">${state.lightboxZoom2x ? '🔍 当前 2x 局部细节' : '🔍 切换 2x 放大细看'}</button>
+              <button class="epd-btn" id="lbBackBtn">返回阅读 (KEY2)</button>
+            </div>
+          </div>
+          <div class="epd-footer">
+            <span>JPEGDEC SIMD 解码 · 4bpp 抖动</span>
+            <span>图6-1 水陆驿道图</span>
+          </div>`;
+
+        const exitLb = () => {
+          state.view = 'VIEW_READER';
+          triggerRefreshAnim('GC16');
+          logHw('EXIT_LIGHTBOX', 'COALESCED_FULL_GC16', '退出看图灯箱，恢复原阅读页位置');
+          render();
+        };
+        document.getElementById('lbCloseTop').onclick = exitLb;
+        document.getElementById('lbBackBtn').onclick = (e) => { e.stopPropagation(); exitLb(); };
+        document.getElementById('lbToggleZoom').onclick = (e) => {
+          e.stopPropagation();
+          state.lightboxZoom2x = !state.lightboxZoom2x;
+          triggerRefreshAnim('GC16');
+          logHw('LIGHTBOX_ZOOM', 'COALESCED_FULL_GC16', `插图缩放切换为 ${state.lightboxZoom2x ? '2x 细节视窗' : '1x 全览'}`);
+          render();
+        };
+        document.getElementById('lbCanvas').onclick = exitLb;
+        return;
+      }
+
+      if (state.view === 'VIEW_TOC') {
+        const chItems = book.chapters.map((c, i) => `
+          <div class="book-row ${i === state.chapterIdx ? 'focused' : ''}" data-ch="${i}">
+            <span>${i === state.chapterIdx ? '▶ ' : ''}${c.name}</span>
+            <span class="book-meta">${c.pages.length} 页</span>
+          </div>`).join('');
+
+        screenEl.innerHTML = `
+          <div class="epd-topbar">
+            <span style="cursor:pointer;" id="tocBack">◀ 返回正文</span>
+            <span>章节目录</span>
+          </div>
+          <div class="epd-body">
+            <div class="book-list" style="padding-top:6px;">${chItems}</div>
+          </div>
+          <div class="epd-footer">
+            <span>${book.title}</span>
+            <span>共 ${book.chapters.length} 章</span>
+          </div>`;
+
+        document.getElementById('tocBack').onclick = () => {
+          state.view = 'VIEW_READER';
+          triggerRefreshAnim('DU');
+          render();
+        };
+        document.querySelectorAll('[data-ch]').forEach(el => {
+          el.onclick = () => {
+            const targetCh = Number(el.dataset.ch);
+            if (targetCh !== state.chapterIdx) {
+              state.lastJumpAnchor = {
+                bookIdx: state.activeBookIdx,
+                chapterIdx: state.chapterIdx,
+                pageIdx: state.pageIdx,
+                label: `${activeChapter().name.split(' ')[0]} 第${state.pageIdx + 1}页`
+              };
+            }
+            state.chapterIdx = targetCh;
+            state.pageIdx = 0;
+            state.view = 'VIEW_READER';
+            triggerRefreshAnim('GC16');
+            logHw('TOC_JUMP', 'COALESCED_FULL_GC16', `跳转至 ${activeChapter().name} (已记录撤回锚点)`);
+            render();
+          };
+        });
+        return;
+      }
+
+      if (state.view === 'VIEW_SETTINGS') {
+        const items = [
+          { label: '1. 手机扫码传书/字体', val: '[ 📶 开启 (5分自关) ]', act: () => {
+              state.view = 'VIEW_WIFI_TRANSFER';
+              state.wifiTransferLog = '等待手机扫码连接... (无操作 05:00 后自动断电)';
+              triggerRefreshAnim('GC16');
+              logHw('WIFI_PORTAL_START', 'COALESCED_FULL_GC16', '按需拉起 esp_wifi(AP) + esp_http_server + qrcodegen 绘制双码');
+              render();
+            }
+          },
+          { label: '2. 电脑免拔卡传书', val: '[ 🔌 USB U盘模式 ]', act: () => {
+              state.view = 'VIEW_USB_MSC';
+              triggerRefreshAnim('GC16');
+              logHw('TINYUSB_MSC_MOUNT', 'COALESCED_FULL_GC16', '卸载 VFS FATFS，将 SDMMC 挂载至电脑 U 盘');
+              render();
+            }
+          },
+          { label: '3. 自动全刷间隔', val: `每 ${REFRESH_INTERVALS[state.gc16EveryIdx]} 页`, act: () => {
+              state.gc16EveryIdx = (state.gc16EveryIdx + 1) % REFRESH_INTERVALS.length;
+              triggerRefreshAnim('DU');
+              render();
+            }
+          },
+          { label: '4. 中文排版增强', val: state.cjkEnhance ? '禁则+挤压+重接 [开]' : '原样输出 [关]', act: () => {
+              state.cjkEnhance = !state.cjkEnhance;
+              triggerRefreshAnim('DU');
+              render();
+            }
+          },
+          { label: '5. 休眠锁屏画面', val: SLEEP_STYLES[state.sleepStyleIdx], act: () => {
+              state.sleepStyleIdx = (state.sleepStyleIdx + 1) % SLEEP_STYLES.length;
+              triggerRefreshAnim('DU');
+              render();
+            }
+          },
+          { label: '6. 操作导览与校准', val: '[ 🎓 重看导览 ] · -1.62V', act: () => {
+              state.view = 'VIEW_READER';
+              state.showOnboarding = true;
+              triggerRefreshAnim('GC16');
+              logHw('REPLAY_ONBOARDING', 'COALESCED_FULL_GC16', '重新唤出首启单屏线框交互导览蒙版');
+              render();
+            }
+          }
+        ];
+
+        const rows = items.map((it, i) => `
+          <div class="book-row ${state.settingFocusIdx === i ? 'focused' : ''}" data-sidx="${i}">
+            <span>${it.label}</span>
+            <span class="book-meta" style="color:#111; font-weight:600;">${it.val}</span>
+          </div>`).join('');
+
+        screenEl.innerHTML = `
+          <div class="epd-topbar">
+            <span style="cursor:pointer;" id="setBack">◀ 返回书架</span>
+            <span>极简设置 (单页无嵌套)</span>
+          </div>
+          <div class="epd-body">
+            <div class="book-list" style="padding-top:6px;">${rows}</div>
+          </div>
+          <div class="epd-footer">
+            <span>墨简 PicoPure v1.0</span>
+            <span>Wi-Fi/BLE: 硬件已断电</span>
+          </div>`;
+
+        document.getElementById('setBack').onclick = () => {
+          state.view = 'VIEW_LIBRARY';
+          triggerRefreshAnim('GC16');
+          render();
+        };
+        document.querySelectorAll('[data-sidx]').forEach(el => {
+          el.onclick = () => {
+            const idx = Number(el.dataset.sidx);
+            state.settingFocusIdx = idx;
+            items[idx].act();
+          };
+        });
+        return;
+      }
+
+      if (state.view === 'VIEW_WIFI_TRANSFER') {
+        const qrSvgSample = `
+          <svg class="qr-svg" viewBox="0 0 21 21" shape-rendering="crispEdges">
+            <rect width="21" height="21" fill="#fff"/>
+            <path fill="#111" d="M1,1h7v7h-7z M2,2v5h5v-5z M3,3h3v3h-3z M13,1h7v7h-7z M14,2v5h5v-5z M15,3h3v3h-3z M1,13h7v7h-7z M2,14v5h5v-5z M3,15h3v3h-3z M9,2h2v2h-2z M9,6h3v2h-3z M2,9h3v2h-3z M7,9h5v2h-5z M14,9h4v2h-4z M9,13h2v3h-2z M13,13h3v2h-3z M17,14h3v3h-3z M12,17h4v3h-4z M18,18h2v2h-2z"/>
+          </svg>`;
+        screenEl.innerHTML = `
+          <div class="epd-topbar">
+            <span style="cursor:pointer;" id="wifiStopTop">◀ 结束并断电</span>
+            <span style="font-size:11px;">闲置 04:58 自关</span>
+          </div>
+          <div class="epd-body" style="padding:12px 14px; align-items:center;">
+            <div style="font-size:13.5px; font-weight:700; margin-bottom:2px;">手机协同 · 传书 / 传字体 / 管文件</div>
+            <div style="font-size:10.5px; color:#555; margin-bottom:4px;">免墨水屏输密码 · 退出立即卸载网络栈零耗电</div>
+            <div class="qr-pair">
+              <div class="qr-box">
+                ${qrSvgSample}
+                <div style="font-size:10.5px; font-weight:600;">① 扫此连热点</div>
+                <div style="font-size:9.5px; color:#555; font-family:var(--font-mono);">PicoPure-8F2A</div>
+              </div>
+              <div class="qr-box">
+                ${qrSvgSample}
+                <div style="font-size:10.5px; font-weight:600;">② 打开手机管理页</div>
+                <div style="font-size:9.5px; color:#555; font-family:var(--font-mono);">http://192.168.4.1</div>
+              </div>
+            </div>
+            <div style="border:1px solid #aaa; background:#f3f2ee; width:100%; padding:8px 10px; border-radius:3px; font-size:11px; margin-bottom:10px;">
+              <div><strong>实时传输状态：</strong></div>
+              <div style="color:#111; margin-top:3px;">${state.wifiTransferLog}</div>
+            </div>
+            <div style="display:flex; gap:8px; width:100%;">
+              <button class="epd-btn" id="simPhoneUploadBtn" style="flex:1;">📱 模拟手机上传书/字体</button>
+              <button class="epd-btn active" id="exitWifiBtn" style="flex:1;">关闭射频返回</button>
+            </div>
+          </div>
+          <div class="epd-footer">
+            <span>按需射频已开启 (AP/STA)</span>
+            <span>/Books · /Fonts · /Dicts</span>
+          </div>`;
+
+        const closeWifiPortal = () => {
+          state.view = 'VIEW_LIBRARY';
+          triggerRefreshAnim('GC16');
+          logHw('WIFI_PORTAL_STOP', 'esp_wifi_stop() + deinit()', '彻底切断 Wi-Fi 射频回收 95KB SRAM，增量重扫书库与字库');
+          render();
+        };
+        document.getElementById('wifiStopTop').onclick = closeWifiPortal;
+        document.getElementById('exitWifiBtn').onclick = closeWifiPortal;
+        document.getElementById('simPhoneUploadBtn').onclick = () => {
+          if (!BOOKS.some(b => b.id === 'guwen')) {
+            BOOKS.unshift({
+              id: 'guwen',
+              title: '古文观止(手机刚传入).epub',
+              shortCover: '古文观止',
+              badge: 'EPUB · 无线传入',
+              progress: 0,
+              chapters: [{
+                name: '卷一 郑伯克段于鄢',
+                pages: [['初，郑武公娶于申，曰武姜，生庄公及共叔段。庄公寤生，惊姜氏，故名曰寤生，遂恶之。']]
+              }]
+            });
+          }
+          state.wifiTransferLog = '✓ 手机已上传《古文观止.epub》至 /Books，倒计时已重置为 05:00';
+          triggerRefreshAnim('DU');
+          logHw('HTTP_POST_UPLOAD', 'COALESCED_PARTIAL_DU', '手机端流式上传《古文观止.epub》落盘完成');
+          render();
+        };
+        return;
+      }
+
+      if (state.view === 'VIEW_USB_MSC') {
+        screenEl.innerHTML = `
+          <div class="epd-body" style="align-items:center; justify-content:center; padding:24px; text-align:center;">
+            <div style="font-size:28px; margin-bottom:10px;">🔌</div>
+            <div style="font-size:15px; font-weight:700; margin-bottom:8px;">USB U 盘传书模式已就绪</div>
+            <p style="font-size:12px; color:#444; margin-bottom:18px;">
+              电脑端已挂载 MicroSD 卡盘符。<br/>请直接将 <code>.txt / .epub</code> 拖入 <code>Books</code> 文件夹，字体拖入 <code>Fonts</code> 文件夹。
+            </p>
+            <button class="epd-btn active" id="exitUsbBtn">弹出并重扫本地书库</button>
+          </div>
+          <div class="epd-footer">
+            <span>TinyUSB MSC 活动</span>
+            <span>充电中 ⚡ 87%</span>
+          </div>`;
+        document.getElementById('exitUsbBtn').onclick = () => {
+          state.view = 'VIEW_LIBRARY';
+          triggerRefreshAnim('GC16');
+          logHw('TINYUSB_MSC_STOP', 'EPD_REFRESH_FULL_GC16', '重新挂载 /sdcard 并完成增量书籍扫描');
+          render();
+        };
+        return;
+      }
+
+      if (state.view === 'VIEW_LOW_BATTERY_CUTOFF') {
+        screenEl.innerHTML = `
+          <div class="epd-body" style="align-items:center; justify-content:center; padding:26px; text-align:center;">
+            <div style="border:2px solid #181818; padding:22px 16px; width:90%; background:#faf9f5;">
+              <div style="font-size:24px; margin-bottom:8px;">🪫</div>
+              <div style="font-size:15px; font-weight:700; margin-bottom:8px;">电量已达 3% 临界保护线</div>
+              <div style="font-size:11.5px; color:#333; line-height:1.6;">
+                已将《${book.title.replace(/\.(epub|txt)$/i, '')}》精确阅读偏移<br/>双备份写入 TF 卡 <code>.pos</code> 与内部 <code>LittleFS</code>。<br/><strong>请连接 Type-C 充电后按电源键开机。</strong>
+              </div>
+            </div>
+          </div>
+          <div class="reader-footer-minimal" style="justify-content:center;">
+            <span>SY7636A 高压已锁止 · CW32L010 主电源轨已切断</span>
+          </div>`;
+        return;
+      }
+
+      if (state.view === 'VIEW_SLEEP') {
+        if (state.sleepStyleIdx === 0) {
+          // 定格当前阅读页模式 (借鉴 kiikoread)：保留全部当前正文，仅叠加微型休眠角标并彻底断电
+          const wCfg = WEIGHT_LEVELS[state.weightIdx];
+          const cCfg = CONTRAST_MODES[state.contrastIdx];
+          const padH = MARGINS[state.marginIdx].padH;
+          const textStyle = `font-size:${state.fontSize}px; line-height:${LINE_HEIGHTS[state.lhIdx].val}; font-family:${FONTS[state.fontIdx].css}; font-weight:${wCfg.weight}; color:${cCfg.color}; text-indent:${state.cjkEnhance ? '2em' : '0'};`;
+          const paragraphs = ch.pages[state.pageIdx]
+            .map(p => `<p class="reader-p" style="${textStyle}">${p.replace(/<[^>]+>/g, '')}</p>`)
+            .join('');
+          screenEl.innerHTML = `
+            <div class="epd-body">
+              <div class="reader-canvas" style="padding-left:${padH}px; padding-right:${padH}px; opacity:0.94;">
+                ${state.pageIdx === 0 ? `<div class="reader-chapter-head" style="font-family:${FONTS[state.fontIdx].css};">${ch.name}</div>` : ''}
+                ${paragraphs}
+              </div>
+              <div class="sleep-retain-badge">已休眠定格 · 右侧电源键唤醒</div>
+            </div>
+            <div class="reader-footer-minimal" style="justify-content:center;">
+              <span>SY7636A 已断高压 · Deep Sleep 0 耗电保持正文</span>
+            </div>`;
+          return;
+        }
+
+        let sleepInner = '';
+        if (state.sleepStyleIdx === 1) {
+          // 确定性极简中式线装书封 (借鉴 kiikoread .cov)
+          const cleanName = book.title.replace(/\.(epub|txt)$/i, '');
+          sleepInner = `
+            <div style="border:2px solid #181818; padding:6px; width:72%; height:72%; background:#faf9f5; display:flex;">
+              <div style="border:1px solid #444; flex:1; position:relative; padding:18px; display:flex; justify-content:flex-end; align-items:flex-start;">
+                <div style="border:1.5px solid #111; padding:12px 8px; writing-mode:vertical-rl; font-family:var(--font-serif); font-size:18px; font-weight:700; letter-spacing:3px; background:#fff;">
+                  ${cleanName}
+                </div>
+                <div style="position:absolute; left:14px; bottom:14px; font-size:10.5px; color:#555; font-family:var(--font-mono);">
+                  [${book.badge}] · ${book.progress}%
+                </div>
+              </div>
+            </div>`;
+        } else if (state.sleepStyleIdx === 2) {
+          sleepInner = `
+            <div style="text-align:center; font-family:var(--font-kai);">
+              <div style="font-size:18px; margin-bottom:10px;">空山不见人，但闻人语响。</div>
+              <div style="font-size:12px; color:#555;">十一月廿八 · 墨简静读</div>
+            </div>`;
+        } else {
+          sleepInner = `<div style="font-size:12px; color:#888;">— 休眠中 · 短按右侧边框中部电源键唤醒 —</div>`;
+        }
+        screenEl.innerHTML = `
+          <div class="epd-body" style="align-items:center; justify-content:center;">
+            ${sleepInner}
+          </div>
+          <div class="reader-footer-minimal" style="justify-content:center;">
+            <span>SY7636A 已断电 · ESP32-S3 Deep Sleep (0 耗电常显)</span>
+          </div>`;
+      }
+    }
+
+    function openBook(idx) {
+      state.activeBookIdx = idx;
+      state.chapterIdx = 0;
+      state.pageIdx = 0;
+      state.view = 'VIEW_READER';
+      triggerRefreshAnim('GC16');
+      logHw('OPEN_BOOK', 'EPD_REFRESH_FULL_GC16', `滑动窗口秒开《${BOOKS[idx].title}》`);
+      render();
+    }
+
+    function jumpChapter(delta) {
+      const book = activeBook();
+      const next = state.chapterIdx + delta;
+      if (next >= 0 && next < book.chapters.length) {
+        state.lastJumpAnchor = {
+          bookIdx: state.activeBookIdx,
+          chapterIdx: state.chapterIdx,
+          pageIdx: state.pageIdx,
+          label: `${activeChapter().name.split(' ')[0]} 第${state.pageIdx + 1}页`
+        };
+        state.chapterIdx = next;
+        state.pageIdx = 0;
+        state.view = 'VIEW_READER';
+        triggerRefreshAnim('GC16');
+        logHw('CHAPTER_SWITCH', 'COALESCED_FULL_GC16', `切换至 ${activeChapter().name} (可呼出菜单一键撤回)`);
+        render();
+      } else {
+        logHw('CHAPTER_BOUNDARY', 'NONE', delta < 0 ? '已是第一章' : '已是最后一章');
+      }
+    }
+
+    function flipPage(delta, sourceEvt) {
+      const book = activeBook();
+      const ch = activeChapter();
+      let newPage = state.pageIdx + delta;
+
+      if (newPage < 0) {
+        if (state.chapterIdx > 0) {
+          state.chapterIdx--;
+          state.pageIdx = activeChapter().pages.length - 1;
+        } else {
+          logHw(sourceEvt, 'NONE', '已到达全书首页');
+          return;
+        }
+      } else if (newPage >= ch.pages.length) {
+        if (state.chapterIdx < book.chapters.length - 1) {
+          state.chapterIdx++;
+          state.pageIdx = 0;
+        } else {
+          logHw(sourceEvt, 'NONE', '已到达全书末页');
+          return;
+        }
+      } else {
+        state.pageIdx = newPage;
+      }
+
+      const pageHasGrayscaleImg = activeChapter().pages[state.pageIdx].includes('__INLINE_IMAGE_MAP__') && state.imageModeIdx === 0;
+      state.flipsSinceGc16++;
+      const threshold = REFRESH_INTERVALS[state.gc16EveryIdx];
+      if (pageHasGrayscaleImg) {
+        triggerRefreshAnim('GC16');
+        logHw(sourceEvt, 'AUTO_IMG_GC16 (~620ms)', '检测到本页内嵌灰阶插图，自动升级为单帧合并 16 灰阶刷新');
+      } else if (state.flipsSinceGc16 >= threshold) {
+        triggerRefreshAnim('GC16');
+        logHw(sourceEvt, 'EPD_REFRESH_FULL_GC16', `满 ${threshold} 页自动触发 GC16 全刷消残影`);
+      } else {
+        triggerRefreshAnim('DU');
+        logHw(sourceEvt, 'EPD_REFRESH_FAST_DU (~180ms)', `命中 PSRAM 字形缓存极速翻页 (${state.flipsSinceGc16}/${threshold})`);
+      }
+      render();
+    }
+
+    // 三颗电容按键事件分发
+    function handleCapKey(keyNum) {
+      const isLong = state.longPressMode;
+      const tag = `KEY${keyNum}_${isLong ? 'LONG' : 'SHORT'}`;
+
+      if (state.showOnboarding) {
+        state.showOnboarding = false;
+        triggerRefreshAnim('DU');
+        logHw(tag, 'NVS_SET(first_boot_done=1)', '按键消散首启导览蒙版');
+        render();
+        return;
+      }
+
+      if (state.view === 'VIEW_SLEEP' || state.view === 'VIEW_LOW_BATTERY_CUTOFF') {
+        logHw(tag, 'IGNORED', '休眠/低电断电保护中，仅响应机身边框中部实体 POWER 键');
+        return;
+      }
+
+      if (state.view === 'VIEW_IMAGE_LIGHTBOX') {
+        if (keyNum === 1 || keyNum === 3) {
+          document.getElementById('lbToggleZoom')?.click();
+        } else if (keyNum === 2) {
+          document.getElementById('lbCloseTop')?.click();
+        }
+        return;
+      }
+
+      if (state.view === 'VIEW_FOOTNOTE_POPOVER' || state.view === 'VIEW_DICT_POPOVER') {
+        if (state.view === 'VIEW_DICT_POPOVER' && keyNum === 1 && DICT_ENTRIES[state.activeDictKey]) {
+          document.getElementById('dictShrinkBtn')?.click();
+          return;
+        }
+        if (state.view === 'VIEW_DICT_POPOVER' && keyNum === 3 && DICT_ENTRIES[state.activeDictKey]) {
+          document.getElementById('dictExpandBtn')?.click();
+          return;
+        }
+        state.view = 'VIEW_READER';
+        triggerRefreshAnim('DU');
+        logHw(tag, 'COALESCED_PARTIAL_DU', '关闭底部半屏卡片回到原正文');
+        render();
+        return;
+      }
+
+      if (state.view === 'VIEW_FONT_SETTINGS') {
+        const rows = document.querySelectorAll('[data-fidx]');
+        if (keyNum === 1) {
+          if (isLong) {
+            state.fontPanelTab = 1 - state.fontPanelTab;
+            state.fontFocusRow = 0;
+            triggerRefreshAnim('DU');
+            logHw(tag, 'EPD_REFRESH_FAST_DU', `切换字体面板页签至 Tab ${state.fontPanelTab + 1}`);
+            render();
+          } else if (rows.length) {
+            state.fontFocusRow = (state.fontFocusRow - 1 + rows.length) % rows.length;
+            triggerRefreshAnim('DU');
+            render();
+          }
+        } else if (keyNum === 3) {
+          if (isLong) {
+            const nextP = (state.activePresetIdx + 1 + PRESETS.length) % PRESETS.length;
+            const chips = document.querySelectorAll('[data-pidx]');
+            if (chips[nextP]) chips[nextP].click();
+          } else if (rows.length) {
+            state.fontFocusRow = (state.fontFocusRow + 1) % rows.length;
+            triggerRefreshAnim('DU');
+            render();
+          }
+        } else if (keyNum === 2) {
+          if (isLong) {
+            document.getElementById('fontApplyBack').click();
+          } else if (rows[state.fontFocusRow]) {
+            rows[state.fontFocusRow].click();
+          }
+        }
+        return;
+      }
+
+      if (state.view === 'VIEW_READER') {
+        const dirMul = ORIENTATIONS[state.orientIdx].flipDir;
+        if (keyNum === 1) {
+          isLong ? jumpChapter(-1 * dirMul) : flipPage(-1 * dirMul, tag);
+        } else if (keyNum === 2) {
+          if (isLong) {
+            state.view = 'VIEW_LIBRARY';
+            triggerRefreshAnim('GC16');
+            logHw(tag, 'COALESCED_FULL_GC16', '长按中键：一键逃生返回本地书架');
+            render();
+          } else {
+            state.view = 'VIEW_READER_MENU';
+            triggerRefreshAnim('DU');
+            logHw(tag, 'COALESCED_PARTIAL_GC16', '短按中键：呼出阅读快捷菜单');
+            render();
+          }
+        } else if (keyNum === 3) {
+          if (isLong) {
+            triggerRefreshAnim('GC16');
+            logHw(tag, 'COALESCED_FULL_GC16', '长按右键：手动触发全局 GC16 清残影 (SY7636A 温补已应用)');
+            render();
+          } else {
+            flipPage(1 * dirMul, tag);
+          }
+        }
+        return;
+      }
+
+      if (state.view === 'VIEW_READER_MENU') {
+        if (keyNum === 2) {
+          state.view = isLong ? 'VIEW_LIBRARY' : 'VIEW_READER';
+          triggerRefreshAnim(isLong ? 'GC16' : 'DU');
+          logHw(tag, isLong ? 'EPD_REFRESH_FULL_GC16' : 'EPD_REFRESH_FAST_DU', isLong ? '返回书架' : '收起快捷菜单');
+          render();
+        } else if (keyNum === 1) {
+          state.fontSize = Math.max(12, state.fontSize - 1);
+          triggerRefreshAnim('DU');
+          logHw(tag, 'EPD_REFRESH_FAST_DU', `减小字号至 ${state.fontSize * 2}px`);
+          render();
+        } else if (keyNum === 3) {
+          state.fontSize = Math.min(19, state.fontSize + 1);
+          triggerRefreshAnim('DU');
+          logHw(tag, 'EPD_REFRESH_FAST_DU', `增大字号至 ${state.fontSize * 2}px`);
+          render();
+        }
+        return;
+      }
+
+      if (state.view === 'VIEW_LIBRARY') {
+        const total = BOOKS.length + 1;
+        if (keyNum === 1) {
+          state.selectedLibIdx = (state.selectedLibIdx - 1 + total) % total;
+          triggerRefreshAnim('DU');
+          logHw(tag, 'EPD_REFRESH_FAST_DU', '书架焦点上移');
+          render();
+        } else if (keyNum === 3) {
+          state.selectedLibIdx = (state.selectedLibIdx + 1) % total;
+          triggerRefreshAnim('DU');
+          logHw(tag, 'EPD_REFRESH_FAST_DU', '书架焦点下移');
+          render();
+        } else if (keyNum === 2) {
+          if (isLong) {
+            state.view = 'VIEW_SETTINGS';
+            triggerRefreshAnim('GC16');
+            logHw(tag, 'EPD_REFRESH_FULL_GC16', '长按中键：进入系统设置页');
+            render();
+          } else {
+            const targetBook = state.selectedLibIdx === 0 ? state.activeBookIdx : state.selectedLibIdx - 1;
+            openBook(targetBook);
+          }
+        }
+        return;
+      }
+
+      if (state.view === 'VIEW_SETTINGS') {
+        const rows = document.querySelectorAll('[data-sidx]');
+        if (keyNum === 1 && rows.length) {
+          state.settingFocusIdx = (state.settingFocusIdx - 1 + rows.length) % rows.length;
+          triggerRefreshAnim('DU');
+          logHw(tag, 'EPD_REFRESH_FAST_DU', '设置项焦点上移');
+          render();
+        } else if (keyNum === 3 && rows.length) {
+          state.settingFocusIdx = (state.settingFocusIdx + 1) % rows.length;
+          triggerRefreshAnim('DU');
+          logHw(tag, 'EPD_REFRESH_FAST_DU', '设置项焦点下移');
+          render();
+        } else if (keyNum === 2) {
+          if (isLong) {
+            state.view = 'VIEW_LIBRARY';
+            triggerRefreshAnim('GC16');
+            logHw(tag, 'EPD_REFRESH_FULL_GC16', '长按中键：保存并返回书架');
+            render();
+          } else if (rows[state.settingFocusIdx]) {
+            rows[state.settingFocusIdx].click();
+          }
+        }
+        return;
+      }
+
+      if (state.view === 'VIEW_TOC') {
+        const totalCh = activeBook().chapters.length;
+        if (keyNum === 1) {
+          state.chapterIdx = (state.chapterIdx - 1 + totalCh) % totalCh;
+          triggerRefreshAnim('DU');
+          logHw(tag, 'EPD_REFRESH_FAST_DU', '目录焦点上移');
+          render();
+        } else if (keyNum === 3) {
+          state.chapterIdx = (state.chapterIdx + 1) % totalCh;
+          triggerRefreshAnim('DU');
+          logHw(tag, 'EPD_REFRESH_FAST_DU', '目录焦点下移');
+          render();
+        } else if (keyNum === 2) {
+          state.pageIdx = 0;
+          state.view = 'VIEW_READER';
+          triggerRefreshAnim('GC16');
+          logHw(tag, 'EPD_REFRESH_FULL_GC16', isLong ? '取消目录返回正文' : `跳转至 ${activeChapter().name}`);
+          render();
+        }
+        return;
+      }
+
+      if (state.view === 'VIEW_USB_MSC' || state.view === 'VIEW_WIFI_TRANSFER') {
+        if (keyNum === 2) {
+          const wasWifi = state.view === 'VIEW_WIFI_TRANSFER';
+          state.view = 'VIEW_LIBRARY';
+          triggerRefreshAnim('GC16');
+          logHw(tag, 'COALESCED_FULL_GC16', wasWifi ? '关闭 Wi-Fi 射频并重扫本地书库' : '退出 USB 传书并重扫本地书库');
+          render();
+        }
+      }
+    }
+
+    document.getElementById('btnKey1').onclick = () => handleCapKey(1);
+    document.getElementById('btnKey2').onclick = () => handleCapKey(2);
+    document.getElementById('btnKey3').onclick = () => handleCapKey(3);
+
+    document.getElementById('btnPower').onclick = () => {
+      if (state.view === 'VIEW_SLEEP' || state.view === 'VIEW_LOW_BATTERY_CUTOFF') {
+        state.view = state.prevViewBeforeSleep || 'VIEW_READER';
+        triggerRefreshAnim('GC16');
+        logHw('POWER_WAKE', 'COALESCED_FULL_GC16', '实体电源键唯一唤醒源触发 (<800ms)，恢复原视图');
+      } else {
+        state.showOnboarding = false;
+        state.prevViewBeforeSleep = (state.view === 'VIEW_READER_MENU' || state.view === 'VIEW_FOOTNOTE_POPOVER' || state.view === 'VIEW_DICT_POPOVER') ? 'VIEW_READER' : state.view;
+        state.view = 'VIEW_SLEEP';
+        const isRetain = state.sleepStyleIdx === 0;
+        triggerRefreshAnim(isRetain ? 'DU' : 'GC16');
+        logHw('POWER_SLEEP', isRetain ? 'COALESCED_PARTIAL_DU + CST836U_HIBERNATE' : 'COALESCED_FULL_GC16 + CST836U_HIBERNATE',
+          isRetain ? '定格当前页，关闭触控防口袋误触，断高压进 Deep Sleep' : '合成锁屏，关闭触控防口袋误触，进 Deep Sleep');
+      }
+      render();
+    };
+
+    function cycleOrientation() {
+      state.orientIdx = (state.orientIdx + 1) % ORIENTATIONS.length;
+      const cur = ORIENTATIONS[state.orientIdx];
+      const shell = document.getElementById('deviceShell');
+      const layout = document.getElementById('simLayout');
+      shell.classList.remove('orient-90', 'orient-180', 'orient-270');
+      if (cur.cls) shell.classList.add(cur.cls);
+      layout.classList.toggle('is-landscape', cur.isLandscape);
+
+      const btnOr = document.getElementById('btnToggleLeftHand');
+      btnOr.classList.toggle('on', state.orientIdx !== 0);
+      btnOr.textContent = `🔄 方向：${cur.label}`;
+
+      if (cur.isLandscape) {
+        document.getElementById('lblKey1Sym').textContent = '▲ 上键';
+        document.getElementById('lblKey1Sub').textContent = '上一页';
+        document.getElementById('lblKey3Sym').textContent = '▼ 下键';
+        document.getElementById('lblKey3Sub').textContent = '下一页';
+      } else {
+        document.getElementById('lblKey1Sym').textContent = '◀ KEY1';
+        document.getElementById('lblKey3Sym').textContent = 'KEY3 ▶';
+        document.getElementById('lblKey1Sub').textContent = cur.flipDir === -1 ? '下一页(镜像)' : '上一页 / 上移';
+        document.getElementById('lblKey3Sub').textContent = cur.flipDir === -1 ? '上一页(镜像)' : '下一页 / 下移';
+      }
+
+      triggerRefreshAnim('GC16');
+      logHw(`ROTATE_${cur.code}DEG`, 'COALESCED_FULL_GC16', cur.isLandscape
+        ? `切换至 ${cur.label} (1216×684 原生并口直推，下巴变为侧握柄，默认开启双栏书页)`
+        : `切换至 ${cur.label} (684×1216 竖屏)`);
+      render();
+    }
+
+    document.getElementById('toggleLongPress').onclick = (e) => {
+      state.longPressMode = !state.longPressMode;
+      e.currentTarget.classList.toggle('on', state.longPressMode);
+      e.currentTarget.textContent = state.longPressMode ? '模拟长按：开' : '模拟长按：关';
+    };
+
+    document.getElementById('toggleZones').onclick = (e) => {
+      state.showTouchZones = !state.showTouchZones;
+      e.currentTarget.classList.toggle('on', state.showTouchZones);
+      render();
+    };
+
+    document.getElementById('btnShowOnboard').onclick = () => {
+      state.view = 'VIEW_READER';
+      state.showOnboarding = true;
+      triggerRefreshAnim('GC16');
+      logHw('FIRST_BOOT_COACH', 'COALESCED_FULL_GC16', '叠加展示首启单屏线框交互导览蒙版');
+      render();
+    };
+
+    document.getElementById('btnToggleLeftHand').onclick = cycleOrientation;
+
+    document.getElementById('btnSimCrashGuard').onclick = () => {
+      state.fontIdx = 3; // 自动回退内置安全圆体
+      state.crashBanner = '⚠️ 上次文件异常已自动跳过，已恢复安全字体';
+      state.view = 'VIEW_LIBRARY';
+      triggerRefreshAnim('GC16');
+      logHw('RTC_NOINIT_CRASH_GUARD', 'SAFE_MODE_RECOVERY', '检测到打开途中 ESP_RST_PANIC，自动拦截死循环并回退内置安全字体与书架');
+      render();
+    };
+
+    document.getElementById('btnSimLowBat').onclick = () => {
+      state.prevViewBeforeSleep = 'VIEW_READER';
+      state.view = 'VIEW_LOW_BATTERY_CUTOFF';
+      triggerRefreshAnim('GC16');
+      logHw('PMU_BAT_3PCT_CUTOFF', 'DUAL_BACKUP + PMU_POWER_OFF', '电量 3% 触发临界保护：同步落盘 TF卡+LittleFS 后切断主电源轨');
+      render();
+    };
+
+    // 初始化启动日志与首屏渲染
+    logHw('BOOT_INIT', 'EPD_REFRESH_FULL_GC16', 'CW32L010 读取校准 VCOM=-1620mV，直达上次阅读页');
+    render();
+  </script>
+</body>
+</html>

@@ -103,6 +103,8 @@ typedef struct {
     esp_err_t (*en_fn)(bool on);
     esp_err_t (*vcom_en_fn)(bool on);
     int (*pgood_fn)(void);
+    void (*i2c_lock_fn)(void);
+    void (*i2c_unlock_fn)(void);
     uint16_t en_settle_ms;
     uint16_t pgood_timeout_ms;
     uint16_t poweroff_hold_ms;
@@ -143,6 +145,9 @@ esp_err_t sy7636a_power_off(sy7636a_handle_t h);
 bool sy7636a_rails_on(sy7636a_handle_t h);
 
 esp_err_t sy7636a_read(sy7636a_handle_t h, sy7636a_status_t* status);
+/// 仅读温度寄存器（1 次 I2C 事务），供刷屏温补使用。
+/// / Read only the temperature register (single I2C transaction) for EPD thermal LUT lookup.
+esp_err_t sy7636a_read_temp(sy7636a_handle_t h, int8_t* out_temp_c);
 const sy7636a_status_t* sy7636a_last(sy7636a_handle_t h);
 const sy7636a_power_config_t* sy7636a_get_config(sy7636a_handle_t h);
 

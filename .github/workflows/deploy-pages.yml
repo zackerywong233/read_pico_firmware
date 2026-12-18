@@ -1,0 +1,73 @@
+name: deploy browser flasher
+
+on:
+  push:
+    branches: [pico-os]
+    paths:
+      - ".github/workflows/deploy-pages.yml"
+      - "web/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare browser flasher with latest released firmware
+        id: prepare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name')"
+          source_version="$(python3 -c 'import json; print(json.load(open("web/manifest.json", encoding="utf-8"))["version"])')"
+          if [[ "$source_version" != "$release_tag" ]]; then
+            echo "Skipping Pages deploy: source manifest is $source_version; latest release is $release_tag. The release workflow deploys the new version after publishing it."
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p dist public
+          gh release download "$release_tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "pico-os-${release_tag}-full.bin" \
+            --dir dist
+          cp -R web/. public/
+          python3 - "$release_tag" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          manifest_path = pathlib.Path("public/manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          manifest["version"] = sys.argv[1]
+          manifest_path.write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          cp "dist/pico-os-${release_tag}-full.bin" public/pico-os-merged.bin
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/configure-pages@v5
+        if: steps.prepare.outputs.deploy == 'true'
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.prepare.outputs.deploy == 'true'
+        with:
+          name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
+          path: public
+      - name: Deploy browser flasher
+        uses: actions/deploy-pages@v4
+        if: steps.prepare.outputs.deploy == 'true'
+        with:
+          artifact_name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}

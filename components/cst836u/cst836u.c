@@ -47,14 +47,21 @@ static bool gpio_ok(gpio_num_t gpio) {
 
 static esp_err_t read_regs(cst836u_handle_t h, uint8_t reg, uint8_t* data, size_t length) {
     esp_err_t err = i2c_master_transmit(h->dev, &reg, 1, I2C_TIMEOUT_MS);
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        if (err == ESP_ERR_TIMEOUT && h->bus) (void)i2c_master_bus_reset(h->bus);
+        return err;
+    }
     esp_rom_delay_us(5);
-    return i2c_master_receive(h->dev, data, length, I2C_TIMEOUT_MS);
+    err = i2c_master_receive(h->dev, data, length, I2C_TIMEOUT_MS);
+    if (err == ESP_ERR_TIMEOUT && h->bus) (void)i2c_master_bus_reset(h->bus);
+    return err;
 }
 
 static esp_err_t write_cmd(cst836u_handle_t h, uint16_t cmd) {
     uint8_t buf[2] = { (uint8_t)(cmd >> 8), (uint8_t)(cmd & 0xFF) };
-    return i2c_master_transmit(h->dev, buf, sizeof(buf), I2C_TIMEOUT_MS);
+    esp_err_t err = i2c_master_transmit(h->dev, buf, sizeof(buf), I2C_TIMEOUT_MS);
+    if (err == ESP_ERR_TIMEOUT && h->bus) (void)i2c_master_bus_reset(h->bus);
+    return err;
 }
 
 static esp_err_t int_as_input(cst836u_handle_t h) {

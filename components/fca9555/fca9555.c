@@ -21,6 +21,7 @@
 static const char* TAG = "fca9555";
 
 struct fca9555_dev_t {
+    i2c_master_bus_handle_t bus;
     i2c_master_dev_handle_t dev;
     gpio_num_t int_gpio;
     int timeout_ms;
@@ -64,14 +65,18 @@ static esp_err_t cfg_int_gpio(gpio_num_t gpio) {
 }
 
 static esp_err_t xfer_read(fca9555_handle_t h, uint8_t start, uint8_t* data, size_t n) {
-    // 先写指针再 Repeated START（手册图 5/6）。
-    // / Pointer write then Repeated START (datasheet Figure 5/6).
-    return i2c_master_transmit_receive(h->dev, &start, 1, data, n, h->timeout_ms);
+    // 先写指针再 Repeated START（手册图 5/6）；总线超时时自动复位释放钳死。
+    // / Pointer write then Repeated START (datasheet Figure 5/6); reset bus on timeout.
+    esp_err_t err = i2c_master_transmit_receive(h->dev, &start, 1, data, n, h->timeout_ms);
+    if (err == ESP_ERR_TIMEOUT && h->bus) (void)i2c_master_bus_reset(h->bus);
+    return err;
 }
 
 static esp_err_t xfer_write(fca9555_handle_t h, uint8_t reg, uint8_t value) {
     uint8_t data[2] = { reg, value };
-    return i2c_master_transmit(h->dev, data, sizeof(data), h->timeout_ms);
+    esp_err_t err = i2c_master_transmit(h->dev, data, sizeof(data), h->timeout_ms);
+    if (err == ESP_ERR_TIMEOUT && h->bus) (void)i2c_master_bus_reset(h->bus);
+    return err;
 }
 
 esp_err_t fca9555_init(i2c_master_bus_handle_t bus_handle, const fca9555_config_t* config,
@@ -81,6 +86,7 @@ esp_err_t fca9555_init(i2c_master_bus_handle_t bus_handle, const fca9555_config_
     fca9555_handle_t h = calloc(1, sizeof(*h));
     if (h == NULL) return ESP_ERR_NO_MEM;
 
+    h->bus = bus_handle;
     h->int_gpio = config->int_gpio;
     h->timeout_ms = config->i2c_timeout_ms ? (int)config->i2c_timeout_ms
                                        : CONFIG_FCA9555_I2C_TIMEOUT_MS;

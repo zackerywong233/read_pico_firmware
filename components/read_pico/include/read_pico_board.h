@@ -43,6 +43,10 @@ extern "C" {
 extern const EpdBoardDefinition epd_board_read_pico;
 
 i2c_master_bus_handle_t read_pico_i2c_bus(void);
+/// 获取/释放板级共享 I2C 递归互斥锁，避免触控、PMU、SY7636A 与 SD_CD 跨任务并发撞线。
+/// Acquire/release the board-wide recursive I2C bus mutex across touch, PMU, SY7636A, and SD_CD tasks.
+void read_pico_i2c_lock(void);
+void read_pico_i2c_unlock(void);
 sy7636a_handle_t read_pico_sy7636a(void);
 fca9555_handle_t read_pico_fca9555(void);
 
@@ -99,6 +103,9 @@ esp_err_t read_pico_touch_reset(void);
 /// high=false 拉低复位，high=true 放开。扩展口页要分两帧画脉冲时用。
 /// / high=false asserts RST, high=true releases. IOE page draws the pulse in two frames.
 esp_err_t read_pico_tp_rst(bool high);
+/// 确保自板级初始化释放 TP_RST 起已满 CST836U 50ms 上电窗口（若已由并发初始化覆盖则 0ms 返回）。
+/// Ensure >=50ms elapsed since board_init released TP_RST for CST836U boot (0ms wait if already covered).
+void read_pico_touch_wait_ready(void);
 
 /// 读一遍 9555 输入。INT# 不锁存，输入稳定后会自行松开；浅睡前/醒后都要调。
 /// / Read 9555 inputs. INT# is not latched and releases once inputs are stable;
