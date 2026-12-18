@@ -128,9 +128,20 @@ struct pp_book_doc {
     pp_typeset_page_t last_laid_page;
     bool              has_last_page;
 
-    // 目录与本章页内脚注表
+    // 目录与本章页内脚注表（目录表按需倍增至 PP_BOOK_MAX_CHAPTERS，普通书零浪费）
+    // TOC table (grown on demand up to PP_BOOK_MAX_CHAPTERS) and per-chapter footnotes
     int                 chapter_count;
-    pp_chapter_entry_t  chapters[PP_BOOK_MAX_CHAPTERS];
+    int                 chapter_cap;
+    pp_chapter_entry_t *chapters;
+    // EPUB 目录项可选 #fragment 锚点（仅当目录含 #id 时按需分配，流式格式零占用）
+    // Optional EPUB TOC #fragment IDs (allocated on demand only when fragments exist)
+    char               *chapter_frag_pool;
+    size_t              chapter_frag_used;
+    size_t              chapter_frag_cap;
+    uint32_t           *chapter_frag_off;
+    uint16_t           *chapter_frag_block;
+    uint16_t            loading_spine;
+    bool                loading_spine_active;
     uint8_t             footnote_count;
     pp_footnote_entry_t footnotes[PP_BOOK_MAX_FOOTNOTES];
 
@@ -201,6 +212,108 @@ static pp_rich_block_t *doc_push_block(pp_book_doc_t *doc) {
     pp_rich_block_t *blk = &doc->blocks[doc->block_count++];
     memset(blk, 0, sizeof(*blk));
     return blk;
+}
+
+// 按需倍增目录表（初始 64 条仅占 ~6.6KB，支持多达 PP_BOOK_MAX_CHAPTERS=2048 章长篇小说）。
+// Grow TOC array on demand (starts at 64 entries ~= 6.6KB; supports up to 2048-chapter novels).
+static bool doc_ensure_chapter_cap(pp_book_doc_t *doc, int min_cap) {
+    if (!doc || min_cap <= 0 || min_cap > PP_BOOK_MAX_CHAPTERS) return false;
+    if (doc->chapter_cap >= min_cap && doc->chapters) return true;
+    int next_cap = doc->chapter_cap ? (doc->chapter_cap * 2) : 64;
+    while (next_cap < min_cap) next_cap *= 2;
+    if (next_cap > PP_BOOK_MAX_CHAPTERS) next_cap = PP_BOOK_MAX_CHAPTERS;
+
+    pp_chapter_entry_t *nc = (pp_chapter_entry_t *)hal_psram_alloc((size_t)next_cap * sizeof(pp_chapter_entry_t));
+    if (!nc) return false;
+    if (doc->chapters && doc->chapter_count > 0) {
+        memcpy(nc, doc->chapters, (size_t)doc->chapter_count * sizeof(pp_chapter_entry_t));
+    }
+
+    if (doc->chapter_frag_off) {
+        uint32_t *nf_off = (uint32_t *)hal_psram_alloc((size_t)next_cap * sizeof(uint32_t));
+        uint16_t *nf_blk = (uint16_t *)hal_psram_alloc((size_t)next_cap * sizeof(uint16_t));
+        if (!nf_off || !nf_blk) {
+            hal_psram_free(nc);
+            if (nf_off) hal_psram_free(nf_off);
+            if (nf_blk) hal_psram_free(nf_blk);
+            return false;
+        }
+        memset(nf_off, 0xFF, (size_t)next_cap * sizeof(uint32_t));
+        memset(nf_blk, 0xFF, (size_t)next_cap * sizeof(uint16_t));
+        if (doc->chapter_count > 0) {
+            memcpy(nf_off, doc->chapter_frag_off, (size_t)doc->chapter_count * sizeof(uint32_t));
+            if (doc->chapter_frag_block) {
+                memcpy(nf_blk, doc->chapter_frag_block, (size_t)doc->chapter_count * sizeof(uint16_t));
+            }
+        }
+        hal_psram_free(doc->chapter_frag_off);
+        if (doc->chapter_frag_block) hal_psram_free(doc->chapter_frag_block);
+        doc->chapter_frag_off   = nf_off;
+        doc->chapter_frag_block = nf_blk;
+    }
+
+    if (doc->chapters) hal_psram_free(doc->chapters);
+    doc->chapters    = nc;
+    doc->chapter_cap = next_cap;
+    return true;
+}
+
+static pp_chapter_entry_t *doc_push_chapter(pp_book_doc_t *doc) {
+    if (!doc || doc->chapter_count >= PP_BOOK_MAX_CHAPTERS) return NULL;
+    if (!doc_ensure_chapter_cap(doc, doc->chapter_count + 1)) return NULL;
+    int idx = doc->chapter_count++;
+    pp_chapter_entry_t *ce = &doc->chapters[idx];
+    memset(ce, 0, sizeof(*ce));
+    if (doc->chapter_frag_off)   doc->chapter_frag_off[idx]   = 0xFFFFFFFFU;
+    if (doc->chapter_frag_block) doc->chapter_frag_block[idx] = 0xFFFFU;
+    return ce;
+}
+
+static void doc_set_chapter_fragment(pp_book_doc_t *doc, int idx, const char *frag) {
+    if (!doc || idx < 0 || idx >= doc->chapter_count || !frag || !frag[0]) return;
+    if (!doc->chapter_frag_off) {
+        int cap = doc->chapter_cap > 0 ? doc->chapter_cap : 64;
+        doc->chapter_frag_off   = (uint32_t *)hal_psram_alloc((size_t)cap * sizeof(uint32_t));
+        doc->chapter_frag_block = (uint16_t *)hal_psram_alloc((size_t)cap * sizeof(uint16_t));
+        if (!doc->chapter_frag_off || !doc->chapter_frag_block) {
+            if (doc->chapter_frag_off)   { hal_psram_free(doc->chapter_frag_off);   doc->chapter_frag_off   = NULL; }
+            if (doc->chapter_frag_block) { hal_psram_free(doc->chapter_frag_block); doc->chapter_frag_block = NULL; }
+            return;
+        }
+        memset(doc->chapter_frag_off, 0xFF, (size_t)cap * sizeof(uint32_t));
+        memset(doc->chapter_frag_block, 0xFF, (size_t)cap * sizeof(uint16_t));
+    }
+    size_t flen = strlen(frag);
+    if (flen > 96U) flen = 96U;
+    if (doc->chapter_frag_used + flen + 1U > doc->chapter_frag_cap) {
+        size_t next_cap = doc->chapter_frag_cap ? (doc->chapter_frag_cap * 2U) : 1024U;
+        while (next_cap < doc->chapter_frag_used + flen + 1U) next_cap *= 2U;
+        if (next_cap > 128U * 1024U) return;
+        char *np = (char *)hal_psram_alloc(next_cap);
+        if (!np) return;
+        if (doc->chapter_frag_pool && doc->chapter_frag_used > 0U) {
+            memcpy(np, doc->chapter_frag_pool, doc->chapter_frag_used);
+        }
+        if (doc->chapter_frag_pool) hal_psram_free(doc->chapter_frag_pool);
+        doc->chapter_frag_pool = np;
+        doc->chapter_frag_cap  = next_cap;
+    }
+    doc->chapter_frag_off[idx] = (uint32_t)doc->chapter_frag_used;
+    memcpy(doc->chapter_frag_pool + doc->chapter_frag_used, frag, flen);
+    doc->chapter_frag_pool[doc->chapter_frag_used + flen] = '\0';
+    doc->chapter_frag_used += flen + 1U;
+}
+
+static void doc_reset_chapters(pp_book_doc_t *doc) {
+    if (!doc) return;
+    doc->chapter_count     = 0;
+    doc->chapter_frag_used = 0;
+    if (doc->chapter_frag_off && doc->chapter_cap > 0) {
+        memset(doc->chapter_frag_off, 0xFF, (size_t)doc->chapter_cap * sizeof(uint32_t));
+    }
+    if (doc->chapter_frag_block && doc->chapter_cap > 0) {
+        memset(doc->chapter_frag_block, 0xFF, (size_t)doc->chapter_cap * sizeof(uint16_t));
+    }
 }
 
 /* ---- 格式识别与文件名探测 / Format Identification ---- */
@@ -869,14 +982,15 @@ static int hex_nibble(char c) {
     return -1;
 }
 
-static void resolve_epub_rel_path(const char *base_file, const char *href, char *out, size_t cap) {
-    char combined[PP_MAX_PATH * 2] = { 0 };
+static void resolve_epub_rel_path_ex(const char *base_file, const char *href, bool decode_pct,
+                                     char *out, size_t cap) {
+    char combined[PP_MAX_PATH * 3] = { 0 };
     if (!href) { out[0] = '\0'; return; }
 
-    char clean_href[PP_MAX_PATH];
+    char clean_href[PP_MAX_PATH * 2];
     size_t hi = 0;
     for (size_t i = 0; href[i] && href[i] != '#' && href[i] != '?' && hi + 1 < sizeof(clean_href); ++i) {
-        if (href[i] == '%' && href[i + 1] && href[i + 2]) {
+        if (decode_pct && href[i] == '%' && href[i + 1] && href[i + 2]) {
             int h1 = hex_nibble(href[i + 1]);
             int h2 = hex_nibble(href[i + 2]);
             if (h1 >= 0 && h2 >= 0) {
@@ -927,6 +1041,55 @@ static void resolve_epub_rel_path(const char *base_file, const char *href, char 
         pos += sl;
     }
     out[pos] = '\0';
+}
+
+static void resolve_epub_rel_path(const char *base_file, const char *href, char *out, size_t cap) {
+    resolve_epub_rel_path_ex(base_file, href, true, out, cap);
+}
+
+static void extract_epub_fragment(const char *href, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!href) return;
+    const char *hash = strchr(href, '#');
+    if (!hash || !hash[1]) return;
+    hash++;
+    size_t oi = 0;
+    for (size_t i = 0; hash[i] && hash[i] != '?' && oi + 1 < cap; ++i) {
+        if (hash[i] == '%' && hash[i + 1] && hash[i + 2]) {
+            int h1 = hex_nibble(hash[i + 1]);
+            int h2 = hex_nibble(hash[i + 2]);
+            if (h1 >= 0 && h2 >= 0) {
+                out[oi++] = (char)((h1 << 4) | h2);
+                i += 2;
+                continue;
+            }
+        }
+        out[oi++] = hash[i];
+    }
+    out[oi] = '\0';
+}
+
+static int epub_resolve_zip_idx(const pp_book_doc_t *doc, const char *base_file,
+                                const char *href, bool is_img) {
+    char target[PP_MAX_PATH];
+    resolve_epub_rel_path_ex(base_file, href, true, target, sizeof(target));
+    int zidx = is_img
+        ? epub_zip_find_image_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
+                                 doc->zip_ht, doc->zip_ht_mask, target)
+        : epub_zip_find_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
+                           doc->zip_ht, doc->zip_ht_mask, target);
+    if (zidx < 0 && href && strchr(href, '%') != NULL) {
+        // 兜底：少数 EPUB 归档内文件名保留原始 %XX 转义，回退按未解码路径再查一次。
+        // Fallback: retry without %XX decoding for EPUBs whose ZIP entries store literal %XX.
+        resolve_epub_rel_path_ex(base_file, href, false, target, sizeof(target));
+        zidx = is_img
+            ? epub_zip_find_image_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
+                                     doc->zip_ht, doc->zip_ht_mask, target)
+            : epub_zip_find_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
+                               doc->zip_ht, doc->zip_ht_mask, target);
+    }
+    return zidx;
 }
 
 /* ---- XML / HTML 属性、实体与 Base64 辅助 / Markup & Base64 Helpers ---- */
@@ -1310,9 +1473,47 @@ static const char *find_closing_raw_tag_ci(const char *p, const char *tag_name) 
     return NULL;
 }
 
+// 在 EPUB 单 Spine 内匹配目录 #fragment 对应的元素 id/name，记录其落点块号。
+// Match element id/name attributes against EPUB TOC #fragments on the active spine and record block index.
+static void record_epub_tag_anchor(pp_book_doc_t *doc, const char *tag,
+                                   const char *low_name, uint16_t blk_idx) {
+    if (!doc || !doc->loading_spine_active || !doc->chapter_frag_off ||
+        !doc->chapter_frag_block || !doc->chapter_frag_pool) {
+        return;
+    }
+    char aid[96] = { 0 };
+    bool got = xml_extract_attr(tag, "id", aid, sizeof(aid));
+    if (!got && low_name && strcmp(low_name, "a") == 0) {
+        got = xml_extract_attr(tag, "name", aid, sizeof(aid));
+    }
+    if (!got || !aid[0]) return;
+
+    const uint32_t sp = doc->loading_spine;
+    for (int i = 0; i < doc->chapter_count; ++i) {
+        if (doc->chapters[i].offset_or_spine != sp) continue;
+        uint32_t foff = doc->chapter_frag_off[i];
+        if (foff == 0xFFFFFFFFU || doc->chapter_frag_block[i] != 0xFFFFU) continue;
+        if (strcmp(doc->chapter_frag_pool + foff, aid) == 0) {
+            doc->chapter_frag_block[i] = blk_idx;
+        }
+    }
+}
+
 static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup,
                                      const char *base_href, bool preserve_plain_newlines) {
     doc->block_count = 0;
+
+    bool has_spine_frags = false;
+    if (doc->fmt == PP_FMT_EPUB && doc->loading_spine_active &&
+        doc->chapter_frag_off && doc->chapter_frag_block && doc->chapter_frag_pool) {
+        for (int i = 0; i < doc->chapter_count; ++i) {
+            if (doc->chapters[i].offset_or_spine == doc->loading_spine &&
+                doc->chapter_frag_off[i] != 0xFFFFFFFFU) {
+                doc->chapter_frag_block[i] = 0xFFFFU;
+                has_spine_frags = true;
+            }
+        }
+    }
 
     uint32_t *cp_arena = (uint32_t *)s_arenas->chapter_text_pool;
     size_t    cp_cap   = (s_arenas->chapter_text_cap - 8192U) / sizeof(uint32_t);
@@ -1414,6 +1615,7 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
                     blk_fn_start = fn_used;
                     active_fn_id = -1;
                 }
+                if (has_spine_frags) record_epub_tag_anchor(doc, tag, low_name, doc->block_count);
 
                 char src[256] = { 0 };
                 if (!xml_extract_attr(tag, "src", src, sizeof(src))) {
@@ -1460,6 +1662,9 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
             }
 
             if (strcmp(low_name, "a") == 0) {
+                if (!closing && has_spine_frags) {
+                    record_epub_tag_anchor(doc, tag, low_name, doc->block_count);
+                }
                 if (raw_self_close) continue;
                 if (!closing) {
                     char href[96] = { 0 }, etype[48] = { 0 }, cls[48] = { 0 };
@@ -1516,6 +1721,7 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
                     blk_fn_start = fn_used;
                     active_fn_id = -1;
                 }
+                if (has_spine_frags) record_epub_tag_anchor(doc, tag, low_name, doc->block_count);
                 pp_rich_block_t *hb = doc_push_block(doc);
                 if (hb) {
                     hb->kind = PP_BLK_HR;
@@ -1562,6 +1768,9 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
                     blk_fn_start = fn_used;
                     active_fn_id = -1;
                 }
+                if (!closing && has_spine_frags) {
+                    record_epub_tag_anchor(doc, tag, low_name, doc->block_count);
+                }
                 if (!raw_self_close) {
                     if (!closing) {
                         if (is_quote_tag) {
@@ -1577,6 +1786,8 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
                         cur_kind = (quote_depth > 0) ? PP_BLK_QUOTE : PP_BLK_PARAGRAPH;
                     }
                 }
+            } else if (!closing && has_spine_frags) {
+                record_epub_tag_anchor(doc, tag, low_name, doc->block_count);
             }
             continue;
         }
@@ -1671,6 +1882,15 @@ static bool parse_markup_into_blocks(pp_book_doc_t *doc, const char *utf8_markup
             b->kind       = PP_BLK_PARAGRAPH;
             b->codepoints = &k_space;
             b->cp_count   = 1;
+        }
+    }
+    if (has_spine_frags && doc->block_count > 0) {
+        for (int i = 0; i < doc->chapter_count; ++i) {
+            if (doc->chapters[i].offset_or_spine == doc->loading_spine &&
+                doc->chapter_frag_block[i] != 0xFFFFU &&
+                doc->chapter_frag_block[i] >= doc->block_count) {
+                doc->chapter_frag_block[i] = (uint16_t)(doc->block_count - 1U);
+            }
         }
     }
     return doc->block_count > 0;
@@ -1873,6 +2093,33 @@ static int epub_find_cover_in_opf_xml(FILE *fp, const epub_zip_entry_t *ents, co
     return -1;
 }
 
+// 在 [cur, end) 内前向查找指定起始标签，自动跳过 XML 注释并校验标签名边界。
+// Find opening tag `pat` within [cur, end), skipping XML comments and verifying tag-name boundaries.
+static const char *find_xml_tag_skip_comments(const char *cur, const char *end,
+                                              const char *pat, size_t pat_len) {
+    if (!cur || !pat || pat_len == 0U) return NULL;
+    const char *p = cur;
+    while (*p && (!end || p + pat_len <= end)) {
+        const char *lt = strchr(p, '<');
+        if (!lt || (end && lt + pat_len > end)) return NULL;
+        if (strncmp(lt, "<!--", 4) == 0) {
+            const char *ce = strstr(lt + 4, "-->");
+            if (!ce || (end && ce + 3 > end)) return NULL;
+            p = ce + 3;
+            continue;
+        }
+        if (memcmp(lt, pat, pat_len) == 0) {
+            char next_c = lt[pat_len];
+            if (next_c == '>' || next_c == '/' ||
+                next_c == ' ' || next_c == '\t' || next_c == '\r' || next_c == '\n') {
+                return lt;
+            }
+        }
+        p = lt + 1;
+    }
+    return NULL;
+}
+
 static bool epub_mount_structure(pp_book_doc_t *doc) {
     if (!epub_zip_parse_cd(doc->fp, doc->file_size, &doc->zip_entries, &doc->zip_names, &doc->zip_count)) {
         return false;
@@ -1886,6 +2133,9 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
     size_t   wcap = (work == s_arenas->chapter_text_pool)
         ? s_arenas->chapter_text_cap
         : s_arenas->epub_inflate_cap;
+    if (work == s_arenas->chapter_text_pool) {
+        s_chapter_pool_gen++;
+    }
 
     char opf_path[PP_MAX_PATH];
     uint8_t *opf_buf = NULL;
@@ -1919,10 +2169,11 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
         return false;
     }
     size_t n_items = 0;
-    char ncx_href[192] = { 0 };
-    char nav_href[192] = { 0 };
+    char ncx_href[PP_MAX_PATH * 2] = { 0 };
+    char nav_href[PP_MAX_PATH * 2] = { 0 };
     int32_t prop_cover_zidx = -1;
     int32_t heuristic_cover_zidx = -1;
+    int32_t spine_toc_zidx = -1;
 
     const char *p = xml;
     uint32_t item_scan = 0U;
@@ -1941,25 +2192,19 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
             const char *end = strchr(tag_s, '>');
             if (!end) break;
             size_t tlen = (size_t)(end - p + 1);
-            char tag[640];
+            char tag[768];
             if (tlen >= sizeof(tag)) tlen = sizeof(tag) - 1;
             memcpy(tag, p, tlen);
             tag[tlen] = '\0';
 
-            char id[64] = { 0 }, href[192] = { 0 }, media[64] = { 0 }, props[96] = { 0 };
+            char id[64] = { 0 }, href[PP_MAX_PATH * 2] = { 0 }, media[64] = { 0 }, props[96] = { 0 };
             if (xml_extract_attr(tag, "id", id, sizeof(id)) &&
                 xml_extract_attr(tag, "href", href, sizeof(href))) {
                 xml_extract_attr(tag, "media-type", media, sizeof(media));
                 xml_extract_attr(tag, "properties", props, sizeof(props));
                 bool is_img = is_raster_image_media(media, href);
 
-                char resolved[PP_MAX_PATH];
-                resolve_epub_rel_path(opf_path, href, resolved, sizeof(resolved));
-                int zidx = is_img
-                    ? epub_zip_find_image_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
-                                             doc->zip_ht, doc->zip_ht_mask, resolved)
-                    : epub_zip_find_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
-                                       doc->zip_ht, doc->zip_ht_mask, resolved);
+                int zidx = epub_resolve_zip_idx(doc, opf_path, href, is_img);
 
                 size_t id_len = strlen(id);
                 if (id_pool_used + id_len + 1U > id_pool_cap) {
@@ -2040,6 +2285,24 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
         }
         const char *tag_s = p + 1;
         if (strncasecmp(tag_s, "opf:", 4) == 0) tag_s += 4;
+        if (spine_toc_zidx < 0 && strncasecmp(tag_s, "spine", 5) == 0 &&
+            (tag_s[5] == ' ' || tag_s[5] == '\t' || tag_s[5] == '\r' || tag_s[5] == '\n')) {
+            const char *end = strchr(tag_s, '>');
+            if (end) {
+                size_t tlen = (size_t)(end - p + 1);
+                char tag[256];
+                if (tlen >= sizeof(tag)) tlen = sizeof(tag) - 1;
+                memcpy(tag, p, tlen);
+                tag[tlen] = '\0';
+                char toc_id[64] = { 0 };
+                if (xml_extract_attr(tag, "toc", toc_id, sizeof(toc_id)) && toc_id[0]) {
+                    int ti = opf_item_find_ht(items, id_pool, n_items, id_ht, id_ht_mask, toc_id, false);
+                    if (ti >= 0 && items[ti].zip_idx >= 0) {
+                        spine_toc_zidx = items[ti].zip_idx;
+                    }
+                }
+            }
+        }
         if (strncasecmp(tag_s, "itemref", 7) == 0 &&
             (tag_s[7] == ' ' || tag_s[7] == '\t' || tag_s[7] == '\r' || tag_s[7] == '\n')) {
             const char *end = strchr(tag_s, '>');
@@ -2087,63 +2350,60 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
         }
     }
 
-    doc->chapter_count = 0;
+    doc_reset_chapters(doc);
+    int ncx_zidx = -1;
+    char ncx_full[PP_MAX_PATH] = { 0 };
     if (ncx_href[0]) {
-        char ncx_full[PP_MAX_PATH];
-        resolve_epub_rel_path(opf_path, ncx_href, ncx_full, sizeof(ncx_full));
-        int nz = epub_zip_find_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
-                                  doc->zip_ht, doc->zip_ht_mask, ncx_full);
+        ncx_zidx = epub_resolve_zip_idx(doc, opf_path, ncx_href, false);
+        if (ncx_zidx >= 0) {
+            snprintf(ncx_full, sizeof(ncx_full), "%s",
+                     zip_entry_name(doc->zip_names, &doc->zip_entries[ncx_zidx]));
+        }
+    }
+    if (ncx_zidx < 0 && spine_toc_zidx >= 0 && spine_toc_zidx < (int32_t)doc->zip_count) {
+        ncx_zidx = (int)spine_toc_zidx;
+        snprintf(ncx_full, sizeof(ncx_full), "%s",
+                 zip_entry_name(doc->zip_names, &doc->zip_entries[ncx_zidx]));
+    }
+    if (ncx_zidx >= 0) {
         size_t nlen = 0;
         bool nheap = false;
-        uint8_t *nbuf = (nz >= 0) ? epub_extract_text_buf(doc->fp, &doc->zip_entries[nz],
-                                                          work, wcap, &nlen, &nheap) : NULL;
+        uint8_t *nbuf = epub_extract_text_buf(doc->fp, &doc->zip_entries[ncx_zidx],
+                                              work, wcap, &nlen, &nheap);
         if (nbuf) {
             // 先单次探测是否使用 ncx: 命名空间，并将 <content> 严格限制在 [np, next_np) 区间，
-            // 消除每个 navPoint 重复 3 次全文件 strstr（1MB NCX × 512 = >1.2GB 扫描触发 10s 看门狗重启）！
-            // Detect ncx: namespace once up-front and bound <content> to [np, next_np) to eliminate
-            // 3x full-file strstr() scans per navPoint (>1.2GB PSRAM scan causing 10s TWDT panic).
-            const bool use_ns = (strstr((const char *)nbuf, "<navPoint") == NULL) &&
-                                (strstr((const char *)nbuf, "<ncx:navPoint") != NULL);
+            // 跳过 XML 注释并消除每个 navPoint 重复 3 次全文件 strstr。
+            // Detect ncx: namespace once up-front, skip XML comments, and bound <content> to [np, next_np).
+            const char *nbuf_end = (const char *)nbuf + nlen;
+            const bool use_ns = (find_xml_tag_skip_comments((const char *)nbuf, nbuf_end, "<navPoint", 9U) == NULL) &&
+                                (find_xml_tag_skip_comments((const char *)nbuf, nbuf_end, "<ncx:navPoint", 13U) != NULL);
             const char *np_tag   = use_ns ? "<ncx:navPoint" : "<navPoint";
             const size_t np_tlen = use_ns ? 13U : 9U;
             const char *txt_open = use_ns ? "<ncx:text" : "<text";
             const char *txt_cls  = use_ns ? "</ncx:text>" : "</text>";
             const char *cnt_tag  = use_ns ? "<ncx:content" : "<content";
             const size_t cnt_len = use_ns ? 12U : 8U;
-            const char *nbuf_end = (const char *)nbuf + nlen;
 
-            const char *np = (const char *)nbuf;
-            while (*np && doc->chapter_count < PP_BOOK_MAX_CHAPTERS) {
-                np = strstr(np, np_tag);
-                if (!np) break;
-                const char *next_np = strstr(np + np_tlen, np_tag);
+            const char *np = find_xml_tag_skip_comments((const char *)nbuf, nbuf_end, np_tag, np_tlen);
+            while (np && doc->chapter_count < PP_BOOK_MAX_CHAPTERS) {
+                const char *next_np = find_xml_tag_skip_comments(np + np_tlen, nbuf_end, np_tag, np_tlen);
                 const char *c_lim   = next_np ? next_np : nbuf_end;
 
                 char label[PP_MAX_NAME] = { 0 };
                 extract_xml_tag_text_bounded(np, c_lim, txt_open, txt_cls, label, sizeof(label));
 
-                const char *c_tag = NULL;
-                for (const char *q = np + np_tlen; q + cnt_len < c_lim; ++q) {
-                    if (*q == '<' && memcmp(q, cnt_tag, cnt_len) == 0 &&
-                        (q[cnt_len] == ' ' || q[cnt_len] == '\t' || q[cnt_len] == '\r' || q[cnt_len] == '\n')) {
-                        c_tag = q;
-                        break;
-                    }
-                }
+                const char *c_tag = find_xml_tag_skip_comments(np + np_tlen, c_lim, cnt_tag, cnt_len);
                 if (c_tag) {
                     const char *ce = strchr(c_tag, '>');
                     if (ce && ce < c_lim) {
-                        char tag[384];
+                        char tag[768];
                         size_t tl = (size_t)(ce - c_tag + 1);
                         if (tl >= sizeof(tag)) tl = sizeof(tag) - 1;
                         memcpy(tag, c_tag, tl);
                         tag[tl] = '\0';
-                        char src[192];
+                        char src[PP_MAX_PATH * 2];
                         if (xml_extract_attr(tag, "src", src, sizeof(src))) {
-                            char target[PP_MAX_PATH];
-                            resolve_epub_rel_path(ncx_full, src, target, sizeof(target));
-                            int tz = epub_zip_find_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
-                                                      doc->zip_ht, doc->zip_ht_mask, target);
+                            int tz = epub_resolve_zip_idx(doc, ncx_full, src, false);
                             int sp = -1;
                             if (tz >= 0 && zip_to_spine) {
                                 sp = zip_to_spine[tz];
@@ -2153,39 +2413,58 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
                                 }
                             }
                             if (sp >= 0) {
-                                pp_chapter_entry_t *ce_out = &doc->chapters[doc->chapter_count++];
+                                int ci = doc->chapter_count;
+                                pp_chapter_entry_t *ce_out = doc_push_chapter(doc);
+                                if (!ce_out) break;
                                 snprintf(ce_out->title, sizeof(ce_out->title), "%s",
                                          label[0] ? label : "章节");
                                 ce_out->offset_or_spine = (uint32_t)sp;
                                 ce_out->pct_mark = (uint8_t)(((uint32_t)sp * 100U) / doc->spine_count);
+                                char frag[96] = { 0 };
+                                extract_epub_fragment(src, frag, sizeof(frag));
+                                if (frag[0]) doc_set_chapter_fragment(doc, ci, frag);
                             }
                         }
                     }
                 }
                 if ((doc->chapter_count & 63) == 0) hal_yield();
-                np = next_np ? next_np : nbuf_end;
+                np = next_np;
             }
             if (nheap) hal_psram_free(nbuf);
         }
     }
 
-    // EPUB 3 nav.xhtml 目录兜底（优先匹配 epub:type="toc" 且严格止于 </nav>，避免混入 landmarks/page-list）
-    // EPUB 3 nav.xhtml TOC fallback: prefer epub:type="toc" and bound strictly at </nav>.
-    if (doc->chapter_count == 0 && nav_href[0]) {
-        char nav_full[PP_MAX_PATH];
-        resolve_epub_rel_path(opf_path, nav_href, nav_full, sizeof(nav_full));
-        int nz = epub_zip_find_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
-                                  doc->zip_ht, doc->zip_ht_mask, nav_full);
+    // EPUB 3 nav.xhtml 目录兜底（当 NCX 缺失或仅含 1 条占位项且全书多章时接管，优先匹配 epub:type="toc" 且严格止于 </nav>）
+    // EPUB 3 nav.xhtml TOC fallback: used when NCX is absent or a 1-entry stub on multi-spine books; bound to </nav>.
+    if (nav_href[0] && (doc->chapter_count == 0 || (doc->chapter_count == 1 && doc->spine_count > 2))) {
+        bool had_stub = (doc->chapter_count == 1);
+        pp_chapter_entry_t stub_entry;
+        char stub_frag[96] = { 0 };
+        if (had_stub) {
+            stub_entry = doc->chapters[0];
+            if (doc->chapter_frag_off && doc->chapter_frag_pool &&
+                doc->chapter_frag_off[0] != 0xFFFFFFFFU) {
+                snprintf(stub_frag, sizeof(stub_frag), "%s",
+                         doc->chapter_frag_pool + doc->chapter_frag_off[0]);
+            }
+        }
+        int nz = epub_resolve_zip_idx(doc, opf_path, nav_href, false);
+        char nav_full[PP_MAX_PATH] = { 0 };
+        if (nz >= 0) {
+            snprintf(nav_full, sizeof(nav_full), "%s",
+                     zip_entry_name(doc->zip_names, &doc->zip_entries[nz]));
+        }
         size_t nlen = 0;
         bool nheap = false;
         uint8_t *nbuf = (nz >= 0) ? epub_extract_text_buf(doc->fp, &doc->zip_entries[nz],
                                                           work, wcap, &nlen, &nheap) : NULL;
         if (nbuf) {
+            doc_reset_chapters(doc);
+            const char *nbuf_end = (const char *)nbuf + nlen;
             const char *toc_start = NULL;
             const char *first_nav = NULL;
             const char *scan = (const char *)nbuf;
-            while ((scan = strstr(scan, "<nav")) != NULL) {
-                if (scan[4] != '>' && !isspace((unsigned char)scan[4])) { scan += 4; continue; }
+            while ((scan = find_xml_tag_skip_comments(scan, nbuf_end, "<nav", 4U)) != NULL) {
                 if (!first_nav) first_nav = scan;
                 const char *gt = strchr(scan, '>');
                 if (!gt) break;
@@ -2206,25 +2485,21 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
             }
             const char *np = toc_start ? toc_start : (first_nav ? first_nav : (const char *)nbuf);
             const char *nav_end = strstr(np, "</nav>");
-            while ((np = strstr(np, "<a")) != NULL &&
-                   (!nav_end || np < nav_end) &&
+            const char *a_lim = nav_end ? nav_end : nbuf_end;
+            while ((np = find_xml_tag_skip_comments(np, a_lim, "<a", 2U)) != NULL &&
                    doc->chapter_count < PP_BOOK_MAX_CHAPTERS) {
                 if ((doc->chapter_count & 63) == 0) hal_yield();
-                if (np[2] != ' ' && np[2] != '\t' && np[2] != '\r' && np[2] != '\n') { np += 2; continue; }
                 const char *gt = strchr(np, '>');
                 const char *ae = gt ? strstr(gt + 1, "</a>") : NULL;
-                if (!gt || !ae || (nav_end && ae > nav_end)) break;
+                if (!gt || !ae || ae > a_lim) break;
                 size_t tl = (size_t)(gt - np + 1);
-                char tag[384];
+                char tag[768];
                 if (tl >= sizeof(tag)) tl = sizeof(tag) - 1;
                 memcpy(tag, np, tl);
                 tag[tl] = '\0';
-                char href[192] = { 0 };
+                char href[PP_MAX_PATH * 2] = { 0 };
                 if (xml_extract_attr(tag, "href", href, sizeof(href))) {
-                    char target[PP_MAX_PATH];
-                    resolve_epub_rel_path(nav_full, href, target, sizeof(target));
-                    int tz = epub_zip_find_ht(doc->zip_entries, doc->zip_names, doc->zip_count,
-                                              doc->zip_ht, doc->zip_ht_mask, target);
+                    int tz = epub_resolve_zip_idx(doc, nav_full, href, false);
                     int sp = -1;
                     if (tz >= 0 && zip_to_spine) {
                         sp = zip_to_spine[tz];
@@ -2236,15 +2511,28 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
                     if (sp >= 0) {
                         char label[PP_MAX_NAME] = { 0 };
                         extract_xml_tag_text_bounded(np, ae + 4, "<a", "</a>", label, sizeof(label));
-                        pp_chapter_entry_t *ce_out = &doc->chapters[doc->chapter_count++];
+                        int ci = doc->chapter_count;
+                        pp_chapter_entry_t *ce_out = doc_push_chapter(doc);
+                        if (!ce_out) break;
                         snprintf(ce_out->title, sizeof(ce_out->title), "%s", label[0] ? label : "章节");
                         ce_out->offset_or_spine = (uint32_t)sp;
                         ce_out->pct_mark = (uint8_t)(((uint32_t)sp * 100U) / doc->spine_count);
+                        char frag[96] = { 0 };
+                        extract_epub_fragment(href, frag, sizeof(frag));
+                        if (frag[0]) doc_set_chapter_fragment(doc, ci, frag);
                     }
                 }
                 np = ae + 4;
             }
             if (nheap) hal_psram_free(nbuf);
+            if (had_stub && doc->chapter_count <= 1) {
+                doc_reset_chapters(doc);
+                pp_chapter_entry_t *ce_out = doc_push_chapter(doc);
+                if (ce_out) {
+                    *ce_out = stub_entry;
+                    if (stub_frag[0]) doc_set_chapter_fragment(doc, 0, stub_frag);
+                }
+            }
         }
     }
 
@@ -2252,7 +2540,8 @@ static bool epub_mount_structure(pp_book_doc_t *doc) {
 
     if (doc->chapter_count == 0) {
         for (uint16_t s = 0; s < doc->spine_count && doc->chapter_count < PP_BOOK_MAX_CHAPTERS; ++s) {
-            pp_chapter_entry_t *ce = &doc->chapters[doc->chapter_count++];
+            pp_chapter_entry_t *ce = doc_push_chapter(doc);
+            if (!ce) break;
             snprintf(ce->title, sizeof(ce->title), "第 %u 节", (unsigned)(s + 1));
             ce->offset_or_spine = s;
             ce->pct_mark = (uint8_t)(((uint32_t)s * 100U) / doc->spine_count);
@@ -2278,7 +2567,9 @@ static bool epub_load_spine(pp_book_doc_t *doc, uint16_t spine_idx) {
     if (!xhtml_buf) {
         return false;
     }
-    doc->footnote_count = 0;
+    doc->footnote_count       = 0;
+    doc->loading_spine        = spine_idx;
+    doc->loading_spine_active = true;
     precollect_aside_footnotes(doc, (const char *)xhtml_buf);
     bool ok = parse_markup_into_blocks(doc, (const char *)xhtml_buf,
                                        zip_entry_name(doc->zip_names, ent), false);
@@ -2296,6 +2587,7 @@ static bool epub_load_spine(pp_book_doc_t *doc, uint16_t spine_idx) {
                                           zip_entry_name(doc->zip_names, ent), false);
         }
     }
+    doc->loading_spine_active = false;
     return ok;
 }
 
@@ -2373,9 +2665,10 @@ static bool cbz_mount_structure(pp_book_doc_t *doc) {
     qsort(doc->spine_zip_idx, doc->spine_count, sizeof(uint16_t), cmp_cbz_zip_idx);
     doc->cover_zip_idx = (int32_t)doc->spine_zip_idx[0];
 
-    doc->chapter_count = 0;
+    doc_reset_chapters(doc);
     for (uint16_t s = 0; s < doc->spine_count && doc->chapter_count < PP_BOOK_MAX_CHAPTERS; s += 20) {
-        pp_chapter_entry_t *ce = &doc->chapters[doc->chapter_count++];
+        pp_chapter_entry_t *ce = doc_push_chapter(doc);
+        if (!ce) break;
         uint16_t end_p = (s + 20 < doc->spine_count) ? (s + 20) : doc->spine_count;
         snprintf(ce->title, sizeof(ce->title), "第 %u - %u 页", (unsigned)(s + 1), (unsigned)end_p);
         ce->offset_or_spine = s;
@@ -2603,14 +2896,18 @@ static bool fb2_mount_structure(pp_book_doc_t *doc) {
     if (!main_body || !main_end) {
         doc->sec_spans[0] = (slice_span_t){ 0, (uint32_t)xlen };
         doc->spine_count  = 1;
-        strncpy(doc->chapters[0].title, doc->title, sizeof(doc->chapters[0].title) - 1);
-        doc->chapter_count = 1;
+        doc_reset_chapters(doc);
+        pp_chapter_entry_t *ce0 = doc_push_chapter(doc);
+        if (ce0) {
+            strncpy(ce0->title, doc->title, sizeof(ce0->title) - 1);
+            ce0->offset_or_spine = 0;
+        }
         if (xheap) hal_psram_free(xml_buf);
         return true;
     }
 
-    doc->spine_count   = 0;
-    doc->chapter_count = 0;
+    doc->spine_count = 0;
+    doc_reset_chapters(doc);
     const char *sp = strchr(main_body, '>');
     sp = sp ? (sp + 1) : main_body;
     while (sp < main_end && doc->spine_count < EPUB_MAX_SPINE) {
@@ -2645,10 +2942,12 @@ static bool fb2_mount_structure(pp_book_doc_t *doc) {
             sec_head[hl] = '\0';
             char stitle[PP_MAX_NAME] = { 0 };
             extract_xml_tag_text(sec_head, "<title", "</title>", stitle, sizeof(stitle));
-            pp_chapter_entry_t *ce = &doc->chapters[doc->chapter_count++];
-            if (stitle[0]) snprintf(ce->title, sizeof(ce->title), "%s", stitle);
-            else snprintf(ce->title, sizeof(ce->title), "第 %u 节", (unsigned)(sidx + 1));
-            ce->offset_or_spine = sidx;
+            pp_chapter_entry_t *ce = doc_push_chapter(doc);
+            if (ce) {
+                if (stitle[0]) snprintf(ce->title, sizeof(ce->title), "%s", stitle);
+                else snprintf(ce->title, sizeof(ce->title), "第 %u 节", (unsigned)(sidx + 1));
+                ce->offset_or_spine = sidx;
+            }
         }
         sp = s_close;
     }
@@ -2656,8 +2955,12 @@ static bool fb2_mount_structure(pp_book_doc_t *doc) {
     if (doc->spine_count == 0) {
         doc->sec_spans[0] = (slice_span_t){ (uint32_t)(main_body - xml), (uint32_t)(main_end - main_body) };
         doc->spine_count  = 1;
-        strncpy(doc->chapters[0].title, doc->title, sizeof(doc->chapters[0].title) - 1);
-        doc->chapter_count = 1;
+        doc_reset_chapters(doc);
+        pp_chapter_entry_t *ce0 = doc_push_chapter(doc);
+        if (ce0) {
+            strncpy(ce0->title, doc->title, sizeof(ce0->title) - 1);
+            ce0->offset_or_spine = 0;
+        }
     }
     for (int i = 0; i < doc->chapter_count; ++i) {
         doc->chapters[i].pct_mark = (uint8_t)(((uint32_t)doc->chapters[i].offset_or_spine * 100U) /
@@ -2863,9 +3166,10 @@ static bool mobi_parse_header_internal(FILE *fp, uint32_t file_size,
     doc_opt->spine_count      = (uint16_t)((text_cnt + MOBI_RECS_PER_SPINE - 1) / MOBI_RECS_PER_SPINE);
     if (doc_opt->spine_count > EPUB_MAX_SPINE) doc_opt->spine_count = EPUB_MAX_SPINE;
 
-    doc_opt->chapter_count = 0;
+    doc_reset_chapters(doc_opt);
     for (uint16_t s = 0; s < doc_opt->spine_count && doc_opt->chapter_count < PP_BOOK_MAX_CHAPTERS; ++s) {
-        pp_chapter_entry_t *ce = &doc_opt->chapters[doc_opt->chapter_count++];
+        pp_chapter_entry_t *ce = doc_push_chapter(doc_opt);
+        if (!ce) break;
         snprintf(ce->title, sizeof(ce->title), "第 %u 节", (unsigned)(s + 1));
         ce->offset_or_spine = s;
         ce->pct_mark = (uint8_t)(((uint32_t)s * 100U) / doc_opt->spine_count);
@@ -3126,9 +3430,10 @@ static bool html_mount_structure(pp_book_doc_t *doc) {
     }
     if (doc->spine_count == 0) return false;
 
-    doc->chapter_count = 0;
+    doc_reset_chapters(doc);
     for (uint16_t s = 0; s < doc->spine_count && doc->chapter_count < PP_BOOK_MAX_CHAPTERS; ++s) {
-        pp_chapter_entry_t *ce = &doc->chapters[doc->chapter_count++];
+        pp_chapter_entry_t *ce = doc_push_chapter(doc);
+        if (!ce) break;
         if (s == 0 && htitle[0]) snprintf(ce->title, sizeof(ce->title), "%s", htitle);
         else snprintf(ce->title, sizeof(ce->title), "第 %u 节", (unsigned)(s + 1));
         ce->offset_or_spine = s;
@@ -3154,7 +3459,7 @@ static bool html_load_spine(pp_book_doc_t *doc, uint16_t spine_idx) {
 /* ---- 6. TXT / Markdown (.md) / RTF (.rtf) 字节流滑动窗口族 ---- */
 
 static bool is_cjk_numeral_or_digit(uint32_t cp) {
-    if (cp >= '0' && cp <= '9') return true;
+    if ((cp >= '0' && cp <= '9') || (cp >= 0xFF10U && cp <= 0xFF19U)) return true;
     switch (cp) {
         case 0x96F6U: case 0x4E00U: case 0x4E8CU: case 0x4E09U: case 0x56DBU:
         case 0x4E94U: case 0x516DU: case 0x4E03U: case 0x516BU: case 0x4E5DU:
@@ -3221,8 +3526,50 @@ static bool match_md_heading(const uint32_t *cps, size_t n, size_t *out_text_sta
     return true;
 }
 
+static void stream_try_emit_chapter_line(pp_book_doc_t *doc, const uint32_t *line_cps,
+                                         size_t line_len, uint32_t line_byte_off,
+                                         bool *in_md_fence) {
+    while (line_len > 0 && (line_cps[line_len - 1] == ' ' ||
+                            line_cps[line_len - 1] == '\t' ||
+                            line_cps[line_len - 1] == 0x3000U)) {
+        line_len--;
+    }
+    if (line_len == 0) return;
+    size_t trim_i = 0;
+    while (trim_i < line_len && (line_cps[trim_i] == ' ' || line_cps[trim_i] == '\t')) trim_i++;
+    bool fence_line = doc->fmt == PP_FMT_MD && trim_i + 2 < line_len &&
+        line_cps[trim_i] == '`' && line_cps[trim_i + 1] == '`' && line_cps[trim_i + 2] == '`';
+    size_t title_k = 0;
+    bool is_chap = false;
+    if (fence_line) {
+        *in_md_fence = !(*in_md_fence);
+    } else if (!(*in_md_fence) && doc->fmt == PP_FMT_MD && match_md_heading(line_cps, line_len, &title_k)) {
+        is_chap = true;
+    } else if (!(*in_md_fence) && line_len <= 40 && match_chinese_chapter_heading(line_cps, line_len)) {
+        while (title_k < line_len && (line_cps[title_k] == ' ' || line_cps[title_k] == '\t' || line_cps[title_k] == 0x3000U)) {
+            title_k++;
+        }
+        is_chap = true;
+    }
+    if (is_chap && doc->chapter_count < PP_BOOK_MAX_CHAPTERS) {
+        pp_chapter_entry_t *ce = doc_push_chapter(doc);
+        if (!ce) return;
+        size_t up = 0;
+        for (size_t k = title_k; k < line_len && up + 5 < sizeof(ce->title); ++k) {
+            char tmp[4];
+            size_t n = pp_utf8_encode(line_cps[k], tmp);
+            memcpy(ce->title + up, tmp, n);
+            up += n;
+        }
+        ce->title[up] = '\0';
+        ce->offset_or_spine = line_byte_off;
+        ce->pct_mark = doc->file_size > 0
+            ? (uint8_t)(((uint64_t)line_byte_off * 100ULL) / doc->file_size) : 0;
+    }
+}
+
 static void stream_scan_chapters(pp_book_doc_t *doc) {
-    doc->chapter_count = 0;
+    doc_reset_chapters(doc);
     char cache_path[PP_MAX_PATH] = { 0 };
     if (hal_storage_is_mounted() && doc->crc32 != 0) {
         pp_store_ensure_sd_dirs();
@@ -3231,8 +3578,9 @@ static void stream_scan_chapters(pp_book_doc_t *doc) {
         FILE *fc = fopen(cache_path, "rb");
         if (fc) {
             uint32_t magic = 0, cnt = 0;
-            if (fread(&magic, 4, 1, fc) == 1 && magic == 0x50494458U &&
-                fread(&cnt, 4, 1, fc) == 1 && cnt > 0 && cnt <= PP_BOOK_MAX_CHAPTERS) {
+            if (fread(&magic, 4, 1, fc) == 1 && magic == 0x50494459U &&
+                fread(&cnt, 4, 1, fc) == 1 && cnt > 0 && cnt <= PP_BOOK_MAX_CHAPTERS &&
+                doc_ensure_chapter_cap(doc, (int)cnt)) {
                 if (fread(doc->chapters, sizeof(pp_chapter_entry_t), cnt, fc) == cnt) {
                     bool idx_valid = true;
                     for (uint32_t ci = 0; ci < cnt; ++ci) {
@@ -3286,37 +3634,10 @@ static void stream_scan_chapters(pp_book_doc_t *doc) {
             uint32_t cp = pp_encoding_next_cp(doc->txt_enc, chunk, got, &pos);
             if (cp == '\r') continue;
             if (cp == '\n') {
-                size_t trim_i = 0;
-                while (trim_i < line_len && (line_cps[trim_i] == ' ' || line_cps[trim_i] == '\t')) trim_i++;
-                bool fence_line = doc->fmt == PP_FMT_MD && trim_i + 2 < line_len &&
-                    line_cps[trim_i] == '`' && line_cps[trim_i + 1] == '`' && line_cps[trim_i + 2] == '`';
-                size_t title_k = 0;
-                bool is_chap = false;
-                if (fence_line) {
-                    in_md_fence = !in_md_fence;
-                } else if (!in_md_fence && doc->fmt == PP_FMT_MD && match_md_heading(line_cps, line_len, &title_k)) {
-                    is_chap = true;
-                } else if (!in_md_fence && line_len > 0 && line_len <= 40 && match_chinese_chapter_heading(line_cps, line_len)) {
-                    while (title_k < line_len && (line_cps[title_k] == ' ' || line_cps[title_k] == 0x3000U)) title_k++;
-                    is_chap = true;
-                }
-                if (is_chap) {
-                    pp_chapter_entry_t *ce = &doc->chapters[doc->chapter_count++];
-                    size_t up = 0;
-                    for (size_t k = title_k; k < line_len && up + 5 < sizeof(ce->title); ++k) {
-                        char tmp[4];
-                        size_t n = pp_utf8_encode(line_cps[k], tmp);
-                        memcpy(ce->title + up, tmp, n);
-                        up += n;
-                    }
-                    ce->title[up] = '\0';
-                    ce->offset_or_spine = line_byte_off;
-                    ce->pct_mark = doc->file_size > 0
-                        ? (uint8_t)(((uint64_t)line_byte_off * 100ULL) / doc->file_size) : 0;
-                    if (doc->chapter_count >= PP_BOOK_MAX_CHAPTERS) break;
-                }
+                stream_try_emit_chapter_line(doc, line_cps, line_len, line_byte_off, &in_md_fence);
                 line_len = 0;
                 at_line_start = true;
+                if (doc->chapter_count >= PP_BOOK_MAX_CHAPTERS) break;
                 continue;
             }
             if (at_line_start) {
@@ -3332,16 +3653,21 @@ static void stream_scan_chapters(pp_book_doc_t *doc) {
             carry = 0;
         }
     }
+    if (line_len > 0 && doc->chapter_count < PP_BOOK_MAX_CHAPTERS) {
+        stream_try_emit_chapter_line(doc, line_cps, line_len, line_byte_off, &in_md_fence);
+    }
 
     if (doc->chapter_count == 0) {
-        pp_chapter_entry_t *ce = &doc->chapters[doc->chapter_count++];
-        strncpy(ce->title, "全文开始", sizeof(ce->title) - 1);
-        ce->offset_or_spine = doc->txt_bom_len;
-        ce->pct_mark = 0;
-    } else if (cache_path[0]) {
+        pp_chapter_entry_t *ce = doc_push_chapter(doc);
+        if (ce) {
+            strncpy(ce->title, "全文开始", sizeof(ce->title) - 1);
+            ce->offset_or_spine = doc->txt_bom_len;
+            ce->pct_mark = 0;
+        }
+    } else if (cache_path[0] && doc->chapters) {
         FILE *fw = fopen(cache_path, "wb");
         if (fw) {
-            uint32_t magic = 0x50494458U, cnt = (uint32_t)doc->chapter_count;
+            uint32_t magic = 0x50494459U, cnt = (uint32_t)doc->chapter_count;
             (void)fwrite(&magic, 4, 1, fw);
             (void)fwrite(&cnt, 4, 1, fw);
             (void)fwrite(doc->chapters, sizeof(pp_chapter_entry_t), cnt, fw);
@@ -4147,9 +4473,12 @@ pp_book_doc_t *pp_book_open(const char *path, const pp_config_t *cfg,
         }
 
         if (doc->fmt == PP_FMT_RTF) {
-            doc->chapter_count = 1;
-            strncpy(doc->chapters[0].title, "正文", sizeof(doc->chapters[0].title) - 1);
-            doc->chapters[0].offset_or_spine = 0;
+            doc_reset_chapters(doc);
+            pp_chapter_entry_t *ce0 = doc_push_chapter(doc);
+            if (ce0) {
+                strncpy(ce0->title, "正文", sizeof(ce0->title) - 1);
+                ce0->offset_or_spine = 0;
+            }
         } else {
             stream_scan_chapters(doc);
         }
@@ -4172,6 +4501,10 @@ void pp_book_close(pp_book_doc_t *doc) {
     if (doc->mobi_rec_offs) hal_psram_free(doc->mobi_rec_offs);
     if (doc->sec_spans) hal_psram_free(doc->sec_spans);
     if (doc->blocks) hal_psram_free(doc->blocks);
+    if (doc->chapters) hal_psram_free(doc->chapters);
+    if (doc->chapter_frag_pool) hal_psram_free(doc->chapter_frag_pool);
+    if (doc->chapter_frag_off) hal_psram_free(doc->chapter_frag_off);
+    if (doc->chapter_frag_block) hal_psram_free(doc->chapter_frag_block);
     if (doc->prefetch_page) hal_psram_free(doc->prefetch_page);
     hal_psram_free(doc);
 }
@@ -4686,7 +5019,7 @@ bool pp_book_jump_chapter(pp_book_doc_t *doc, int chapter_idx,
                           uint16_t canvas_w, uint16_t canvas_h,
                           const pp_config_t *cfg, pp_jump_anchor_t *out_undo,
                           pp_typeset_page_t *out_page) {
-    if (!doc || chapter_idx < 0 || chapter_idx >= doc->chapter_count) return false;
+    if (!doc || !doc->chapters || chapter_idx < 0 || chapter_idx >= doc->chapter_count) return false;
     capture_jump_anchor(doc, out_undo);
     doc->hist_top = 0;
 
@@ -4695,7 +5028,12 @@ bool pp_book_jump_chapter(pp_book_doc_t *doc, int chapter_idx,
     } else {
         uint16_t sp = (uint16_t)doc->chapters[chapter_idx].offset_or_spine;
         if (!book_load_spine_section(doc, sp)) return false;
-        doc->cur_block_idx   = 0;
+        uint16_t target_blk = 0;
+        if (doc->fmt == PP_FMT_EPUB && doc->chapter_frag_block &&
+            doc->chapter_frag_block[chapter_idx] < doc->block_count) {
+            target_blk = doc->chapter_frag_block[chapter_idx];
+        }
+        doc->cur_block_idx   = target_blk;
         doc->cur_cp_in_block = 0;
     }
     return pp_book_layout_current(doc, canvas_w, canvas_h, cfg, out_page);
@@ -4918,29 +5256,130 @@ const char *pp_book_badge(const pp_book_doc_t *doc) { return doc ? doc->badge : 
 int pp_book_chapter_count(const pp_book_doc_t *doc) { return doc ? doc->chapter_count : 0; }
 
 const pp_chapter_entry_t *pp_book_get_chapter(const pp_book_doc_t *doc, int idx) {
-    if (!doc || idx < 0 || idx >= doc->chapter_count) return NULL;
+    if (!doc || !doc->chapters || idx < 0 || idx >= doc->chapter_count) return NULL;
     return &doc->chapters[idx];
 }
 
 int pp_book_current_chapter_index(const pp_book_doc_t *doc) {
-    if (!doc || doc->chapter_count == 0) return 0;
-    uint32_t cur = is_byte_stream_fmt(doc->fmt) ? doc->cur_byte_off : doc->loaded_spine;
+    if (!doc || !doc->chapters || doc->chapter_count == 0) return 0;
+
+    if (is_byte_stream_fmt(doc->fmt)) {
+        // 先以本页首可见偏移定位页顶所属章节；若本页顶处于上一章尾部且页中出现了新章标题，
+        // 则立刻切换为页内首个新章（既消除页中切章/空行滞后，又确保同页多短章时「上一章」绝不前跳）。
+        // First locate the chapter active at page top; if the page top is mid-chapter and a new
+        // chapter heading appears on this page, advance immediately to the first new chapter on-page.
+        uint32_t page_start = doc->cur_byte_off;
+        uint32_t page_end   = page_start;
+        if (doc->has_last_page) {
+            if (doc->last_laid_page.start_offset > page_start) {
+                page_start = doc->last_laid_page.start_offset;
+                page_end   = page_start;
+            }
+            if (doc->last_laid_page.glyph_count > 0U) {
+                uint32_t last_g_off = doc->last_laid_page.glyphs[doc->last_laid_page.glyph_count - 1U].byte_offset;
+                if (last_g_off > page_end) page_end = last_g_off;
+            }
+        }
+        int start_ch = 0;
+        uint32_t start_off = 0;
+        bool have_start = false;
+        for (int i = 0; i < doc->chapter_count; ++i) {
+            uint32_t off = doc->chapters[i].offset_or_spine;
+            if (off <= page_start && (!have_start || off >= start_off)) {
+                start_ch   = i;
+                start_off  = off;
+                have_start = true;
+            }
+        }
+        if (have_start && start_off < doc->cur_byte_off && page_end > page_start) {
+            int first_on_page = -1;
+            uint32_t first_off = 0;
+            for (int i = 0; i < doc->chapter_count; ++i) {
+                uint32_t off = doc->chapters[i].offset_or_spine;
+                if (off > page_start && off <= page_end &&
+                    (first_on_page < 0 || off < first_off)) {
+                    first_on_page = i;
+                    first_off     = off;
+                }
+            }
+            if (first_on_page >= 0) return first_on_page;
+        }
+        return start_ch;
+    }
+
+    const uint32_t cur_spine = doc->loaded_spine;
     int best = 0;
-    uint32_t best_off = 0;
+    uint32_t best_spine = 0;
     bool have_best = false;
+    int same_spine_count = 0;
     for (int i = 0; i < doc->chapter_count; ++i) {
-        uint32_t off = doc->chapters[i].offset_or_spine;
-        if (off <= cur && (!have_best || off >= best_off)) {
+        uint32_t sp = doc->chapters[i].offset_or_spine;
+        if (sp == cur_spine) same_spine_count++;
+        if (sp <= cur_spine && (!have_best || sp >= best_spine)) {
             best = i;
-            best_off = off;
+            best_spine = sp;
             have_best = true;
         }
     }
+
+    // 单 XHTML 文件承载多个 #fragment 章节时，按当前页起止块号精确定位当前章节。
+    // When multiple EPUB TOC entries share one spine XHTML via #fragments, resolve by active page block range.
+    if (doc->fmt == PP_FMT_EPUB && have_best && best_spine == cur_spine &&
+        same_spine_count > 1 && doc->chapter_frag_off && doc->chapter_frag_block) {
+        const uint16_t cur_blk_start = doc->cur_block_idx;
+        uint16_t cur_blk_end = cur_blk_start;
+        if (doc->has_last_page) {
+            if (doc->last_laid_page.has_more) {
+                cur_blk_end = (doc->last_laid_page.next_cp_in_block > 0U)
+                    ? doc->last_laid_page.next_block_idx
+                    : (doc->last_laid_page.next_block_idx > 0U
+                           ? (uint16_t)(doc->last_laid_page.next_block_idx - 1U)
+                           : 0U);
+            } else if (doc->block_count > 0U) {
+                cur_blk_end = (uint16_t)(doc->block_count - 1U);
+            }
+            if (cur_blk_end < cur_blk_start) cur_blk_end = cur_blk_start;
+        }
+
+        int start_ch = -1;
+        uint16_t start_blk = 0;
+        int first_on_spine = -1;
+        for (int i = 0; i < doc->chapter_count; ++i) {
+            if (doc->chapters[i].offset_or_spine != cur_spine) continue;
+            if (first_on_spine < 0) first_on_spine = i;
+            bool has_frag = (doc->chapter_frag_off[i] != 0xFFFFFFFFU);
+            uint16_t ablk = has_frag ? doc->chapter_frag_block[i] : 0U;
+            if (has_frag && ablk == 0xFFFFU) continue;
+            if (ablk <= cur_blk_start && (start_ch < 0 || ablk >= start_blk)) {
+                start_ch  = i;
+                start_blk = ablk;
+            }
+        }
+        if (start_ch >= 0 && start_blk < cur_blk_start && cur_blk_end > cur_blk_start) {
+            int first_on_page = -1;
+            uint16_t first_blk = 0;
+            for (int i = 0; i < doc->chapter_count; ++i) {
+                if (doc->chapters[i].offset_or_spine != cur_spine) continue;
+                bool has_frag = (doc->chapter_frag_off[i] != 0xFFFFFFFFU);
+                uint16_t ablk = has_frag ? doc->chapter_frag_block[i] : 0U;
+                if (has_frag && ablk == 0xFFFFU) continue;
+                if (ablk > cur_blk_start && ablk <= cur_blk_end &&
+                    (first_on_page < 0 || ablk < first_blk)) {
+                    first_on_page = i;
+                    first_blk     = ablk;
+                }
+            }
+            if (first_on_page >= 0) return first_on_page;
+        }
+        if (start_ch >= 0) return start_ch;
+        if (first_on_spine >= 0) return first_on_spine;
+    }
+
     return best;
 }
 
 const char *pp_book_chapter_title(const pp_book_doc_t *doc) {
-    if (!doc || doc->chapter_count == 0) return "";
+    if (!doc || !doc->chapters || doc->chapter_count == 0) return "";
     return doc->chapters[pp_book_current_chapter_index(doc)].title;
 }
 

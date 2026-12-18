@@ -38,7 +38,7 @@ const state = {
   manifest: null,
   manifestReadyPromise: null,
   firmwareUrl: "./pico-os-merged.bin",
-  firmwareVersion: "v2.2.5",
+  firmwareVersion: "v2.2.6",
   expectedSha256: "",
   expectedSize: 0,
   installMode: "clean_erase", // "clean_erase" | "keep_settings"

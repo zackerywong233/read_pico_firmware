@@ -2408,7 +2408,7 @@ static bool test_firmware_audit_fixes(void) {
              "malformed BMP with INT32_MIN height is safely rejected");
 
     // 2. 验证 PP_FW_VERSION 与当前发布版本一致
-    T_ASSERT(strcmp(PP_FW_VERSION, "v2.2.5") == 0, "PP_FW_VERSION updated to v2.2.5");
+    T_ASSERT(strcmp(PP_FW_VERSION, "v2.2.6") == 0, "PP_FW_VERSION updated to v2.2.6");
 
     // 3. 验证 pp_store_save_progress_and_activity 单次写入不重复累加时长/会话
     char clean_sd[256], clean_lfs[256], books_dir[280], prog_dir[280];
@@ -7167,11 +7167,15 @@ static bool test_large_epub_and_large_font_regressions(void) {
             pp_book_doc_t *doc2 = pp_book_open(ncx_epub, &cfg2, NULL);
             T_ASSERT(doc2 != NULL, "2000-chapter EPUB with huge NCX & backslash paths opens cleanly inside 950KB headroom");
             if (doc2) {
-                T_ASSERT(pp_book_chapter_count(doc2) == PP_BOOK_MAX_CHAPTERS,
-                         "2000-chapter NCX parsed cleanly up to PP_BOOK_MAX_CHAPTERS (512) in O(N)");
+                T_ASSERT(pp_book_chapter_count(doc2) == n_big_ch,
+                         "2000-chapter NCX parsed all 2000 chapters cleanly in O(N)");
                 pp_typeset_page_t pg2;
                 T_ASSERT(pp_book_layout_current(doc2, 684, 1216, &cfg2, &pg2) && pg2.glyph_count > 5,
                          "2000-chapter EPUB lays out first chapter cleanly");
+                pp_jump_anchor_t undo2 = { 0 };
+                T_ASSERT(pp_book_jump_chapter(doc2, 1500, 684, 1216, &cfg2, &undo2, &pg2) &&
+                         strstr(pp_book_chapter_title(doc2), "1501") != NULL,
+                         "2000-chapter EPUB updates current chapter title accurately past chapter 512");
                 pp_book_close(doc2);
             }
             s_psram_limit_bytes = 0U;
@@ -7349,6 +7353,319 @@ static bool test_large_epub_and_large_font_regressions(void) {
     return true;
 }
 
+static bool test_chapter_footer_update_regressions(void) {
+    printf("[27/27] Testing reader footer chapter tracking (TXT/MD mid-page, EPUB #fragments, long href & stub NCX)...\n");
+
+    pp_psram_arenas_t arenas;
+    T_ASSERT(pp_arenas_init(&arenas), "chapter tracking arenas init");
+    pp_image_bind_arena(arenas.image_decode_pool, arenas.image_decode_cap);
+    pp_book_bind_arenas(&arenas);
+    T_ASSERT(pp_font_init(&arenas), "chapter tracking builtin font init");
+
+    pp_config_t cfg;
+    pp_config_set_defaults(&cfg);
+
+    char books_dir[320];
+    snprintf(books_dir, sizeof(books_dir), "%s/Books", hal_sdcard_root());
+    mkdir_p(books_dir);
+
+    // 1. TXT 页中切章 + 空行前导偏移 + 超过 512 章（600 章）验证。
+    // 1. TXT mid-page chapter heading, leading blank-line offset & >512-chapter (600-ch) tracking.
+    {
+        char txt_path[384];
+        snprintf(txt_path, sizeof(txt_path), "%s/midpage_600ch.txt", books_dir);
+        FILE *fp = fopen(txt_path, "wb");
+        T_ASSERT(fp != NULL, "create mid-page TXT fixture");
+        if (fp) {
+            fputs("第一章 开端\r\n", fp);
+            for (int p = 0; p < 16; ++p) {
+                fprintf(fp, "这是第一章第%d段正文内容，专门用来撑满第一页并留出若干行延续到第二页顶部。\r\n", p + 1);
+            }
+            fputs("\r\n第二章 页中现身\r\n这是紧接着出现在第二页中部的第二章正文内容，应当立刻刷新左下角章节名。\r\n\r\n",
+                  fp);
+            for (int c = 3; c <= 600; ++c) {
+                fprintf(fp, "第%d章 卷册续篇   \r\n正文段落测试内容编号%d。\r\n\r\n", c, c);
+            }
+            fclose(fp);
+        }
+        pp_book_doc_t *doc = pp_book_open(txt_path, &cfg, NULL);
+        T_ASSERT(doc != NULL, "open 600-chapter TXT");
+        if (doc) {
+            T_ASSERT(pp_book_chapter_count(doc) == 600,
+                     "600-chapter TXT scanned all 600 chapters including trailing-space headings");
+            pp_typeset_page_t pg;
+            T_ASSERT(pp_book_layout_current(doc, 684, 1216, &cfg, &pg) && pg.glyph_count > 10,
+                     "layout page 1 of 600-chapter TXT");
+            T_ASSERT(strstr(pp_book_chapter_title(doc), "第一章") != NULL,
+                     "TXT page 1 starting with 第一章 reports 第一章");
+
+            // 翻页直至第二章出现在页中（页顶仍在第一章尾部），左下角应在该页立刻更新为第二章。
+            const pp_chapter_entry_t *ch2 = pp_book_get_chapter(doc, 1);
+            bool saw_midpage_ch2 = false;
+            for (int step = 0; step < 10; ++step) {
+                if (!pp_book_next_page(doc, 684, 1216, &cfg, &pg)) break;
+                if (ch2 && pg.start_offset < ch2->offset_or_spine &&
+                    pg.glyph_count > 0 && pg.glyphs[pg.glyph_count - 1].byte_offset >= ch2->offset_or_spine) {
+                    T_ASSERT(strstr(pp_book_chapter_title(doc), "第二章") != NULL,
+                             "TXT mid-page chapter transition updates active chapter immediately");
+                    saw_midpage_ch2 = true;
+                    break;
+                }
+            }
+            T_ASSERT(saw_midpage_ch2, "verified TXT mid-page transition page where ch2 appears below page top");
+
+            // 跳到第 580 章（索引 579，超过旧 512 上限），验证左下角章节名正确更新。
+            pp_jump_anchor_t undo = { 0 };
+            T_ASSERT(pp_book_jump_chapter(doc, 579, 684, 1216, &cfg, &undo, &pg) &&
+                     strstr(pp_book_chapter_title(doc), "第580章") != NULL,
+                     "TXT chapter title updates accurately beyond old 512-chapter cap");
+
+            // 模拟游标落在某章前的 \r\n 空行上（早于该章行首 2 字节）：排版后仍应立即更新为该章。
+            const pp_chapter_entry_t *ch590 = pp_book_get_chapter(doc, 589);
+            T_ASSERT(ch590 != NULL && ch590->offset_or_spine > 4U, "get chapter 590 entry");
+            if (ch590 && ch590->offset_or_spine > 2U) {
+                T_ASSERT(pp_book_jump_to_anchor(doc, 0, 0, ch590->offset_or_spine - 2U,
+                                                684, 1216, &cfg, &undo, &pg) &&
+                         pp_book_current_chapter_index(doc) >= 589,
+                         "TXT leading blank-line offset right before chapter heading still updates chapter");
+            }
+            pp_book_close(doc);
+        }
+        remove(txt_path);
+    }
+
+    // 2. Markdown # 标题边界：未排入本页的下一章不提前跳变，排入本页后立即更新。
+    // 2. Markdown # heading boundary: never updates prematurely before heading fits on page.
+    {
+        char md_path[384];
+        snprintf(md_path, sizeof(md_path), "%s/md_chapter_boundary.md", books_dir);
+        FILE *fp = fopen(md_path, "wb");
+        T_ASSERT(fp != NULL, "create MD boundary fixture");
+        if (fp) {
+            fputs("# 第一章 序幕\n\n", fp);
+            for (int i = 0; i < 40; ++i) {
+                fputs("这是一段用来撑满第一页与第二页的 Markdown 正文内容，用来校验章节切换边界是否精确。\n\n", fp);
+            }
+            fputs("# 第二章 终章\n\n正文内容在此处继续展开，用于校验章节标题显示。\n", fp);
+            fclose(fp);
+        }
+        pp_book_doc_t *doc = pp_book_open(md_path, &cfg, NULL);
+        T_ASSERT(doc != NULL && pp_book_chapter_count(doc) == 2, "MD 2-chapter fixture opened");
+        if (doc) {
+            pp_typeset_page_t pg;
+            T_ASSERT(pp_book_layout_current(doc, 684, 1216, &cfg, &pg), "MD page 1 layout");
+            T_ASSERT(strstr(pp_book_chapter_title(doc), "第一章") != NULL,
+                     "MD page 1 reports 第一章");
+            bool saw_ch2 = false;
+            for (int step = 0; step < 30; ++step) {
+                if (!pp_book_next_page(doc, 684, 1216, &cfg, &pg)) break;
+                const char *ct = pp_book_chapter_title(doc);
+                if (strstr(ct, "第二章") != NULL) {
+                    saw_ch2 = true;
+                    // 验证触发第二章的该页确实包含第二章偏移之后的字形，绝不提前一页跳变。
+                    const pp_chapter_entry_t *c2 = pp_book_get_chapter(doc, 1);
+                    T_ASSERT(pg.glyph_count > 0 &&
+                             pg.glyphs[pg.glyph_count - 1].byte_offset >= c2->offset_or_spine,
+                             "MD switches to 第二章 only once 第二章 is visible on page");
+                    break;
+                }
+            }
+            T_ASSERT(saw_ch2, "MD paging reaches and updates footer to 第二章");
+            pp_book_close(doc);
+        }
+        remove(md_path);
+    }
+
+    // 3. EPUB 单 XHTML 多 #fragment 章节 + 长 URL 编码中文路径（>220B）+ NCX 注释跳过。
+    // 3. EPUB multi-chapter single XHTML (#fragments), long URL-encoded CJK href (>220B) & NCX comment skipping.
+    {
+        static const char k_container[] =
+            "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+            "<rootfiles><rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>";
+        // 构造超过 192B URL 编码长度的中文文件名（25 个汉字 × 9 = 225B），校验不再被 src[192] 截断丢章。
+        static const char k_long_cjk_zip[] =
+            "OEBPS/Text/长路径章节测试文件标题名称超过两百字节编码边界.xhtml";
+        static const char k_long_cjk_href[] =
+            "Text/%E9%95%BF%E8%B7%AF%E5%BE%84%E7%AB%A0%E8%8A%82%E6%B5%8B%E8%AF%95%E6%96%87%E4%BB%B6"
+            "%E6%A0%87%E9%A2%98%E5%90%8D%E7%A7%B0%E8%B6%85%E8%BF%87%E4%B8%A4%E7%99%BE%E5%AD%97%E8%8A%82"
+            "%E7%BC%96%E7%A0%81%E8%BE%B9%E7%95%8C.xhtml";
+
+        char opf[2048];
+        snprintf(opf, sizeof(opf),
+                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                 "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"2.0\">"
+                 "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>锚点与长路径测试</dc:title></metadata>"
+                 "<manifest>"
+                 "<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>"
+                 "<item id=\"s1\" href=\"Text/multi.xhtml\" media-type=\"application/xhtml+xml\"/>"
+                 "<item id=\"s2\" href=\"%s\" media-type=\"application/xhtml+xml\"/>"
+                 "</manifest>"
+                 "<spine toc=\"ncx\"><itemref idref=\"s1\"/><itemref idref=\"s2\"/></spine></package>",
+                 k_long_cjk_href);
+
+        char ncx[2048];
+        snprintf(ncx, sizeof(ncx),
+                 "<?xml version=\"1.0\" encoding=\"utf-8\"?><ncx><navMap>"
+                 "<!-- <navPoint id=\"commented\"><navLabel><text>注释假章</text></navLabel><content src=\"Text/multi.xhtml\"/></navPoint> -->"
+                 "<navPoint id=\"n1\"><navLabel><text>第一回 桃园</text></navLabel><content src=\"Text/multi.xhtml#sec_1\"/></navPoint>"
+                 "<navPoint id=\"n2\"><navLabel><text>第二回 怒鞭</text></navLabel><content src=\"Text/multi.xhtml#sec_2\"/></navPoint>"
+                 "<navPoint id=\"n3\"><navLabel><text>第三回 长路径章</text></navLabel><content src=\"%s\"/></navPoint>"
+                 "</navMap></ncx>",
+                 k_long_cjk_href);
+
+        size_t xcap = 32768U;
+        char *multi_xhtml = (char *)malloc(xcap);
+        T_ASSERT(multi_xhtml != NULL, "alloc multi-chapter XHTML buffer");
+        if (multi_xhtml) {
+            size_t pos = 0;
+            pos += (size_t)snprintf(multi_xhtml + pos, xcap - pos,
+                                    "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h2 id=\"sec_1\">第一回 桃园</h2>");
+            for (int i = 0; i < 30; ++i) {
+                pos += (size_t)snprintf(multi_xhtml + pos, xcap - pos,
+                                        "<p>第一回正文段落内容，填充多页以保证第二回位于后续页面中。</p>");
+            }
+            pos += (size_t)snprintf(multi_xhtml + pos, xcap - pos, "<a id=\"sec_2\"/><h2>第二回 怒鞭</h2>");
+            for (int i = 0; i < 12; ++i) {
+                pos += (size_t)snprintf(multi_xhtml + pos, xcap - pos,
+                                        "<p>第二回正文段落内容，翻到此页时左下角必须从第一回切换为第二回。</p>");
+            }
+            pos += (size_t)snprintf(multi_xhtml + pos, xcap - pos, "</body></html>");
+
+            static const char k_s2_xhtml[] =
+                "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h2>第三回 长路径章</h2><p>长文件名章节正文。</p></body></html>";
+
+            const char *zn[5] = {
+                "META-INF/container.xml", "OEBPS/content.opf", "OEBPS/toc.ncx",
+                "OEBPS/Text/multi.xhtml", k_long_cjk_zip
+            };
+            const uint8_t *zd[5] = {
+                (const uint8_t *)k_container, (const uint8_t *)opf, (const uint8_t *)ncx,
+                (const uint8_t *)multi_xhtml, (const uint8_t *)k_s2_xhtml
+            };
+            size_t zl[5] = {
+                sizeof(k_container) - 1U, strlen(opf), strlen(ncx),
+                pos, sizeof(k_s2_xhtml) - 1U
+            };
+            char epub_path[384];
+            snprintf(epub_path, sizeof(epub_path), "%s/frag_and_long_href.epub", books_dir);
+            T_ASSERT(write_stored_zip(epub_path, zn, zd, zl, 5), "write fragment + long-href EPUB");
+
+            pp_book_doc_t *doc = pp_book_open(epub_path, &cfg, NULL);
+            T_ASSERT(doc != NULL, "open fragment + long-href EPUB");
+            if (doc) {
+                T_ASSERT(pp_book_chapter_count(doc) == 3,
+                         "EPUB parsed all 3 chapters (skipping XML comment & preserving >220B URL-encoded href)");
+                pp_typeset_page_t pg;
+                T_ASSERT(pp_book_layout_current(doc, 684, 1216, &cfg, &pg), "layout EPUB page 1");
+                T_ASSERT(strstr(pp_book_chapter_title(doc), "第一回") != NULL,
+                         "EPUB page 1 of shared-spine XHTML reports 第一回 (not stuck on 第二回)");
+
+                bool saw_sec2 = false, saw_sec3 = false;
+                for (int step = 0; step < 30; ++step) {
+                    if (!pp_book_next_page(doc, 684, 1216, &cfg, &pg)) break;
+                    const char *ct = pp_book_chapter_title(doc);
+                    if (!saw_sec2 && strstr(ct, "第二回") != NULL) saw_sec2 = true;
+                    if (strstr(ct, "第三回") != NULL) { saw_sec3 = true; break; }
+                }
+                T_ASSERT(saw_sec2, "paging through shared-spine EPUB updates footer to 第二回 at #sec_2");
+                T_ASSERT(saw_sec3, "paging into >220B URL-encoded CJK spine updates footer to 第三回");
+
+                // 反向翻页与目录直跳 #sec_2 锚点验证。
+                pp_jump_anchor_t undo = { 0 };
+                T_ASSERT(pp_book_jump_chapter(doc, 1, 684, 1216, &cfg, &undo, &pg) &&
+                         pg.start_block_idx > 10 &&
+                         strstr(pp_book_chapter_title(doc), "第二回") != NULL,
+                         "pp_book_jump_chapter lands directly on #sec_2 block inside shared spine");
+                uint16_t sec2_blk = pg.start_block_idx;
+                bool reverted_to_sec1 = false;
+                for (int back = 0; back < 3; ++back) {
+                    if (!pp_book_prev_page(doc, 684, 1216, &cfg, &pg)) break;
+                    if (pg.next_block_idx <= sec2_blk) {
+                        T_ASSERT(strstr(pp_book_chapter_title(doc), "第一回") != NULL,
+                                 "pp_book_prev_page strictly before #sec_2 reverts footer cleanly back to 第一回");
+                        reverted_to_sec1 = true;
+                        break;
+                    }
+                }
+                T_ASSERT(reverted_to_sec1, "reverted back before #sec_2 within 3 prev-page steps");
+                pp_book_close(doc);
+            }
+            remove(epub_path);
+            free(multi_xhtml);
+        }
+    }
+
+    // 4. EPUB 3 占位单条 toc.ncx 自动回退至完整 nav.xhtml 目录验证。
+    // 4. EPUB 3 1-entry stub toc.ncx automatically falls back to multi-chapter nav.xhtml.
+    {
+        static const char k_container[] =
+            "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+            "<rootfiles><rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>";
+        static const char k_opf[] =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+            "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\">"
+            "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Stub NCX EPUB3</dc:title></metadata>"
+            "<manifest>"
+            "<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>"
+            "<item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>"
+            "<item id=\"c1\" href=\"c1.xhtml\" media-type=\"application/xhtml+xml\"/>"
+            "<item id=\"c2\" href=\"c2.xhtml\" media-type=\"application/xhtml+xml\"/>"
+            "<item id=\"c3\" href=\"c3.xhtml\" media-type=\"application/xhtml+xml\"/>"
+            "</manifest>"
+            "<spine toc=\"ncx\"><itemref idref=\"c1\"/><itemref idref=\"c2\"/><itemref idref=\"c3\"/></spine></package>";
+        static const char k_stub_ncx[] =
+            "<?xml version=\"1.0\"?><ncx><navMap><navPoint id=\"p1\"><navLabel><text>开始阅读</text></navLabel>"
+            "<content src=\"c1.xhtml\"/></navPoint></navMap></ncx>";
+        static const char k_nav[] =
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>"
+            "<nav epub:type=\"toc\"><ol>"
+            "<li><a href=\"c1.xhtml\">卷一 启程</a></li>"
+            "<li><a href=\"c2.xhtml\">卷二 深入</a></li>"
+            "<li><a href=\"c3.xhtml\">卷三 归途</a></li>"
+            "</ol></nav></body></html>";
+        static const char k_ch[] =
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>章节内容测试。</p></body></html>";
+
+        const char *zn[7] = {
+            "META-INF/container.xml", "OEBPS/content.opf", "OEBPS/toc.ncx", "OEBPS/nav.xhtml",
+            "OEBPS/c1.xhtml", "OEBPS/c2.xhtml", "OEBPS/c3.xhtml"
+        };
+        const uint8_t *zd[7] = {
+            (const uint8_t *)k_container, (const uint8_t *)k_opf, (const uint8_t *)k_stub_ncx,
+            (const uint8_t *)k_nav, (const uint8_t *)k_ch, (const uint8_t *)k_ch, (const uint8_t *)k_ch
+        };
+        size_t zl[7] = {
+            sizeof(k_container) - 1U, sizeof(k_opf) - 1U, sizeof(k_stub_ncx) - 1U,
+            sizeof(k_nav) - 1U, sizeof(k_ch) - 1U, sizeof(k_ch) - 1U, sizeof(k_ch) - 1U
+        };
+        char epub3_path[384];
+        snprintf(epub3_path, sizeof(epub3_path), "%s/stub_ncx_nav.epub", books_dir);
+        T_ASSERT(write_stored_zip(epub3_path, zn, zd, zl, 7), "write EPUB3 stub-NCX fixture");
+
+        pp_book_doc_t *doc = pp_book_open(epub3_path, &cfg, NULL);
+        T_ASSERT(doc != NULL && pp_book_chapter_count(doc) == 3,
+                 "EPUB3 stub 1-entry toc.ncx automatically adopts 3-chapter nav.xhtml TOC");
+        if (doc) {
+            pp_typeset_page_t pg;
+            T_ASSERT(pp_book_layout_current(doc, 684, 1216, &cfg, &pg) &&
+                     strstr(pp_book_chapter_title(doc), "卷一") != NULL,
+                     "EPUB3 spine 0 reports 卷一");
+            T_ASSERT(pp_book_next_page(doc, 684, 1216, &cfg, &pg) &&
+                     strstr(pp_book_chapter_title(doc), "卷二") != NULL,
+                     "EPUB3 spine 1 updates footer to 卷二");
+            T_ASSERT(pp_book_next_page(doc, 684, 1216, &cfg, &pg) &&
+                     strstr(pp_book_chapter_title(doc), "卷三") != NULL,
+                     "EPUB3 spine 2 updates footer to 卷三");
+            pp_book_close(doc);
+        }
+        remove(epub3_path);
+    }
+
+    pp_font_shutdown();
+    pp_arenas_free(&arenas);
+    return true;
+}
+
 int main(void) {
     char tmp_tpl[] = "/tmp/picopure_test_XXXXXX";
     char *base = mkdtemp(tmp_tpl);
@@ -7394,6 +7711,7 @@ ok = ok && test_streamed_font_sleep_resume_and_fallback();
     ok = ok && test_security_and_hardening_regressions();
     ok = ok && test_v223_audit_and_ux_regressions();
     ok = ok && test_large_epub_and_large_font_regressions();
+    ok = ok && test_chapter_footer_update_regressions();
 
     char cleanup[320];
     snprintf(cleanup, sizeof(cleanup), "rm -rf '%s'", base);

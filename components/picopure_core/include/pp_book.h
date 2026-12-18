@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define PP_BOOK_MAX_CHAPTERS   512
+#define PP_BOOK_MAX_CHAPTERS   2048
 #define PP_BOOK_MAX_FOOTNOTES  32
 #define PP_BOOK_HISTORY_DEPTH  64
 

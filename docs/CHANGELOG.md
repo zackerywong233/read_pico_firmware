@@ -1,5 +1,12 @@
 # 版本变更 / Changelog
 
+## v2.2.6 · 墨简 (PicoPure) · 2026-12-18
+
+- **修复阅读页左下角当前章节名概率不更新**：重构 `pp_book_current_chapter_index()` 章节定位逻辑，TXT / Markdown 结合当前页起止可见字形偏移，当页中出现新章节或页首落在前导空行时立即更新当前章节且绝不提前跳变，同时保持同页多短章「上一章 / 下一章」单调不前跳；为 EPUB 新增按需 `#fragment` 锚点解析，支持同一 XHTML 内多章节/多节的翻页同步与目录直跳。
+  **Fixed intermittent stale chapter title in reader footer**: refine `pp_book_current_chapter_index()` to track active-page visible glyph offsets for TXT/Markdown (updating immediately on mid-page headings and leading blank lines without premature flips, while keeping prev/next chapter strictly monotonic across short chapters), and add on-demand EPUB `#fragment` anchor resolution so multi-chapter single-XHTML spines update the footer accurately on page turns and TOC jumps.
+- **千章级目录扩容与 EPUB 目录解析加固**：将目录表改为按需倍增分配（普通书初始 64 条节省约 46 KB PSRAM）并把上限由 512 提升至 2,048（匹配 `EPUB_MAX_SPINE`），升级 TXT/MD `.idx` 索引魔数自动重建旧缓存并兼容尾空格/全角数字/文件尾无换行标题；将 OPF/NCX/`nav.xhtml` 的 `href`/`src` 缓冲扩至 512 字节以防 URL 编码长中文文件名截断漏章，补齐 XML 注释跳过、原始 `%XX` 路径兜底、`<spine toc="...">` 兜底及 EPUB 3 单条占位 `toc.ncx` 自动回退 `nav.xhtml`。宿主回归测试扩充至 1,095 项断言。
+  **2,048-chapter dynamic TOC & EPUB TOC parser hardening**: grow the TOC table on demand (64-entry initial allocation saving ~46 KB PSRAM on typical books) up to 2,048 chapters matching `EPUB_MAX_SPINE`, bump TXT/MD `.idx` cache magic to auto-rebuild truncated caches, widen OPF/NCX/`nav.xhtml` `href`/`src` buffers to 512 B for long URL-encoded CJK paths, skip XML comments, add literal `%XX` and `<spine toc="...">` fallbacks, and auto-adopt `nav.xhtml` when an EPUB 3 `toc.ncx` is a 1-entry stub (1,095 host assertions).
+
 ## v2.2.5 · 墨简 (PicoPure) · 2026-12-15
 
 - **大部头多章 EPUB 看门狗重启修复与挂载提速**：重构 `toc.ncx` 解析器，改为循环外单次探测 `ncx:` 命名空间并将 `<content>` 查找限定在 `[np, next_np)` 区间，彻底消除 400KB+ 多千章 NCX 每条目 3 次全文 `strstr` 扫描引发的 10 秒 TWDT 复位进安全模式问题；将 `<dc:creator>` 与 `<meta name="cover">` 扫描限定在 `</metadata>` 内，挂载阶段优先复用空闲 512 KB `chapter_text_pool` 承接大 OPF/NCX，并在 ZIP CD 解析期规范化 Windows 反斜杠 `\` 与前导 `./` 路径；新增限频协作让步 `hal_yield()`（真机每 20ms 最多让出 1 tick）覆盖 ZIP/OPF/NCX/NAV/DEFLATE 与流式图片解码长循环，并修复真机 `tinfl_decompress` 残余字节未 `memmove` 补读及零进展循环隐患。

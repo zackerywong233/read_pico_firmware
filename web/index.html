@@ -17,7 +17,7 @@
       <header class="topline">
         <a class="brand" href="./">
           小纸 Pico <span>墨简 (PicoPure)</span>
-          <em class="ver-pill" data-fw-version>v2.2.5</em>
+          <em class="ver-pill" data-fw-version>v2.2.6</em>
         </a>
         <nav class="top-links">
           <a class="source" href="https://github.com/zackerywong233/read_pico_firmware" target="_blank" rel="noreferrer">GitHub ↗</a>
@@ -47,12 +47,12 @@
         <details class="release-notes">
           <summary>
             <span class="release-mark" aria-hidden="true">↗</span>
-            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.2.5</small><strong>每一次更新，都有迹可循</strong></span>
+            <span class="release-summary-copy"><small>版本记录 <i>·</i> v2.2.6</small><strong>每一次更新，都有迹可循</strong></span>
             <span class="release-action">展开日志 <i aria-hidden="true">＋</i></span>
           </summary>
           <div class="release-note-body">
-            <section class="note-fixed"><div class="note-heading"><span>01</span><div><h2>大部头多章 EPUB 防重启修复</h2><small>O(N) NCX · 协作喂狗 · 512KB 挂载池</small></div></div><ul><li>修复千章级大体积 EPUB 的 toc.ncx 解析对不存在命名空间标签重复 3 次全文 strstr 扫描引发的 10 秒看门狗（TWDT）复位进安全模式问题，改为单遍 O(N) 解析并挂载复用 512 KB 静态池；新增限频协作让步 hal_yield() 覆盖 ZIP/OPF/NCX/DEFLATE 与图片流式解码全路径。</li><li>修复真机流式 tinfl_decompress 在残余字节边界未补读或死循环的隐患，规范化 Windows 反斜杠与前导 ./ ZIP 路径，并将单条目流式压缩上限放宽至 32 MB。</li></ul></section>
-            <section class="note-added"><div class="note-heading"><span>02</span><div><h2>大体积压缩封面与插图流式直解</h2><small>47KB 环形解压 · 零整图缓冲</small></div></div><ul><li>新增原始 DEFLATE 切片流式图片解码器，将 Sigil/Calibre 等工具以 method=8 压缩的 >384 KB（如 1.7 MB+）EPUB 封面与插图直接经 ROM tinfl 32 KB 环形窗边解压边送入 JPEG/PNG/BMP 流式解码器，彻底消除 8 MB PSRAM 真机首页封面与锁屏书封空白。</li><li>同步完整保留 v2.2.4 的 OpenType CFF（.otf/.ttc）与 6 万字 TrueType 大字体流式渲染及安全模式配置保护。</li></ul></section>
+            <section class="note-fixed"><div class="note-heading"><span>01</span><div><h2>阅读页左下角当前章节精准同步</h2><small>页中切章 · #锚点追踪 · 2048 章目录</small></div></div><ul><li>修复 TXT / Markdown 新章落在页中或滑窗前导空行时左下角章节名滞后不更新的问题，按当前页可见范围即时切换且不提前跳变，同时保持同页多短章时「上一章 / 下一章」方向准确。</li><li>新增 EPUB 同文件多章节 #fragment 锚点解析，并将目录上限由 512 扩至按需 2,048 章，彻底消除单 XHTML 多章书籍与长篇小说超过 512 章后左下角冻结不更新的问题。</li></ul></section>
+            <section class="note-added"><div class="note-heading"><span>02</span><div><h2>EPUB 目录解析加固与长中文路径兼容</h2><small>512B 路径 · 注释过滤 · EPUB 3 nav 兜底</small></div></div><ul><li>扩宽 OPF / NCX / nav.xhtml 的链接缓冲至 512 字节并补充原始 %XX 路径兜底，避免 URL 编码后的长中文文件名章节被截断静默丢章；跳过 NCX/NAV 中的 XML 注释并支持 EPUB 3 单条占位 toc.ncx 自动采用完整 nav.xhtml。</li><li>同步完整保留 v2.2.5 的千章 EPUB O(N) 防看门狗重启与 >384 KB 压缩封面零整图缓冲流式直解。</li></ul></section>
           </div>
         </details>
 
@@ -147,7 +147,7 @@
 
           <div class="flash-trigger-bar">
             <button id="btn-start-flash" type="button" class="flash-cta-btn" disabled>开始全新安装</button>
-            <span class="flash-hint">目标版本：<code data-fw-version>v2.2.5</code></span>
+            <span class="flash-hint">目标版本：<code data-fw-version>v2.2.6</code></span>
           </div>
 
           <div id="progress-panel" class="progress-panel" hidden>
